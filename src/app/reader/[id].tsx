@@ -431,13 +431,30 @@ export default function ReaderScreen() {
     []
   );
 
-  const safePageIndex = Math.min(pageIndex, Math.max(0, pages.length - 1));
+  const safePageIndex = isComicBook
+    ? comicImageUrls.length > 0
+      ? Math.min(pageIndex, comicImageUrls.length - 1)
+      : pageIndex
+    : Math.min(pageIndex, Math.max(0, pages.length - 1));
 
-  // Persist reading progress
+  // Persist reading progress only after chapter content is loaded (avoid clobbering saved page with 0)
   useEffect(() => {
-    if (!book || chapters.length === 0) return;
+    if (!book || loading || chapterLoading || chapters.length === 0) return;
+    if (isComicBook && comicImageUrls.length === 0) return;
+    if (!isComicBook && !rawContent) return;
     void saveProgress(book.id, chapterIndex, safePageIndex);
-  }, [book, chapters.length, chapterIndex, safePageIndex, saveProgress]);
+  }, [
+    book,
+    loading,
+    chapterLoading,
+    chapters.length,
+    isComicBook,
+    comicImageUrls.length,
+    rawContent,
+    chapterIndex,
+    safePageIndex,
+    saveProgress,
+  ]);
 
   const stopTts = useCallback(() => {
     void Speech.stop();
@@ -796,7 +813,9 @@ export default function ReaderScreen() {
             width={stageSize.width}
             height={stageSize.height}
             readMode={comicReadMode}
+            chapterKey={currentChapter?.id ?? book.id}
             chapterTitle={currentChapter?.title ?? book.title}
+            initialPageIndex={safePageIndex}
             refererUrl={comicRefererUrl}
             sourceHeaders={comicSourceHeaders}
             imageUrls={comicImageUrls}
@@ -804,6 +823,7 @@ export default function ReaderScreen() {
             hasNextChapter={chapterIndex < chapters.length - 1}
             onPrevChapter={() => goToChapter(chapterIndex - 1, false)}
             onNextChapter={() => goToChapter(chapterIndex + 1, false)}
+            onPageIndexChange={setPageIndex}
             onToggleHud={() => {
               setHudOpen((open) => {
                 if (open) setActivePanel(null);

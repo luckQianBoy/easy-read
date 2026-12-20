@@ -32,15 +32,31 @@ import type { ComicReadMode } from '@/types/models';
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 3.8;
 const DOUBLE_TAP_ZOOM = 2.2;
+const DEFAULT_PANEL_RATIO = 1.38;
+const FIRST_PANEL_BANNER_HEIGHT = 56;
+
+const COMIC_VIEWABILITY_CONFIG = {
+  itemVisiblePercentThreshold: 25,
+  minimumViewTime: 120,
+};
 
 let lastComicButtonPressAt = 0;
+const panelAspectRatioCache = new Map<string, number>();
+
+function getEstimatedPanelHeight(uri: string, width: number, index: number): number {
+  const ratio = panelAspectRatioCache.get(uri) ?? DEFAULT_PANEL_RATIO;
+  const imgHeight = Math.max(160, Math.round(width * ratio));
+  return index === 0 ? imgHeight + FIRST_PANEL_BANNER_HEIGHT : imgHeight;
+}
 
 export interface ComicReaderStageProps {
   theme: ReaderThemeConfig;
   width: number;
   height: number;
   readMode: ComicReadMode;
+  chapterKey: string;
   chapterTitle: string;
+  initialPageIndex: number;
   refererUrl: string;
   sourceHeaders?: Record<string, string>;
   imageUrls: string[];
@@ -48,6 +64,7 @@ export interface ComicReaderStageProps {
   hasNextChapter: boolean;
   onPrevChapter: () => void;
   onNextChapter: () => void;
+  onPageIndexChange: (pageIndex: number) => void;
   onToggleHud: () => void;
 }
 
@@ -57,6 +74,8 @@ function ComicPanelItem({
   width,
   height,
   isHorizontal,
+  chapterTitle,
+  totalImages,
   headers,
   onMarkButtonPress,
 }: {
@@ -65,64 +84,96 @@ function ComicPanelItem({
   width: number;
   height: number;
   isHorizontal: boolean;
+  chapterTitle: string;
+  totalImages: number;
   headers: Record<string, string>;
   onMarkButtonPress: () => void;
 }) {
-  const [ratio, setRatio] = useState<number>(1.38);
+  const [ratio, setRatio] = useState<number>(
+    () => panelAspectRatioCache.get(uri) ?? DEFAULT_PANEL_RATIO
+  );
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
-  const panelHeight = isHorizontal ? height : Math.max(160, Math.round(width * ratio));
+  const imgHeight = isHorizontal ? height : Math.max(160, Math.round(width * ratio));
+  const showTopBanner = !isHorizontal && index === 0;
 
   if (failed) {
     return (
-      <View
-        style={[
-          styles.errorPanel,
-          { width, height: isHorizontal ? height : 210 },
-        ]}>
-        <Text style={styles.errorPanelTitle}>第 {index + 1} 页图片加载失败</Text>
-        <Text style={styles.errorPanelHint}>轻点空白处呼出菜单 / 换源</Text>
-        <Pressable
-          onPress={() => {
-            onMarkButtonPress();
-            setFailed(false);
-            setLoaded(false);
-            setRetryCount((c) => c + 1);
-          }}
-          style={styles.retryPill}>
-          <Text style={styles.retryPillText}>重试加载</Text>
-        </Pressable>
+      <View style={{ width }}>
+        {showTopBanner && (
+          <View style={styles.chapterBanner}>
+            <Text style={styles.chapterBannerText} numberOfLines={1}>
+              {chapterTitle}
+            </Text>
+            <Text style={styles.chapterBannerSub}>
+              共 {totalImages} 页 · 双指缩放 / 双击放大 · 轻点呼出菜单
+            </Text>
+          </View>
+        )}
+        <View
+          style={[
+            styles.errorPanel,
+            { width, height: isHorizontal ? height : 210 },
+          ]}>
+          <Text style={styles.errorPanelTitle}>第 {index + 1} 页图片加载失败</Text>
+          <Text style={styles.errorPanelHint}>轻点空白处呼出菜单 / 换源</Text>
+          <Pressable
+            onPress={() => {
+              onMarkButtonPress();
+              setFailed(false);
+              setLoaded(false);
+              setRetryCount((c) => c + 1);
+            }}
+            style={styles.retryPill}>
+            <Text style={styles.retryPillText}>重试加载</Text>
+          </Pressable>
+        </View>
       </View>
     );
   }
 
   return (
-    <View style={{ width, height: panelHeight, justifyContent: 'center', alignItems: 'center' }}>
-      {!loaded && (
-        <View style={[StyleSheet.absoluteFill, styles.placeholder]}>
-          <ActivityIndicator size="small" color="#8E8E93" />
-          <Text style={styles.placeholderText}>第 {index + 1} 页</Text>
+    <View style={{ width }}>
+      {showTopBanner && (
+        <View style={styles.chapterBanner}>
+          <Text style={styles.chapterBannerText} numberOfLines={1}>
+            {chapterTitle}
+          </Text>
+          <Text style={styles.chapterBannerSub}>
+            共 {totalImages} 页 · 双指缩放 / 双击放大 · 轻点呼出菜单
+          </Text>
         </View>
       )}
-      <Image
-        key={`${uri}::${retryCount}`}
-        source={{ uri, headers }}
-        style={{ width, height: panelHeight }}
-        contentFit="contain"
-        cachePolicy="memory-disk"
-        transition={120}
-        onLoad={(e) => {
-          const { width: w, height: h } = e.source;
-          if (!isHorizontal && w > 0 && h > 0) {
-            const nextRatio = Math.min(4.5, Math.max(0.35, h / w));
-            setRatio(nextRatio);
-          }
-          setLoaded(true);
-        }}
-        onError={() => setFailed(true)}
-      />
+      <View style={{ width, height: imgHeight, justifyContent: 'center', alignItems: 'center' }}>
+        {!loaded && (
+          <View style={[StyleSheet.absoluteFill, styles.placeholder]}>
+            <ActivityIndicator size="small" color="#8E8E93" />
+            <Text style={styles.placeholderText}>第 {index + 1} 页</Text>
+          </View>
+        )}
+        <Image
+          key={`${uri}::${retryCount}`}
+          source={{ uri, headers }}
+          style={{ width, height: imgHeight }}
+          contentFit="contain"
+          cachePolicy="memory-disk"
+          transition={120}
+          onLoad={(e) => {
+            const { width: w, height: h } = e.source;
+            if (!isHorizontal && w > 0 && h > 0) {
+              const nextRatio = Math.min(4.5, Math.max(0.35, h / w));
+              panelAspectRatioCache.set(uri, nextRatio);
+              if (Math.abs(nextRatio - ratio) > 0.015) {
+                setRatio(nextRatio);
+              }
+            }
+            setLoaded(true);
+          }}
+          onError={() => setFailed(true)}
+        />
+      </View>
     </View>
   );
 }
@@ -133,7 +184,9 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     width,
     height,
     readMode,
+    chapterKey,
     chapterTitle,
+    initialPageIndex,
     refererUrl,
     sourceHeaders,
     imageUrls,
@@ -141,28 +194,46 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     hasNextChapter,
     onPrevChapter,
     onNextChapter,
+    onPageIndexChange,
     onToggleHud,
   } = props;
 
   const isHorizontal = readMode === 'horizontal';
   const listRef = useRef<ComponentRef<typeof FlatList<string>>>(null);
+  const clampedInitial = Math.min(
+    Math.max(0, initialPageIndex),
+    Math.max(0, imageUrls.length - 1)
+  );
 
-  const sessionKey = `${chapterTitle}::${readMode}::${width}x${height}`;
+  const sessionKey = `${chapterKey}::${readMode}::${width}x${height}`;
   const [zoomState, setZoomState] = useState<{ key: string; level: number }>({
     key: sessionKey,
     level: 1,
   });
   const [pageState, setPageState] = useState<{ key: string; idx: number }>({
     key: sessionKey,
-    idx: 0,
+    idx: clampedInitial,
   });
   const [tapScrollTarget, setTapScrollTarget] = useState<{ seq: number; idx: number } | null>(
     null
   );
 
   const zoomDisplay = zoomState.key === sessionKey ? zoomState.level : 1;
-  const currentPageIdx = pageState.key === sessionKey ? pageState.idx : 0;
+  const currentPageIdx = pageState.key === sessionKey ? pageState.idx : clampedInitial;
   const isZoomed = zoomDisplay > 1.02;
+
+  const onPageIndexChangeRef = useRef(onPageIndexChange);
+  const isRestoringRef = useRef(false);
+  const lastReportedIdxRef = useRef(-1);
+  const restoreTargetRef = useRef(clampedInitial);
+
+  useEffect(() => {
+    onPageIndexChangeRef.current = onPageIndexChange;
+  }, [onPageIndexChange]);
+
+  useEffect(() => {
+    restoreTargetRef.current = clampedInitial;
+  }, [clampedInitial]);
 
   const setZoomDisplay = useCallback(
     (level: number) => {
@@ -176,6 +247,31 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
       setPageState({ key: sessionKey, idx });
     },
     [sessionKey]
+  );
+
+  const reportPageChange = useCallback((idx: number) => {
+    if (idx < 0 || idx === lastReportedIdxRef.current) return;
+    lastReportedIdxRef.current = idx;
+    onPageIndexChangeRef.current(idx);
+  }, []);
+
+  const handleViewableItemsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: { isViewable: boolean; index?: number | null }[] }) => {
+      if (isRestoringRef.current) return;
+      let firstIdx: number | null = null;
+      for (const token of viewableItems) {
+        if (token.isViewable && typeof token.index === 'number') {
+          if (firstIdx == null || token.index < firstIdx) {
+            firstIdx = token.index;
+          }
+        }
+      }
+      if (firstIdx != null && firstIdx !== lastReportedIdxRef.current) {
+        lastReportedIdxRef.current = firstIdx;
+        onPageIndexChangeRef.current(firstIdx);
+      }
+    },
+    []
   );
 
   const scale = useSharedValue(1);
@@ -222,9 +318,21 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     ]
   );
 
-  // Reset scroll offset and zoom when chapter, read mode, or screen orientation changes
+  // Precompute deterministic item layouts for instant Frame-0 initialScrollIndex positioning
+  const verticalItemLayouts = useMemo(() => {
+    if (isHorizontal) return null;
+    const offsets: { length: number; offset: number }[] = [];
+    let runningOffset = 0;
+    for (let i = 0; i < imageUrls.length; i++) {
+      const length = getEstimatedPanelHeight(imageUrls[i], width, i);
+      offsets.push({ length, offset: runningOffset });
+      runningOffset += length;
+    }
+    return offsets;
+  }, [isHorizontal, imageUrls, width]);
+
+  // Reset zoom and guard initial viewability callback when chapter/mode/orientation changes
   useEffect(() => {
-    listRef.current?.scrollToOffset({ offset: 0, animated: false });
     scale.set(1);
     translateX.set(0);
     translateY.set(0);
@@ -232,11 +340,33 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     savedTranslateX.set(0);
     savedTranslateY.set(0);
     zoomLockedSent.set(false);
+
+    if (imageUrls.length === 0) return;
+
+    const targetIdx = Math.min(Math.max(0, restoreTargetRef.current), imageUrls.length - 1);
+    lastReportedIdxRef.current = targetIdx;
+
+    if (targetIdx <= 0) {
+      isRestoringRef.current = false;
+      return;
+    }
+
+    // FlatList opens directly at `initialScrollIndex` via `getItemLayout` on Frame 0 (zero jumps);
+    // briefly pause viewability reporting while initial layout settles so saved index is preserved.
+    isRestoringRef.current = true;
+    const unlockTimer = setTimeout(() => {
+      isRestoringRef.current = false;
+    }, 260);
+
+    return () => {
+      clearTimeout(unlockTimer);
+    };
   }, [
-    chapterTitle,
+    chapterKey,
     readMode,
     width,
     height,
+    imageUrls.length,
     scale,
     translateX,
     translateY,
@@ -270,6 +400,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
         return;
       }
       setCurrentPageIdx(nextIdx);
+      onPageIndexChange(nextIdx);
       setTapScrollTarget((prev) => ({ seq: (prev?.seq ?? 0) + 1, idx: nextIdx }));
     },
     [
@@ -279,6 +410,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
       onPrevChapter,
       onNextChapter,
       setCurrentPageIdx,
+      onPageIndexChange,
     ]
   );
 
@@ -461,7 +593,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
       <GestureDetector gesture={stageGesture}>
         <Animated.View style={[styles.zoomStage, zoomAnimatedStyle]}>
           <FlatList
-            key={`${readMode}:${width}x${height}`}
+            key={`${chapterKey}:${readMode}:${width}x${height}`}
             ref={listRef}
             data={imageUrls}
             horizontal={isHorizontal}
@@ -471,38 +603,36 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
             style={styles.list}
             showsVerticalScrollIndicator={false}
             showsHorizontalScrollIndicator={false}
+            initialScrollIndex={clampedInitial > 0 ? clampedInitial : undefined}
             initialNumToRender={isHorizontal ? 2 : 4}
             maxToRenderPerBatch={isHorizontal ? 2 : 4}
             windowSize={isHorizontal ? 3 : 5}
             removeClippedSubviews={!isHorizontal}
-            getItemLayout={
-              isHorizontal
-                ? (_, index) => ({
-                    length: width,
-                    offset: width * index,
-                    index,
-                  })
-                : undefined
+            maintainVisibleContentPosition={
+              !isHorizontal ? { minIndexForVisible: 0 } : undefined
             }
+            viewabilityConfig={COMIC_VIEWABILITY_CONFIG}
+            onViewableItemsChanged={handleViewableItemsChanged}
+            getItemLayout={(_, index) => {
+              if (isHorizontal) {
+                return { length: width, offset: width * index, index };
+              }
+              const entry = verticalItemLayouts?.[index];
+              if (entry) {
+                return { length: entry.length, offset: entry.offset, index };
+              }
+              const fallback = Math.max(160, Math.round(width * DEFAULT_PANEL_RATIO));
+              return { length: fallback, offset: fallback * index, index };
+            }}
             onMomentumScrollEnd={
               isHorizontal
                 ? (e) => {
                     const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, width));
-                    setCurrentPageIdx(Math.min(imageUrls.length - 1, Math.max(0, idx)));
+                    const clamped = Math.min(imageUrls.length - 1, Math.max(0, idx));
+                    setCurrentPageIdx(clamped);
+                    reportPageChange(clamped);
                   }
                 : undefined
-            }
-            ListHeaderComponent={
-              !isHorizontal ? (
-                <View style={styles.chapterBanner}>
-                  <Text style={styles.chapterBannerText} numberOfLines={2}>
-                    {chapterTitle}
-                  </Text>
-                  <Text style={styles.chapterBannerSub}>
-                    共 {imageUrls.length} 页 · 双指缩放 / 双击放大 · 轻点呼出菜单
-                  </Text>
-                </View>
-              ) : undefined
             }
             renderItem={({ item, index }) => (
               <ComicPanelItem
@@ -511,6 +641,8 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
                 width={width}
                 height={height}
                 isHorizontal={isHorizontal}
+                chapterTitle={chapterTitle}
+                totalImages={imageUrls.length}
                 headers={headers}
                 onMarkButtonPress={markButtonPress}
               />
@@ -585,8 +717,9 @@ const styles = StyleSheet.create({
   zoomStage: { flex: 1 },
   list: { flex: 1 },
   chapterBanner: {
+    height: FIRST_PANEL_BANNER_HEIGHT,
     paddingHorizontal: 18,
-    paddingVertical: 14,
+    justifyContent: 'center',
     alignItems: 'center',
   },
   chapterBannerText: {
