@@ -25,6 +25,7 @@ export interface Book {
   latestChapterTitle: string;
   unreadCount: number;
   lastReadAt: number;
+  lastOpenedAt?: number;
   createdAt: number;
 }
 

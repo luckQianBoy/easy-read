@@ -57,6 +57,7 @@ export default function ReaderScreen() {
   const saveProgress = useLibraryStore((s) => s.saveProgress);
   const switchBookSource = useLibraryStore((s) => s.switchBookSource);
   const addBookToShelf = useLibraryStore((s) => s.addBookToShelf);
+  const markBookOpened = useLibraryStore((s) => s.markBookOpened);
 
   const themeId = useReaderStore((s) => s.theme);
   const fontSize = useReaderStore((s) => s.fontSize);
@@ -119,6 +120,7 @@ export default function ReaderScreen() {
         );
         setChapterIndex(clampedChapter);
         setPageIndex(Math.max(0, loadedBook.currentPageIndex));
+        void markBookOpened(loadedBook.id);
       }
       setLoading(false);
     }
@@ -127,7 +129,7 @@ export default function ReaderScreen() {
       active = false;
       void Speech.stop();
     };
-  }, [id]);
+  }, [id, markBookOpened]);
 
   const activeSourceRecord = useMemo(
     () => (book?.sourceId ? sources.find((s) => s.id === book.sourceId) ?? null : null),

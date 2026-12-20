@@ -1,6 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
 import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
@@ -16,13 +15,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import {
-  cleanBaseUrl,
-  mergeHeadersCaseInsensitive,
-  parseSourceHeaders,
-} from '@/engine/httpClient';
-import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
-import { parseRawLegadoSource } from '@/engine/sourceRunner';
+import { BookCover } from '@/components/BookCover';
 import { pickAndParseLocalTxtBook } from '@/parsers/localBookImporter';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
@@ -33,110 +26,6 @@ type ShelfFilter = 'all' | 'novel' | 'comic';
 function calcProgressPercent(book: Book): number {
   if (book.totalChapters <= 1) return book.currentChapterIndex > 0 ? 100 : 0;
   return Math.min(100, Math.round(((book.currentChapterIndex + 1) / book.totalChapters) * 100));
-}
-
-function buildCoverHeaders(
-  book: Book,
-  sourceRecord?: BookSourceRecord
-): Record<string, string> {
-  const cleanSourceUrl = sourceRecord?.url ? cleanBaseUrl(sourceRecord.url) : '';
-  const fallbackReferer = cleanSourceUrl || book.bookUrl || '';
-  const base: Record<string, string> = {
-    'User-Agent': DEFAULT_USER_AGENT,
-    ...(fallbackReferer ? { Referer: fallbackReferer } : {}),
-  };
-  if (!sourceRecord) return base;
-  const raw = parseRawLegadoSource(sourceRecord);
-  if (!raw?.header) return base;
-  return mergeHeadersCaseInsensitive(base, parseSourceHeaders(raw.header, cleanSourceUrl));
-}
-
-function ShelfCover({
-  book,
-  sourceRecord,
-  variant,
-  showTypeTag,
-}: {
-  book: Book;
-  sourceRecord?: BookSourceRecord;
-  variant: 'grid' | 'list';
-  showTypeTag: boolean;
-}) {
-  const [failedUri, setFailedUri] = useState<string | null>(null);
-  const hasRealCover = Boolean(book.coverUrl && failedUri !== book.coverUrl);
-
-  const headers = useMemo(
-    () => (hasRealCover ? buildCoverHeaders(book, sourceRecord) : undefined),
-    [hasRealCover, book, sourceRecord]
-  );
-
-  const isComic = book.bookType === 'comic';
-  const badgeLabel = isComic ? '漫画' : book.origin === 'local' ? '本地' : '小说';
-  const badgeColor = isComic
-    ? 'rgba(255, 107, 0, 0.88)'
-    : book.origin === 'local'
-      ? 'rgba(0, 0, 0, 0.56)'
-      : 'rgba(0, 122, 255, 0.85)';
-
-  if (variant === 'list') {
-    return (
-      <View style={[styles.listCover, { backgroundColor: book.coverColor }]}>
-        {hasRealCover && book.coverUrl ? (
-          <Image
-            source={{ uri: book.coverUrl, headers }}
-            style={StyleSheet.absoluteFill}
-            contentFit="cover"
-            cachePolicy="memory-disk"
-            transition={150}
-            onError={() => setFailedUri(book.coverUrl)}
-          />
-        ) : (
-          <Text style={styles.listCoverTitle} numberOfLines={2}>
-            {book.title}
-          </Text>
-        )}
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.coverShadowWrap}>
-      <View style={[styles.coverBox, { backgroundColor: book.coverColor }]}>
-        {hasRealCover && book.coverUrl ? (
-          <Image
-            source={{ uri: book.coverUrl, headers }}
-            style={StyleSheet.absoluteFill}
-            contentFit="cover"
-            cachePolicy="memory-disk"
-            transition={150}
-            onError={() => setFailedUri(book.coverUrl)}
-          />
-        ) : (
-          <View style={styles.coverFallbackInner}>
-            <View style={styles.coverLine} />
-            <Text style={styles.coverTitle} numberOfLines={3}>
-              {book.title}
-            </Text>
-            <Text style={styles.coverAuthor} numberOfLines={1}>
-              {book.author}
-            </Text>
-          </View>
-        )}
-
-        {(showTypeTag || book.origin === 'local') && (
-          <View style={[styles.typeBadge, { backgroundColor: badgeColor }]}>
-            <Text style={styles.typeBadgeText}>{badgeLabel}</Text>
-          </View>
-        )}
-
-        {book.unreadCount > 0 && (
-          <View style={styles.unreadBadge}>
-            <Text style={styles.unreadBadgeText}>{book.unreadCount}</Text>
-          </View>
-        )}
-      </View>
-    </View>
-  );
 }
 
 export default function BookshelfScreen() {
@@ -230,7 +119,7 @@ export default function BookshelfScreen() {
         onPress={() => handleOpenBook(item)}
         onLongPress={() => handleLongPressBook(item)}
         style={({ pressed }) => [styles.gridCard, pressed && { opacity: 0.78 }]}>
-        <ShelfCover
+        <BookCover
           book={item}
           sourceRecord={srcRecord}
           variant="grid"
@@ -259,7 +148,7 @@ export default function BookshelfScreen() {
           { backgroundColor: cardBg },
           pressed && { opacity: 0.8 },
         ]}>
-        <ShelfCover
+        <BookCover
           book={item}
           sourceRecord={srcRecord}
           variant="list"
@@ -303,37 +192,45 @@ export default function BookshelfScreen() {
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: bg }]} edges={['top']}>
       <View style={styles.header}>
-        <View>
-          <Text style={[styles.headerTitle, { color: textColor }]}>书架</Text>
-          <Text style={[styles.headerSubtitle, { color: subTextColor }]}>
-            小说 {novelCount} 本 · 漫画 {comicCount} 本 · 长按封面可管理
+        <View style={styles.headerTopRow}>
+          <Text style={[styles.headerTitle, { color: textColor }]} numberOfLines={1}>
+            书架
           </Text>
+          <View style={styles.headerActions}>
+            <Pressable
+              onPress={() => router.push('/history')}
+              style={[styles.iconButton, { backgroundColor: cardBg }]}
+              accessibilityLabel="阅读历史">
+              <Ionicons name="time-outline" size={18} color={textColor} />
+            </Pressable>
+            <Pressable
+              onPress={toggleLayout}
+              style={[styles.iconButton, { backgroundColor: cardBg }]}
+              accessibilityLabel="切换书架视图">
+              <Ionicons
+                name={shelfLayout === 'grid' ? 'list-outline' : 'grid-outline'}
+                size={18}
+                color={textColor}
+              />
+            </Pressable>
+            <Pressable
+              onPress={handleImportTxt}
+              disabled={importing}
+              style={({ pressed }) => [styles.importButton, pressed && { opacity: 0.85 }]}>
+              {importing ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <>
+                  <Ionicons name="add" size={15} color="#FFFFFF" />
+                  <Text style={styles.importButtonText}>导入</Text>
+                </>
+              )}
+            </Pressable>
+          </View>
         </View>
-        <View style={styles.headerActions}>
-          <Pressable
-            onPress={toggleLayout}
-            style={[styles.iconButton, { backgroundColor: cardBg }]}
-            accessibilityLabel="切换书架视图">
-            <Ionicons
-              name={shelfLayout === 'grid' ? 'list-outline' : 'grid-outline'}
-              size={18}
-              color={textColor}
-            />
-          </Pressable>
-          <Pressable
-            onPress={handleImportTxt}
-            disabled={importing}
-            style={({ pressed }) => [styles.importButton, pressed && { opacity: 0.85 }]}>
-            {importing ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <>
-                <Ionicons name="add" size={16} color="#FFFFFF" />
-                <Text style={styles.importButtonText}>导入 TXT</Text>
-              </>
-            )}
-          </Pressable>
-        </View>
+        <Text style={[styles.headerSubtitle, { color: subTextColor }]} numberOfLines={1}>
+          小说 {novelCount} 本 · 漫画 {comicCount} 本 · 长按封面可管理
+        </Text>
       </View>
 
       {/* All / Novel / Comic Filter Tabs */}
@@ -410,28 +307,31 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingTop: 8,
     paddingBottom: 10,
+  },
+  headerTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 12,
   },
-  headerTitle: { fontSize: 28, fontWeight: '700', letterSpacing: -0.4 },
-  headerSubtitle: { fontSize: 12, marginTop: 2 },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  headerTitle: { flex: 1, fontSize: 28, fontWeight: '700', letterSpacing: -0.4 },
+  headerSubtitle: { fontSize: 12, marginTop: 4 },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 0 },
   iconButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
   },
   importButton: {
-    height: 36,
-    paddingHorizontal: 12,
-    borderRadius: 18,
+    height: 34,
+    paddingHorizontal: 11,
+    borderRadius: 17,
     backgroundColor: '#007AFF',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 3,
   },
   importButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
   segmentWrap: { paddingHorizontal: 16, paddingBottom: 12 },
@@ -458,50 +358,6 @@ const styles = StyleSheet.create({
   listContainer: { paddingHorizontal: 16, paddingBottom: 28 },
   gridRow: { gap: 12, marginBottom: 18 },
   gridCard: { flex: 1, maxWidth: '31.5%' },
-  coverShadowWrap: {
-    aspectRatio: 0.72,
-    borderRadius: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.16,
-    shadowRadius: 8,
-    elevation: 3,
-  },
-  coverBox: {
-    flex: 1,
-    borderRadius: 12,
-    overflow: 'hidden',
-  },
-  coverFallbackInner: {
-    flex: 1,
-    padding: 10,
-    justifyContent: 'space-between',
-  },
-  coverLine: { height: 1, backgroundColor: 'rgba(255,255,255,0.22)' },
-  coverTitle: { color: '#FFFFFF', fontSize: 13, fontWeight: '700', lineHeight: 18 },
-  coverAuthor: { color: 'rgba(255,255,255,0.75)', fontSize: 11 },
-  typeBadge: {
-    position: 'absolute',
-    top: 6,
-    left: 6,
-    borderRadius: 5,
-    paddingHorizontal: 5,
-    paddingVertical: 2,
-  },
-  typeBadgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
-  unreadBadge: {
-    position: 'absolute',
-    top: 6,
-    right: 6,
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
-    backgroundColor: '#FF3B30',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 4,
-  },
-  unreadBadgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
   gridTitle: { fontSize: 13, fontWeight: '600', marginTop: 7 },
   gridSub: { fontSize: 11, marginTop: 2 },
   listCard: {
@@ -512,15 +368,6 @@ const styles = StyleSheet.create({
     gap: 12,
     marginBottom: 10,
   },
-  listCover: {
-    width: 48,
-    height: 66,
-    borderRadius: 8,
-    overflow: 'hidden',
-    padding: 6,
-    justifyContent: 'flex-end',
-  },
-  listCoverTitle: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
   listInfo: { flex: 1 },
   listRowTop: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   listTypeTag: {

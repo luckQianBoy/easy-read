@@ -3,6 +3,7 @@ import { create } from 'zustand';
 import {
   batchDeleteBookSources,
   batchUpdateBookSourcesStatus,
+  clearReadingHistory,
   deleteBook,
   deleteBookSource,
   initDatabase,
@@ -10,7 +11,10 @@ import {
   insertOnlineBookWithToc,
   listBooks,
   listBookSources,
+  listReadingHistory,
   listReplaceRules,
+  recordBookOpened,
+  removeHistoryEntry,
   setBookInShelf,
   switchBookSourceAndToc,
   toggleBookSourceEnabled,
@@ -25,10 +29,15 @@ interface LibraryStore {
   ready: boolean;
   loading: boolean;
   books: Book[];
+  history: Book[];
   sources: BookSourceRecord[];
   rules: ReplaceRule[];
   bootstrap: () => Promise<void>;
   refresh: () => Promise<void>;
+  refreshHistory: () => Promise<void>;
+  markBookOpened: (bookId: string) => Promise<void>;
+  removeFromHistory: (bookId: string) => Promise<void>;
+  clearHistory: () => Promise<void>;
   addLocalBook: (
     book: Book,
     chapters: { title: string; content: string }[]
@@ -70,6 +79,7 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   ready: false,
   loading: false,
   books: [],
+  history: [],
   sources: [],
   rules: [],
 
@@ -77,21 +87,45 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     if (get().ready) return;
     set({ loading: true });
     await initDatabase();
-    const [books, sources, rules] = await Promise.all([
+    const [books, history, sources, rules] = await Promise.all([
       listBooks(),
+      listReadingHistory(),
       listBookSources(),
       listReplaceRules(),
     ]);
-    set({ books, sources, rules, ready: true, loading: false });
+    set({ books, history, sources, rules, ready: true, loading: false });
   },
 
   refresh: async () => {
-    const [books, sources, rules] = await Promise.all([
+    const [books, history, sources, rules] = await Promise.all([
       listBooks(),
+      listReadingHistory(),
       listBookSources(),
       listReplaceRules(),
     ]);
-    set({ books, sources, rules });
+    set({ books, history, sources, rules });
+  },
+
+  refreshHistory: async () => {
+    const history = await listReadingHistory();
+    set({ history });
+  },
+
+  markBookOpened: async (bookId) => {
+    await recordBookOpened(bookId);
+    const history = await listReadingHistory();
+    set({ history });
+  },
+
+  removeFromHistory: async (bookId) => {
+    await removeHistoryEntry(bookId);
+    const history = await listReadingHistory();
+    set({ history });
+  },
+
+  clearHistory: async () => {
+    await clearReadingHistory();
+    set({ history: [] });
   },
 
   addLocalBook: async (book, chapters) => {
@@ -117,20 +151,23 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
 
   addBookToShelf: async (bookId) => {
     await setBookInShelf(bookId, true);
-    const books = await listBooks();
-    set({ books });
+    const [books, history] = await Promise.all([listBooks(), listReadingHistory()]);
+    set({ books, history });
   },
 
   switchBookSource: async (bookId, params) => {
     const newChapters = await switchBookSourceAndToc(bookId, params);
-    const books = await listBooks();
-    set({ books });
+    const [books, history] = await Promise.all([listBooks(), listReadingHistory()]);
+    set({ books, history });
     return newChapters;
   },
 
   removeBook: async (bookId) => {
     await deleteBook(bookId);
-    set((s) => ({ books: s.books.filter((b) => b.id !== bookId) }));
+    set((s) => ({
+      books: s.books.filter((b) => b.id !== bookId),
+      history: s.history.filter((b) => b.id !== bookId),
+    }));
   },
 
   saveProgress: async (bookId, chapterIndex, pageIndex) => {
@@ -146,10 +183,25 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
                 currentPageIndex: pageIndex,
                 unreadCount: 0,
                 lastReadAt: now,
+                lastOpenedAt: now,
               }
             : b
         )
         .sort((a, b) => b.lastReadAt - a.lastReadAt),
+      history: s.history
+        .map((b) =>
+          b.id === bookId
+            ? {
+                ...b,
+                currentChapterIndex: chapterIndex,
+                currentPageIndex: pageIndex,
+                unreadCount: 0,
+                lastReadAt: now,
+                lastOpenedAt: now,
+              }
+            : b
+        )
+        .sort((a, b) => (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0)),
     }));
   },
 

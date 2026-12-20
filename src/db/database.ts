@@ -65,6 +65,7 @@ interface BookRow {
   latest_chapter_title: string;
   unread_count: number;
   last_read_at: number;
+  last_opened_at?: number;
   created_at: number;
 }
 
@@ -122,6 +123,7 @@ function mapBook(row: BookRow): Book {
     latestChapterTitle: row.latest_chapter_title,
     unreadCount: row.unread_count,
     lastReadAt: row.last_read_at,
+    lastOpenedAt: row.last_opened_at ?? 0,
     createdAt: row.created_at,
   };
 }
@@ -225,6 +227,7 @@ export async function initDatabase(): Promise<void> {
       latest_chapter_title TEXT NOT NULL DEFAULT '',
       unread_count INTEGER NOT NULL DEFAULT 0,
       last_read_at INTEGER NOT NULL DEFAULT 0,
+      last_opened_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL DEFAULT 0
     );
 
@@ -270,17 +273,22 @@ export async function initDatabase(): Promise<void> {
     );
   `);
 
-  // Idempotent migration for existing installs without `in_shelf`
+  // Idempotent migrations for existing installs without `in_shelf` / `last_opened_at`
   try {
     await db.execAsync('ALTER TABLE books ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1;');
   } catch {
     // Column already exists
   }
+  try {
+    await db.execAsync('ALTER TABLE books ADD COLUMN last_opened_at INTEGER NOT NULL DEFAULT 0;');
+  } catch {
+    // Column already exists
+  }
 
-  // Keep temporary (non-shelf) preview books bounded so disk/DB stays lean
+  // Keep temporary (non-shelf) preview books bounded to latest 50 history items
   try {
     const staleTempRows = await db.getAllAsync<{ id: string }>(
-      `SELECT id FROM books WHERE in_shelf = 0 ORDER BY last_read_at DESC LIMIT -1 OFFSET 8;`
+      `SELECT id FROM books WHERE in_shelf = 0 ORDER BY last_opened_at DESC, last_read_at DESC LIMIT -1 OFFSET 50;`
     );
     for (const row of staleTempRows) {
       await deleteBookChapterFiles(row.id);
@@ -424,6 +432,91 @@ export async function setBookInShelf(bookId: string, inShelf: boolean): Promise<
   ]);
 }
 
+export async function recordBookOpened(bookId: string): Promise<void> {
+  const now = Date.now();
+  if (Platform.OS === 'web') {
+    const existing = webState.books.get(bookId);
+    if (existing) {
+      webState.books.set(bookId, { ...existing, lastOpenedAt: now, lastReadAt: now });
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('UPDATE books SET last_opened_at = ?, last_read_at = ? WHERE id = ?;', [
+    now,
+    now,
+    bookId,
+  ]);
+}
+
+export async function listReadingHistory(limit = 60): Promise<Book[]> {
+  if (Platform.OS === 'web') {
+    return Array.from(webState.books.values())
+      .filter((b) => (b.lastOpenedAt ?? 0) > 0)
+      .sort((a, b) => (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0))
+      .slice(0, limit);
+  }
+  const db = await getDb();
+  const rows = await db.getAllAsync<BookRow>(
+    'SELECT * FROM books WHERE last_opened_at > 0 ORDER BY last_opened_at DESC LIMIT ?;',
+    [limit]
+  );
+  return rows.map(mapBook);
+}
+
+export async function removeHistoryEntry(bookId: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    const existing = webState.books.get(bookId);
+    if (!existing) return;
+    if (existing.inShelf) {
+      webState.books.set(bookId, { ...existing, lastOpenedAt: 0 });
+    } else {
+      webState.books.delete(bookId);
+      webState.chapters.delete(bookId);
+      await deleteBookChapterFiles(bookId);
+    }
+    return;
+  }
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ in_shelf: number }>(
+    'SELECT in_shelf FROM books WHERE id = ?;',
+    [bookId]
+  );
+  if (!row) return;
+  if (row.in_shelf !== 0) {
+    await db.runAsync('UPDATE books SET last_opened_at = 0 WHERE id = ?;', [bookId]);
+  } else {
+    await deleteBookChapterFiles(bookId);
+    await db.runAsync('DELETE FROM books WHERE id = ?;', [bookId]);
+  }
+}
+
+export async function clearReadingHistory(): Promise<void> {
+  if (Platform.OS === 'web') {
+    for (const [id, book] of Array.from(webState.books.entries())) {
+      if (book.inShelf) {
+        webState.books.set(id, { ...book, lastOpenedAt: 0 });
+      } else {
+        webState.books.delete(id);
+        webState.chapters.delete(id);
+        await deleteBookChapterFiles(id);
+      }
+    }
+    return;
+  }
+  const db = await getDb();
+  const tempRows = await db.getAllAsync<{ id: string }>(
+    'SELECT id FROM books WHERE in_shelf = 0;'
+  );
+  for (const r of tempRows) {
+    await deleteBookChapterFiles(r.id);
+  }
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM books WHERE in_shelf = 0;');
+    await db.runAsync('UPDATE books SET last_opened_at = 0 WHERE in_shelf = 1;');
+  });
+}
+
 export async function getBookById(bookId: string): Promise<Book | null> {
   if (Platform.OS === 'web') {
     return webState.books.get(bookId) ?? null;
@@ -460,6 +553,7 @@ export async function updateBookProgress(
         currentPageIndex: pageIndex,
         unreadCount: 0,
         lastReadAt: now,
+        lastOpenedAt: now,
       });
     }
     return;
@@ -467,9 +561,9 @@ export async function updateBookProgress(
   const db = await getDb();
   await db.runAsync(
     `UPDATE books
-     SET current_chapter_index = ?, current_page_index = ?, unread_count = 0, last_read_at = ?
+     SET current_chapter_index = ?, current_page_index = ?, unread_count = 0, last_read_at = ?, last_opened_at = ?
      WHERE id = ?;`,
-    [chapterIndex, pageIndex, now, bookId]
+    [chapterIndex, pageIndex, now, now, bookId]
   );
 }
 
