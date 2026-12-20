@@ -1,0 +1,874 @@
+import * as SQLite from 'expo-sqlite';
+import { Platform } from 'react-native';
+
+import { SEED_BOOKS, SEED_REPLACE_RULES, SEED_SOURCES } from '@/db/seedData';
+import { deleteBookChapterFiles, saveChapterContent } from '@/db/storage';
+import type {
+  Book,
+  BookOrigin,
+  BookSourceRecord,
+  BookType,
+  Chapter,
+  ReaderSettings,
+  ReplaceRule,
+} from '@/types/models';
+
+const DB_NAME = 'easyread.db';
+
+export const DEFAULT_READER_SETTINGS: ReaderSettings = {
+  theme: 'sepia',
+  fontSize: 18,
+  lineHeight: 1.8,
+  horizontalPadding: 20,
+  pageTurnMode: 'cover',
+  comicOrientation: 'portrait',
+  comicReadMode: 'vertical',
+  shelfLayout: 'grid',
+  ttsRate: 1.0,
+};
+
+let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+let initialized = false;
+
+// --- Web fallback memory store (allows instant browser preview on Windows) ---
+const webState = {
+  books: new Map<string, Book>(),
+  chapters: new Map<string, Chapter[]>(),
+  sources: new Map<string, BookSourceRecord>(),
+  rules: new Map<string, ReplaceRule>(),
+  settings: { ...DEFAULT_READER_SETTINGS },
+};
+
+async function getDb(): Promise<SQLite.SQLiteDatabase> {
+  if (!dbPromise) {
+    dbPromise = SQLite.openDatabaseAsync(DB_NAME);
+  }
+  return dbPromise;
+}
+
+interface BookRow {
+  id: string;
+  title: string;
+  author: string;
+  book_type: string;
+  origin: string;
+  in_shelf?: number;
+  source_id: string | null;
+  source_name: string;
+  book_url: string | null;
+  cover_url: string | null;
+  cover_color: string;
+  intro: string;
+  total_chapters: number;
+  current_chapter_index: number;
+  current_page_index: number;
+  latest_chapter_title: string;
+  unread_count: number;
+  last_read_at: number;
+  created_at: number;
+}
+
+interface ChapterRow {
+  id: string;
+  book_id: string;
+  chapter_index: number;
+  title: string;
+  url: string | null;
+  local_path: string | null;
+  word_count: number;
+  is_cached: number;
+}
+
+interface SourceRow {
+  id: string;
+  name: string;
+  url: string;
+  group_name: string;
+  book_type: string;
+  enabled: number;
+  latency_ms: number | null;
+  rule_summary: string;
+  raw_json: string;
+  updated_at: number;
+}
+
+interface RuleRow {
+  id: string;
+  name: string;
+  pattern: string;
+  replacement: string;
+  is_regex: number;
+  enabled: number;
+  scope: string;
+}
+
+function mapBook(row: BookRow): Book {
+  return {
+    id: row.id,
+    title: row.title,
+    author: row.author,
+    bookType: row.book_type as BookType,
+    origin: row.origin as BookOrigin,
+    inShelf: row.in_shelf !== 0,
+    sourceId: row.source_id,
+    sourceName: row.source_name,
+    bookUrl: row.book_url,
+    coverUrl: row.cover_url,
+    coverColor: row.cover_color,
+    intro: row.intro,
+    totalChapters: row.total_chapters,
+    currentChapterIndex: row.current_chapter_index,
+    currentPageIndex: row.current_page_index,
+    latestChapterTitle: row.latest_chapter_title,
+    unreadCount: row.unread_count,
+    lastReadAt: row.last_read_at,
+    createdAt: row.created_at,
+  };
+}
+
+function mapChapter(row: ChapterRow): Chapter {
+  return {
+    id: row.id,
+    bookId: row.book_id,
+    chapterIndex: row.chapter_index,
+    title: row.title,
+    url: row.url,
+    localPath: row.local_path,
+    wordCount: row.word_count,
+    isCached: row.is_cached === 1,
+  };
+}
+
+function mapSource(row: SourceRow): BookSourceRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    groupName: row.group_name,
+    bookType: row.book_type as BookType,
+    enabled: row.enabled === 1,
+    latencyMs: row.latency_ms,
+    ruleSummary: row.rule_summary,
+    rawJson: row.raw_json,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRule(row: RuleRow): ReplaceRule {
+  return {
+    id: row.id,
+    name: row.name,
+    pattern: row.pattern,
+    replacement: row.replacement,
+    isRegex: row.is_regex === 1,
+    enabled: row.enabled === 1,
+    scope: row.scope,
+  };
+}
+
+export async function initDatabase(): Promise<void> {
+  if (initialized) return;
+
+  if (Platform.OS === 'web') {
+    if (webState.books.size === 0) {
+      for (const bundle of SEED_BOOKS) {
+        webState.books.set(bundle.book.id, { ...bundle.book });
+        const chList: Chapter[] = [];
+        for (let i = 0; i < bundle.chapters.length; i++) {
+          const ch = bundle.chapters[i];
+          const localPath = await saveChapterContent(bundle.book.id, i, ch.content);
+          chList.push({
+            id: `${bundle.book.id}_ch_${i}`,
+            bookId: bundle.book.id,
+            chapterIndex: i,
+            title: ch.title,
+            url: null,
+            localPath,
+            wordCount: ch.content.length,
+            isCached: true,
+          });
+        }
+        webState.chapters.set(bundle.book.id, chList);
+      }
+      for (const rule of SEED_REPLACE_RULES) {
+        webState.rules.set(rule.id, { ...rule });
+      }
+      for (const src of SEED_SOURCES) {
+        webState.sources.set(src.id, { ...src });
+      }
+    }
+    initialized = true;
+    return;
+  }
+
+  const db = await getDb();
+  await db.execAsync(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS books (
+      id TEXT PRIMARY KEY NOT NULL,
+      title TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT '',
+      book_type TEXT NOT NULL DEFAULT 'novel',
+      origin TEXT NOT NULL DEFAULT 'local',
+      in_shelf INTEGER NOT NULL DEFAULT 1,
+      source_id TEXT,
+      source_name TEXT NOT NULL DEFAULT '',
+      book_url TEXT,
+      cover_url TEXT,
+      cover_color TEXT NOT NULL DEFAULT '#1E293B',
+      intro TEXT NOT NULL DEFAULT '',
+      total_chapters INTEGER NOT NULL DEFAULT 0,
+      current_chapter_index INTEGER NOT NULL DEFAULT 0,
+      current_page_index INTEGER NOT NULL DEFAULT 0,
+      latest_chapter_title TEXT NOT NULL DEFAULT '',
+      unread_count INTEGER NOT NULL DEFAULT 0,
+      last_read_at INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS chapters (
+      id TEXT PRIMARY KEY NOT NULL,
+      book_id TEXT NOT NULL,
+      chapter_index INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      url TEXT,
+      local_path TEXT,
+      word_count INTEGER NOT NULL DEFAULT 0,
+      is_cached INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_chapters_book_order ON chapters(book_id, chapter_index);
+
+    CREATE TABLE IF NOT EXISTS book_sources (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      group_name TEXT NOT NULL DEFAULT '默认分组',
+      book_type TEXT NOT NULL DEFAULT 'novel',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      latency_ms INTEGER,
+      rule_summary TEXT NOT NULL DEFAULT 'CSS',
+      raw_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS replace_rules (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      pattern TEXT NOT NULL,
+      replacement TEXT NOT NULL DEFAULT '',
+      is_regex INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      scope TEXT NOT NULL DEFAULT 'global'
+    );
+
+    CREATE TABLE IF NOT EXISTS kv_settings (
+      key TEXT PRIMARY KEY NOT NULL,
+      value TEXT NOT NULL
+    );
+  `);
+
+  // Idempotent migration for existing installs without `in_shelf`
+  try {
+    await db.execAsync('ALTER TABLE books ADD COLUMN in_shelf INTEGER NOT NULL DEFAULT 1;');
+  } catch {
+    // Column already exists
+  }
+
+  // Keep temporary (non-shelf) preview books bounded so disk/DB stays lean
+  try {
+    const staleTempRows = await db.getAllAsync<{ id: string }>(
+      `SELECT id FROM books WHERE in_shelf = 0 ORDER BY last_read_at DESC LIMIT -1 OFFSET 8;`
+    );
+    for (const row of staleTempRows) {
+      await deleteBookChapterFiles(row.id);
+      await db.runAsync('DELETE FROM books WHERE id = ?;', [row.id]);
+    }
+  } catch {
+    // Ignore cleanup errors on startup
+  }
+
+  // Seed starter data once on fresh install
+  const seededRow = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM kv_settings WHERE key = ?;',
+    ['seeded_v1']
+  );
+
+  if (!seededRow) {
+    for (const bundle of SEED_BOOKS) {
+      await insertBookWithChapters(
+        bundle.book,
+        bundle.chapters.map((c) => ({ title: c.title, content: c.content }))
+      );
+    }
+    for (const rule of SEED_REPLACE_RULES) {
+      await upsertReplaceRule(rule);
+    }
+    await db.runAsync(
+      'INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);',
+      ['seeded_v1', '1']
+    );
+  }
+
+  initialized = true;
+}
+
+export async function insertBookWithChapters(
+  book: Book,
+  chapters: { title: string; content: string; url?: string | null }[]
+): Promise<void> {
+  const preparedChapters: Chapter[] = [];
+  for (let i = 0; i < chapters.length; i++) {
+    const ch = chapters[i];
+    const localPath = await saveChapterContent(book.id, i, ch.content);
+    preparedChapters.push({
+      id: `${book.id}_ch_${i}`,
+      bookId: book.id,
+      chapterIndex: i,
+      title: ch.title,
+      url: ch.url ?? null,
+      localPath,
+      wordCount: ch.content.length,
+      isCached: true,
+    });
+  }
+
+  if (Platform.OS === 'web') {
+    webState.books.set(book.id, { ...book, totalChapters: preparedChapters.length });
+    webState.chapters.set(book.id, preparedChapters);
+    return;
+  }
+
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO books (
+        id, title, author, book_type, origin, in_shelf, source_id, source_name,
+        book_url, cover_url, cover_color, intro, total_chapters,
+        current_chapter_index, current_page_index, latest_chapter_title,
+        unread_count, last_read_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+      [
+        book.id,
+        book.title,
+        book.author,
+        book.bookType,
+        book.origin,
+        book.inShelf ? 1 : 0,
+        book.sourceId,
+        book.sourceName,
+        book.bookUrl,
+        book.coverUrl,
+        book.coverColor,
+        book.intro,
+        preparedChapters.length,
+        book.currentChapterIndex,
+        book.currentPageIndex,
+        book.latestChapterTitle,
+        book.unreadCount,
+        book.lastReadAt,
+        book.createdAt,
+      ]
+    );
+
+    await db.runAsync('DELETE FROM chapters WHERE book_id = ?;', [book.id]);
+    for (const ch of preparedChapters) {
+      await db.runAsync(
+        `INSERT INTO chapters (
+          id, book_id, chapter_index, title, url, local_path, word_count, is_cached
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          ch.id,
+          ch.bookId,
+          ch.chapterIndex,
+          ch.title,
+          ch.url,
+          ch.localPath,
+          ch.wordCount,
+          ch.isCached ? 1 : 0,
+        ]
+      );
+    }
+  });
+}
+
+export async function listBooks(): Promise<Book[]> {
+  if (Platform.OS === 'web') {
+    return Array.from(webState.books.values())
+      .filter((b) => b.inShelf)
+      .sort((a, b) => b.lastReadAt - a.lastReadAt);
+  }
+  const db = await getDb();
+  const rows = await db.getAllAsync<BookRow>(
+    'SELECT * FROM books WHERE in_shelf = 1 ORDER BY last_read_at DESC, created_at DESC;'
+  );
+  return rows.map(mapBook);
+}
+
+export async function setBookInShelf(bookId: string, inShelf: boolean): Promise<void> {
+  const now = Date.now();
+  if (Platform.OS === 'web') {
+    const existing = webState.books.get(bookId);
+    if (existing) {
+      webState.books.set(bookId, { ...existing, inShelf, lastReadAt: now });
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('UPDATE books SET in_shelf = ?, last_read_at = ? WHERE id = ?;', [
+    inShelf ? 1 : 0,
+    now,
+    bookId,
+  ]);
+}
+
+export async function getBookById(bookId: string): Promise<Book | null> {
+  if (Platform.OS === 'web') {
+    return webState.books.get(bookId) ?? null;
+  }
+  const db = await getDb();
+  const row = await db.getFirstAsync<BookRow>('SELECT * FROM books WHERE id = ?;', [bookId]);
+  return row ? mapBook(row) : null;
+}
+
+export async function getChaptersByBookId(bookId: string): Promise<Chapter[]> {
+  if (Platform.OS === 'web') {
+    return webState.chapters.get(bookId) ?? [];
+  }
+  const db = await getDb();
+  const rows = await db.getAllAsync<ChapterRow>(
+    'SELECT * FROM chapters WHERE book_id = ? ORDER BY chapter_index ASC;',
+    [bookId]
+  );
+  return rows.map(mapChapter);
+}
+
+export async function updateBookProgress(
+  bookId: string,
+  chapterIndex: number,
+  pageIndex: number
+): Promise<void> {
+  const now = Date.now();
+  if (Platform.OS === 'web') {
+    const existing = webState.books.get(bookId);
+    if (existing) {
+      webState.books.set(bookId, {
+        ...existing,
+        currentChapterIndex: chapterIndex,
+        currentPageIndex: pageIndex,
+        unreadCount: 0,
+        lastReadAt: now,
+      });
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE books
+     SET current_chapter_index = ?, current_page_index = ?, unread_count = 0, last_read_at = ?
+     WHERE id = ?;`,
+    [chapterIndex, pageIndex, now, bookId]
+  );
+}
+
+export async function insertOnlineBookWithToc(
+  book: Book,
+  tocEntries: { title: string; url: string }[]
+): Promise<void> {
+  const preparedChapters: Chapter[] = tocEntries.map((entry, i) => ({
+    id: `${book.id}_ch_${i}`,
+    bookId: book.id,
+    chapterIndex: i,
+    title: entry.title,
+    url: entry.url,
+    localPath: null,
+    wordCount: 0,
+    isCached: false,
+  }));
+
+  if (Platform.OS === 'web') {
+    webState.books.set(book.id, { ...book, totalChapters: preparedChapters.length });
+    webState.chapters.set(book.id, preparedChapters);
+    return;
+  }
+
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO books (
+        id, title, author, book_type, origin, in_shelf, source_id, source_name,
+        book_url, cover_url, cover_color, intro, total_chapters,
+        current_chapter_index, current_page_index, latest_chapter_title,
+        unread_count, last_read_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+      [
+        book.id,
+        book.title,
+        book.author,
+        book.bookType,
+        book.origin,
+        book.inShelf ? 1 : 0,
+        book.sourceId,
+        book.sourceName,
+        book.bookUrl,
+        book.coverUrl,
+        book.coverColor,
+        book.intro,
+        preparedChapters.length,
+        book.currentChapterIndex,
+        book.currentPageIndex,
+        book.latestChapterTitle,
+        book.unreadCount,
+        book.lastReadAt,
+        book.createdAt,
+      ]
+    );
+
+    await db.runAsync('DELETE FROM chapters WHERE book_id = ?;', [book.id]);
+    for (const ch of preparedChapters) {
+      await db.runAsync(
+        `INSERT INTO chapters (
+          id, book_id, chapter_index, title, url, local_path, word_count, is_cached
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [ch.id, ch.bookId, ch.chapterIndex, ch.title, ch.url, null, 0, 0]
+      );
+    }
+  });
+}
+
+export async function markChapterCached(
+  bookId: string,
+  chapterIndex: number,
+  localPath: string,
+  wordCount: number
+): Promise<void> {
+  if (Platform.OS === 'web') {
+    const list = webState.chapters.get(bookId);
+    if (list && list[chapterIndex]) {
+      list[chapterIndex] = {
+        ...list[chapterIndex],
+        localPath,
+        wordCount,
+        isCached: true,
+      };
+    }
+    return;
+  }
+
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE chapters
+     SET local_path = ?, word_count = ?, is_cached = 1
+     WHERE book_id = ? AND chapter_index = ?;`,
+    [localPath, wordCount, bookId, chapterIndex]
+  );
+}
+
+export async function switchBookSourceAndToc(
+  bookId: string,
+  params: {
+    sourceId: string;
+    sourceName: string;
+    bookUrl: string;
+    latestChapterTitle: string;
+    tocEntries: { title: string; url: string }[];
+    matchedChapterIndex: number;
+  }
+): Promise<Chapter[]> {
+  await deleteBookChapterFiles(bookId);
+
+  const preparedChapters: Chapter[] = params.tocEntries.map((entry, i) => ({
+    id: `${bookId}_ch_${i}`,
+    bookId,
+    chapterIndex: i,
+    title: entry.title,
+    url: entry.url,
+    localPath: null,
+    wordCount: 0,
+    isCached: false,
+  }));
+
+  const safeIdx = Math.max(
+    0,
+    Math.min(params.matchedChapterIndex, Math.max(0, preparedChapters.length - 1))
+  );
+
+  if (Platform.OS === 'web') {
+    const existing = webState.books.get(bookId);
+    if (existing) {
+      webState.books.set(bookId, {
+        ...existing,
+        origin: 'online',
+        sourceId: params.sourceId,
+        sourceName: params.sourceName,
+        bookUrl: params.bookUrl,
+        totalChapters: preparedChapters.length,
+        currentChapterIndex: safeIdx,
+        currentPageIndex: 0,
+        latestChapterTitle: params.latestChapterTitle,
+        lastReadAt: Date.now(),
+      });
+    }
+    webState.chapters.set(bookId, preparedChapters);
+    return preparedChapters;
+  }
+
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `UPDATE books
+       SET origin = 'online',
+           source_id = ?,
+           source_name = ?,
+           book_url = ?,
+           total_chapters = ?,
+           current_chapter_index = ?,
+           current_page_index = 0,
+           latest_chapter_title = ?,
+           last_read_at = ?
+       WHERE id = ?;`,
+      [
+        params.sourceId,
+        params.sourceName,
+        params.bookUrl,
+        preparedChapters.length,
+        safeIdx,
+        params.latestChapterTitle,
+        Date.now(),
+        bookId,
+      ]
+    );
+    await db.runAsync('DELETE FROM chapters WHERE book_id = ?;', [bookId]);
+    for (const ch of preparedChapters) {
+      await db.runAsync(
+        `INSERT INTO chapters (
+          id, book_id, chapter_index, title, url, local_path, word_count, is_cached
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+        [ch.id, ch.bookId, ch.chapterIndex, ch.title, ch.url, null, 0, 0]
+      );
+    }
+  });
+
+  return preparedChapters;
+}
+
+export async function deleteBook(bookId: string): Promise<void> {
+  await deleteBookChapterFiles(bookId);
+  if (Platform.OS === 'web') {
+    webState.books.delete(bookId);
+    webState.chapters.delete(bookId);
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('DELETE FROM books WHERE id = ?;', [bookId]);
+}
+
+// --- Book Sources (Legado 3.0 compatible records) ---
+export async function listBookSources(): Promise<BookSourceRecord[]> {
+  if (Platform.OS === 'web') {
+    return Array.from(webState.sources.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  const db = await getDb();
+  const rows = await db.getAllAsync<SourceRow>(
+    'SELECT * FROM book_sources ORDER BY updated_at DESC;'
+  );
+  return rows.map(mapSource);
+}
+
+export async function upsertBookSource(source: BookSourceRecord): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.sources.set(source.id, { ...source });
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR REPLACE INTO book_sources (
+      id, name, url, group_name, book_type, enabled, latency_ms, rule_summary, raw_json, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    [
+      source.id,
+      source.name,
+      source.url,
+      source.groupName,
+      source.bookType,
+      source.enabled ? 1 : 0,
+      source.latencyMs,
+      source.ruleSummary,
+      source.rawJson,
+      source.updatedAt,
+    ]
+  );
+}
+
+export async function toggleBookSourceEnabled(id: string, enabled: boolean): Promise<void> {
+  if (Platform.OS === 'web') {
+    const src = webState.sources.get(id);
+    if (src) webState.sources.set(id, { ...src, enabled });
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('UPDATE book_sources SET enabled = ? WHERE id = ?;', [enabled ? 1 : 0, id]);
+}
+
+export async function upsertBookSourcesBatch(sources: BookSourceRecord[]): Promise<void> {
+  if (sources.length === 0) return;
+  if (Platform.OS === 'web') {
+    for (const source of sources) {
+      webState.sources.set(source.id, { ...source });
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    for (const source of sources) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO book_sources (
+          id, name, url, group_name, book_type, enabled, latency_ms, rule_summary, raw_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          source.id,
+          source.name,
+          source.url,
+          source.groupName,
+          source.bookType,
+          source.enabled ? 1 : 0,
+          source.latencyMs,
+          source.ruleSummary,
+          source.rawJson,
+          source.updatedAt,
+        ]
+      );
+    }
+  });
+}
+
+export async function batchDeleteBookSources(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  if (Platform.OS === 'web') {
+    for (const id of ids) webState.sources.delete(id);
+    return;
+  }
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    for (const id of ids) {
+      await db.runAsync('DELETE FROM book_sources WHERE id = ?;', [id]);
+    }
+  });
+}
+
+export async function batchUpdateBookSourcesStatus(
+  updates: { id: string; enabled: boolean; latencyMs?: number | null }[]
+): Promise<void> {
+  if (updates.length === 0) return;
+  if (Platform.OS === 'web') {
+    for (const u of updates) {
+      const existing = webState.sources.get(u.id);
+      if (existing) {
+        webState.sources.set(u.id, {
+          ...existing,
+          enabled: u.enabled,
+          latencyMs: u.latencyMs !== undefined ? u.latencyMs : existing.latencyMs,
+        });
+      }
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    for (const u of updates) {
+      if (u.latencyMs !== undefined) {
+        await db.runAsync(
+          'UPDATE book_sources SET enabled = ?, latency_ms = ? WHERE id = ?;',
+          [u.enabled ? 1 : 0, u.latencyMs, u.id]
+        );
+      } else {
+        await db.runAsync('UPDATE book_sources SET enabled = ? WHERE id = ?;', [
+          u.enabled ? 1 : 0,
+          u.id,
+        ]);
+      }
+    }
+  });
+}
+
+export async function deleteBookSource(id: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.sources.delete(id);
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('DELETE FROM book_sources WHERE id = ?;', [id]);
+}
+
+// --- Replace / Purification Rules ---
+export async function listReplaceRules(): Promise<ReplaceRule[]> {
+  if (Platform.OS === 'web') {
+    return Array.from(webState.rules.values());
+  }
+  const db = await getDb();
+  const rows = await db.getAllAsync<RuleRow>('SELECT * FROM replace_rules;');
+  return rows.map(mapRule);
+}
+
+export async function upsertReplaceRule(rule: ReplaceRule): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.rules.set(rule.id, { ...rule });
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR REPLACE INTO replace_rules (id, name, pattern, replacement, is_regex, enabled, scope)
+     VALUES (?, ?, ?, ?, ?, ?, ?);`,
+    [
+      rule.id,
+      rule.name,
+      rule.pattern,
+      rule.replacement,
+      rule.isRegex ? 1 : 0,
+      rule.enabled ? 1 : 0,
+      rule.scope,
+    ]
+  );
+}
+
+export async function toggleReplaceRuleEnabled(id: string, enabled: boolean): Promise<void> {
+  if (Platform.OS === 'web') {
+    const r = webState.rules.get(id);
+    if (r) webState.rules.set(id, { ...r, enabled });
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('UPDATE replace_rules SET enabled = ? WHERE id = ?;', [enabled ? 1 : 0, id]);
+}
+
+// --- Persisted Reader Settings ---
+export async function loadReaderSettings(): Promise<ReaderSettings> {
+  if (Platform.OS === 'web') {
+    return { ...webState.settings };
+  }
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM kv_settings WHERE key = ?;',
+    ['reader_settings']
+  );
+  if (!row) return { ...DEFAULT_READER_SETTINGS };
+  try {
+    return { ...DEFAULT_READER_SETTINGS, ...JSON.parse(row.value) };
+  } catch {
+    return { ...DEFAULT_READER_SETTINGS };
+  }
+}
+
+export async function saveReaderSettings(settings: ReaderSettings): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.settings = { ...settings };
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    'INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);',
+    ['reader_settings', JSON.stringify(settings)]
+  );
+}

@@ -1,0 +1,7 @@
+{
+  "name": "easy-page-curl",
+  "version": "1.0.0",
+  "description": "Native iOS UIPageViewController (.pageCurl) realistic book page-turning module for EasyRead",
+  "main": "index.ts",
+  "private": true
+}

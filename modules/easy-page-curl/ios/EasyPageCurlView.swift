@@ -1,0 +1,422 @@
+import ExpoModulesCore
+import UIKit
+
+enum CurlPageSlot {
+  case prev
+  case current
+  case next
+}
+
+struct CurlPageContent: Equatable {
+  var title: String = ""
+  var lines: [String] = []
+  var showTitle: Bool = false
+}
+
+struct CurlStyleConfig: Equatable {
+  var backgroundColor: UIColor = UIColor(red: 0.957, green: 0.925, blue: 0.847, alpha: 1.0)
+  var textColor: UIColor = UIColor(red: 0.231, green: 0.184, blue: 0.137, alpha: 1.0)
+  var fontSize: CGFloat = 18
+  var lineHeight: CGFloat = 1.8
+  var horizontalPadding: CGFloat = 20
+}
+
+private final class CurlPageViewController: UIViewController {
+  let slot: CurlPageSlot
+  private let content: CurlPageContent
+  private let style: CurlStyleConfig
+
+  private let textView: UITextView = {
+    let tv = UITextView()
+    tv.isEditable = false
+    tv.isSelectable = false
+    tv.isScrollEnabled = false
+    tv.backgroundColor = .clear
+    tv.textContainerInset = .zero
+    tv.textContainer.lineFragmentPadding = 0
+    tv.translatesAutoresizingMaskIntoConstraints = false
+    return tv
+  }()
+
+  init(slot: CurlPageSlot, content: CurlPageContent, style: CurlStyleConfig) {
+    self.slot = slot
+    self.content = content
+    self.style = style
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = style.backgroundColor
+    view.addSubview(textView)
+
+    NSLayoutConstraint.activate([
+      textView.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+      textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: style.horizontalPadding),
+      textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -style.horizontalPadding),
+      textView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4),
+    ])
+
+    textView.attributedText = buildAttributedText()
+  }
+
+  private func buildAttributedText() -> NSAttributedString {
+    let result = NSMutableAttributedString()
+
+    if content.showTitle && !content.title.isEmpty {
+      let titleFont = UIFont.systemFont(ofSize: style.fontSize + 5, weight: .bold)
+      let titlePara = NSMutableParagraphStyle()
+      titlePara.minimumLineHeight = round((style.fontSize + 5) * 1.4)
+      titlePara.paragraphSpacing = 16
+      result.append(
+        NSAttributedString(
+          string: content.title + "\n",
+          attributes: [
+            .font: titleFont,
+            .foregroundColor: style.textColor,
+            .paragraphStyle: titlePara,
+            .kern: 0.3,
+          ]
+        )
+      )
+    }
+
+    let bodyFont = UIFont.systemFont(ofSize: style.fontSize, weight: .regular)
+    let linePx = round(style.fontSize * style.lineHeight)
+
+    let bodyPara = NSMutableParagraphStyle()
+    bodyPara.minimumLineHeight = linePx
+    bodyPara.maximumLineHeight = linePx
+
+    let spacerPara = NSMutableParagraphStyle()
+    let spacerHeight = max(4, round(linePx * 0.45))
+    spacerPara.minimumLineHeight = spacerHeight
+    spacerPara.maximumLineHeight = spacerHeight
+
+    for (idx, line) in content.lines.enumerated() {
+      let isLast = idx == content.lines.count - 1
+      let suffix = isLast ? "" : "\n"
+      if line.isEmpty {
+        result.append(
+          NSAttributedString(
+            string: " " + suffix,
+            attributes: [
+              .font: UIFont.systemFont(ofSize: 1),
+              .foregroundColor: UIColor.clear,
+              .paragraphStyle: spacerPara,
+            ]
+          )
+        )
+      } else {
+        result.append(
+          NSAttributedString(
+            string: line + suffix,
+            attributes: [
+              .font: bodyFont,
+              .foregroundColor: style.textColor,
+              .paragraphStyle: bodyPara,
+              .kern: 0.3,
+            ]
+          )
+        )
+      }
+    }
+
+    return result
+  }
+}
+
+public final class EasyPageCurlView: ExpoView,
+  UIPageViewControllerDataSource,
+  UIPageViewControllerDelegate,
+  UIGestureRecognizerDelegate
+{
+  let onTurnNext = EventDispatcher()
+  let onTurnPrev = EventDispatcher()
+  let onToggleHud = EventDispatcher()
+
+  var currentData = CurlPageContent()
+  var prevData = CurlPageContent()
+  var nextData = CurlPageContent()
+  var hasPrev = false
+  var hasNext = false
+  var hudOpen = false
+
+  private var styleConfig = CurlStyleConfig()
+  private var currentPageKey = ""
+  private var lastRenderedKey = ""
+  private var lastRenderedContent = CurlPageContent()
+  private var lastRenderedStyle = CurlStyleConfig()
+  private var isTransitioning = false
+  private weak var attachedParentVC: UIViewController?
+
+  private lazy var pageViewController: UIPageViewController = {
+    let vc = UIPageViewController(
+      transitionStyle: .pageCurl,
+      navigationOrientation: .horizontal,
+      options: [.spineLocation: UIPageViewController.SpineLocation.min.rawValue]
+    )
+    vc.isDoubleSided = false
+    vc.dataSource = self
+    vc.delegate = self
+    return vc
+  }()
+
+  private lazy var tapRecognizer: UITapGestureRecognizer = {
+    let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+    tap.delegate = self
+    return tap
+  }()
+
+  public required init(appContext: AppContext? = nil) {
+    super.init(appContext: appContext)
+    clipsToBounds = true
+    setupPageViewController()
+  }
+
+  private func setupPageViewController() {
+    let pvcView = pageViewController.view!
+    pvcView.translatesAutoresizingMaskIntoConstraints = false
+    pvcView.backgroundColor = styleConfig.backgroundColor
+    addSubview(pvcView)
+
+    NSLayoutConstraint.activate([
+      pvcView.topAnchor.constraint(equalTo: topAnchor),
+      pvcView.leadingAnchor.constraint(equalTo: leadingAnchor),
+      pvcView.trailingAnchor.constraint(equalTo: trailingAnchor),
+      pvcView.bottomAnchor.constraint(equalTo: bottomAnchor),
+    ])
+
+    // Disable UIPageViewController's built-in tap recognizer so our 3-zone tap
+    // handles left/center/right cleanly while keeping native drag-to-curl intact.
+    for gesture in pageViewController.gestureRecognizers {
+      if gesture is UITapGestureRecognizer {
+        gesture.isEnabled = false
+      } else if gesture is UIPanGestureRecognizer {
+        tapRecognizer.require(toFail: gesture)
+      }
+    }
+    pvcView.addGestureRecognizer(tapRecognizer)
+  }
+
+  public override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil {
+      attachToParentViewControllerIfNeeded()
+      resetCurrentPageController(force: pageViewController.viewControllers?.isEmpty ?? true)
+    } else {
+      detachFromParentViewController()
+    }
+  }
+
+  private func findParentViewController() -> UIViewController? {
+    var responder: UIResponder? = next
+    while let current = responder {
+      if let vc = current as? UIViewController {
+        return vc
+      }
+      responder = current.next
+    }
+    return nil
+  }
+
+  private func attachToParentViewControllerIfNeeded() {
+    guard attachedParentVC == nil, let parent = findParentViewController() else {
+      return
+    }
+    parent.addChild(pageViewController)
+    pageViewController.didMove(toParent: parent)
+    attachedParentVC = parent
+  }
+
+  private func detachFromParentViewController() {
+    guard attachedParentVC != nil else { return }
+    pageViewController.willMove(toParent: nil)
+    pageViewController.removeFromParent()
+    attachedParentVC = nil
+  }
+
+  // MARK: - Prop Setters
+
+  func setPageKey(_ value: String) {
+    currentPageKey = value
+  }
+
+  func setBackgroundColorHex(_ hex: String) {
+    if let color = UIColor(easyHex: hex) {
+      styleConfig.backgroundColor = color
+      backgroundColor = color
+      pageViewController.view.backgroundColor = color
+    }
+  }
+
+  func setTextColorHex(_ hex: String) {
+    if let color = UIColor(easyHex: hex) {
+      styleConfig.textColor = color
+    }
+  }
+
+  func setFontSize(_ size: CGFloat) {
+    styleConfig.fontSize = size
+  }
+
+  func setLineHeight(_ height: CGFloat) {
+    styleConfig.lineHeight = height
+  }
+
+  func setHorizontalPadding(_ padding: CGFloat) {
+    styleConfig.horizontalPadding = padding
+  }
+
+  func commitPropsUpdate() {
+    let needsRefresh =
+      currentPageKey != lastRenderedKey ||
+      currentData != lastRenderedContent ||
+      styleConfig != lastRenderedStyle ||
+      (pageViewController.viewControllers?.isEmpty ?? true)
+
+    if needsRefresh {
+      resetCurrentPageController(force: true)
+    }
+  }
+
+  private func resetCurrentPageController(force: Bool) {
+    if !force && !(pageViewController.viewControllers?.isEmpty ?? true) {
+      return
+    }
+    isTransitioning = false
+    lastRenderedKey = currentPageKey
+    lastRenderedContent = currentData
+    lastRenderedStyle = styleConfig
+
+    let vc = CurlPageViewController(slot: .current, content: currentData, style: styleConfig)
+    pageViewController.setViewControllers([vc], direction: .forward, animated: false, completion: nil)
+  }
+
+  // MARK: - Tap Zones (Left 26% / Center 48% / Right 26%)
+
+  @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
+    guard recognizer.state == .ended, !isTransitioning else { return }
+    let width = max(1, bounds.width)
+    let x = recognizer.location(in: self).x
+
+    if x >= width * 0.26 && x <= width * 0.74 {
+      onToggleHud([:])
+      return
+    }
+
+    if hudOpen {
+      onToggleHud([:])
+      return
+    }
+
+    if x > width * 0.74 {
+      if hasNext {
+        performAnimatedTurn(forward: true)
+      } else {
+        onTurnNext([:])
+      }
+    } else {
+      if hasPrev {
+        performAnimatedTurn(forward: false)
+      } else {
+        onTurnPrev([:])
+      }
+    }
+  }
+
+  private func performAnimatedTurn(forward: Bool) {
+    isTransitioning = true
+    let targetVC = CurlPageViewController(
+      slot: forward ? .next : .prev,
+      content: forward ? nextData : prevData,
+      style: styleConfig
+    )
+    pageViewController.setViewControllers(
+      [targetVC],
+      direction: forward ? .forward : .reverse,
+      animated: true
+    ) { [weak self] finished in
+      guard let self else { return }
+      self.isTransitioning = false
+      if finished {
+        if forward {
+          self.onTurnNext([:])
+        } else {
+          self.onTurnPrev([:])
+        }
+      }
+    }
+  }
+
+  // MARK: - UIPageViewControllerDataSource
+
+  public func pageViewController(
+    _ pageViewController: UIPageViewController,
+    viewControllerBefore viewController: UIViewController
+  ) -> UIViewController? {
+    guard let current = viewController as? CurlPageViewController,
+          current.slot == .current,
+          hasPrev,
+          !hudOpen else {
+      return nil
+    }
+    return CurlPageViewController(slot: .prev, content: prevData, style: styleConfig)
+  }
+
+  public func pageViewController(
+    _ pageViewController: UIPageViewController,
+    viewControllerAfter viewController: UIViewController
+  ) -> UIViewController? {
+    guard let current = viewController as? CurlPageViewController,
+          current.slot == .current,
+          hasNext,
+          !hudOpen else {
+      return nil
+    }
+    return CurlPageViewController(slot: .next, content: nextData, style: styleConfig)
+  }
+
+  // MARK: - UIPageViewControllerDelegate
+
+  public func pageViewController(
+    _ pageViewController: UIPageViewController,
+    willTransitionTo pendingViewControllers: [UIViewController]
+  ) {
+    isTransitioning = true
+  }
+
+  public func pageViewController(
+    _ pageViewController: UIPageViewController,
+    didFinishAnimating finished: Bool,
+    previousViewControllers: [UIViewController],
+    transitionCompleted completed: Bool
+  ) {
+    isTransitioning = false
+    guard completed, let visible = pageViewController.viewControllers?.first as? CurlPageViewController else {
+      return
+    }
+    if visible.slot == .next {
+      onTurnNext([:])
+    } else if visible.slot == .prev {
+      onTurnPrev([:])
+    }
+  }
+}
+
+private extension UIColor {
+  convenience init?(easyHex: String) {
+    let cleaned = easyHex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+    guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else {
+      return nil
+    }
+    let r = CGFloat((value & 0xFF0000) >> 16) / 255.0
+    let g = CGFloat((value & 0x00FF00) >> 8) / 255.0
+    let b = CGFloat(value & 0x0000FF) / 255.0
+    self.init(red: r, green: g, blue: b, alpha: 1.0)
+  }
+}
