@@ -29,7 +29,7 @@ xcodebuild \
   CODE_SIGN_IDENTITY=""
 
 echo "==> 4/4 Packaging unsigned IPA -> $OUT_IPA"
-rm -rf "$STAGE_DIR"
+rm -rf "$STAGE_DIR" "$OUT_IPA"
 mkdir -p "$STAGE_DIR/Payload" "$OUT_DIR"
 ditto ios/build/Build/Products/Release-iphoneos/app.app "$STAGE_DIR/Payload/app.app"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$STAGE_DIR/Payload/app.app/Info.plist"
