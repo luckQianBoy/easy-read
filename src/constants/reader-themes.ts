@@ -9,6 +9,7 @@ export interface ReaderThemeConfig {
   hudBackground: string;
   border: string;
   accent: string;
+  ttsHighlight: string;
   isDark: boolean;
 }
 
@@ -22,6 +23,7 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeConfig> = {
     hudBackground: 'rgba(255, 255, 255, 0.95)',
     border: '#E5E5EA',
     accent: '#007AFF',
+    ttsHighlight: '#D9EBFF',
     isDark: false,
   },
   sepia: {
@@ -33,6 +35,7 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeConfig> = {
     hudBackground: 'rgba(244, 236, 216, 0.96)',
     border: '#DFD2B8',
     accent: '#9A6324',
+    ttsHighlight: '#E7D4AC',
     isDark: false,
   },
   green: {
@@ -44,6 +47,7 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeConfig> = {
     hudBackground: 'rgba(220, 235, 216, 0.96)',
     border: '#C0D6BA',
     accent: '#2E7D32',
+    ttsHighlight: '#BDDDC0',
     isDark: false,
   },
   dark: {
@@ -55,6 +59,7 @@ export const READER_THEMES: Record<ReaderThemeId, ReaderThemeConfig> = {
     hudBackground: 'rgba(24, 24, 27, 0.96)',
     border: '#2C2C2E',
     accent: '#0A84FF',
+    ttsHighlight: '#24354D',
     isDark: true,
   },
 };

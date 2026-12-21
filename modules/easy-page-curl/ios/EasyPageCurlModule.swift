@@ -53,6 +53,21 @@ public final class EasyPageCurlModule: Module {
       Prop("textColorHex") { (view: EasyPageCurlView, value: String) in
         view.setTextColorHex(value)
       }
+      Prop("highlightColorHex") { (view: EasyPageCurlView, value: String) in
+        view.setHighlightColorHex(value)
+      }
+      Prop("highlightIsTitle") { (view: EasyPageCurlView, value: Bool) in
+        view.currentData.highlightIsTitle = value
+      }
+      Prop("highlightBlockIndex") { (view: EasyPageCurlView, value: Int) in
+        view.currentData.highlightBlockIndex = value
+      }
+      Prop("highlightStart") { (view: EasyPageCurlView, value: Int) in
+        view.currentData.highlightStart = value
+      }
+      Prop("highlightEnd") { (view: EasyPageCurlView, value: Int) in
+        view.currentData.highlightEnd = value
+      }
       Prop("fontSize") { (view: EasyPageCurlView, value: Double) in
         view.setFontSize(CGFloat(value))
       }

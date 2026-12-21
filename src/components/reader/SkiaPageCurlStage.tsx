@@ -21,7 +21,7 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
-import type { ReaderPage } from '@/parsers/paginator';
+import type { ReaderPage, TtsSegment } from '@/parsers/paginator';
 
 const PAGE_CURL_SKSL = `
 uniform shader curPage;
@@ -151,6 +151,7 @@ function StaticPageSheet({
   horizontalPadding,
   width,
   height,
+  ttsHighlight,
 }: {
   page: ReaderPage;
   theme: ReaderThemeConfig;
@@ -159,6 +160,7 @@ function StaticPageSheet({
   horizontalPadding: number;
   width: number;
   height: number;
+  ttsHighlight?: TtsSegment | null;
 }) {
   const linePx = Math.round(fontSize * lineHeight);
   const paraGapPx = page.paraGapPx;
@@ -183,24 +185,47 @@ function StaticPageSheet({
               lineHeight: Math.round((fontSize + 5) * 1.4),
             },
           ]}>
-          {page.chapterTitle}
+          {ttsHighlight?.isTitle ? (
+            <Text style={{ backgroundColor: theme.ttsHighlight }}>{page.chapterTitle}</Text>
+          ) : (
+            page.chapterTitle
+          )}
         </Text>
       )}
-      {page.blocks.map((block, index) => (
-        <Text
-          key={index}
-          style={[
-            styles.bodyParagraph,
-            {
-              color: theme.text,
-              fontSize,
-              lineHeight: linePx,
-              marginTop: index > 0 ? paraGapPx : 0,
-            },
-          ]}>
-          {block.text}
-        </Text>
-      ))}
+      {page.blocks.map((block, index) => {
+        const isHit =
+          ttsHighlight != null &&
+          !ttsHighlight.isTitle &&
+          ttsHighlight.blockIndex === index &&
+          ttsHighlight.endOffset > ttsHighlight.startOffset;
+        const start = isHit ? Math.max(0, Math.min(ttsHighlight.startOffset, block.text.length)) : 0;
+        const end = isHit ? Math.max(start, Math.min(ttsHighlight.endOffset, block.text.length)) : 0;
+        return (
+          <Text
+            key={index}
+            style={[
+              styles.bodyParagraph,
+              {
+                color: theme.text,
+                fontSize,
+                lineHeight: linePx,
+                marginTop: index > 0 ? paraGapPx : 0,
+              },
+            ]}>
+            {isHit && end > start ? (
+              <>
+                {block.text.slice(0, start)}
+                <Text style={{ backgroundColor: theme.ttsHighlight }}>
+                  {block.text.slice(start, end)}
+                </Text>
+                {block.text.slice(end)}
+              </>
+            ) : (
+              block.text
+            )}
+          </Text>
+        );
+      })}
     </View>
   );
 }
@@ -219,6 +244,7 @@ export interface SkiaPageCurlStageProps {
   hasPrevChapter: boolean;
   hasNextChapter: boolean;
   hudOpen: boolean;
+  ttsHighlight?: TtsSegment | null;
   onNextPage: (steps?: number) => void;
   onPrevPage: (steps?: number) => void;
   onToggleHud: () => void;
@@ -239,6 +265,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     hasPrevChapter,
     hasNextChapter,
     hudOpen,
+    ttsHighlight,
     onNextPage,
     onPrevPage,
     onToggleHud,
@@ -727,6 +754,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
             horizontalPadding={horizontalPadding}
             width={width}
             height={height}
+            ttsHighlight={ttsHighlight}
           />
         </View>
 

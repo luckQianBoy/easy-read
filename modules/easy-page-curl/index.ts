@@ -17,6 +17,11 @@ export interface EasyPageCurlViewProps extends ViewProps {
   hasNext: boolean;
   backgroundColorHex: string;
   textColorHex: string;
+  highlightColorHex?: string;
+  highlightIsTitle?: boolean;
+  highlightBlockIndex?: number;
+  highlightStart?: number;
+  highlightEnd?: number;
   fontSize: number;
   lineHeight: number;
   horizontalPadding: number;

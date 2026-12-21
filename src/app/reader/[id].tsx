@@ -34,10 +34,11 @@ import {
   searchAllSources,
 } from '@/engine/sourceRunner';
 import {
-  getPageSpeechText,
+  buildPageTtsSegments,
   mapNativeLayoutLinesToParagraphs,
   paginateChapter,
   splitParagraphs,
+  type TtsSegment,
 } from '@/parsers/paginator';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
@@ -116,11 +117,12 @@ export default function ReaderScreen() {
   const [searchingSources, setSearchingSources] = useState(false);
   const [switchingSourceId, setSwitchingSourceId] = useState<string | null>(null);
   const [ttsStatus, setTtsStatus] = useState<TtsStatus>('idle');
+  const [ttsHighlight, setTtsHighlight] = useState<TtsSegment | null>(null);
   const ttsSessionIdRef = useRef(0);
   const ttsNativePausedRef = useRef(false);
   const ttsPageIndexRef = useRef(0);
-  const ttsTextRef = useRef('');
-  const ttsCharOffsetRef = useRef(0);
+  const ttsSegmentsRef = useRef<TtsSegment[]>([]);
+  const ttsSegmentIndexRef = useRef(0);
   const autoSpeakChapterRef = useRef<number | null>(null);
   const pagesRef = useRef<ReturnType<typeof paginateChapter>>([]);
   const chaptersRef = useRef<Chapter[]>([]);
@@ -137,10 +139,11 @@ export default function ReaderScreen() {
     ttsSessionIdRef.current += 1;
     autoSpeakChapterRef.current = null;
     ttsNativePausedRef.current = false;
-    ttsCharOffsetRef.current = 0;
-    ttsTextRef.current = '';
+    ttsSegmentsRef.current = [];
+    ttsSegmentIndexRef.current = 0;
     ttsStatusRef.current = 'idle';
     setTtsStatus('idle');
+    setTtsHighlight(null);
     void Speech.stop();
   }, []);
 
@@ -646,8 +649,9 @@ export default function ReaderScreen() {
     async function speakPage(
       targetPageIndex: number,
       rate: number,
-      charOffset = 0,
-      customFullText?: string
+      segmentIndex = 0,
+      interruptCurrent = true,
+      existingSegments?: TtsSegment[]
     ) {
       const latestPages = pagesRef.current;
       if (latestPages.length === 0) {
@@ -656,18 +660,20 @@ export default function ReaderScreen() {
       }
 
       const clampedIdx = Math.max(0, Math.min(targetPageIndex, latestPages.length - 1));
-      const fullText = customFullText ?? getPageSpeechText(latestPages[clampedIdx]);
-      const safeOffset = Math.max(0, Math.min(charOffset, fullText.length));
-      const textSlice = fullText.slice(safeOffset).trim();
+      const segments =
+        existingSegments && existingSegments.length > 0
+          ? existingSegments
+          : buildPageTtsSegments(latestPages[clampedIdx]);
 
       // Skip blank pages automatically and move to the next page / chapter
-      if (!textSlice) {
+      if (segments.length === 0 || segmentIndex >= segments.length) {
         if (clampedIdx < latestPages.length - 1) {
           setPageIndex(clampedIdx + 1);
-          void speakPage(clampedIdx + 1, rate, 0);
+          void speakPage(clampedIdx + 1, rate, 0, interruptCurrent);
         } else if (chapterIndexRef.current < chaptersRef.current.length - 1) {
           const nextCh = chapterIndexRef.current + 1;
           autoSpeakChapterRef.current = nextCh;
+          setTtsHighlight(null);
           goToChapter(nextCh, false, true);
         } else {
           stopTts();
@@ -675,45 +681,51 @@ export default function ReaderScreen() {
         return;
       }
 
+      const safeSegIdx = Math.max(0, Math.min(segmentIndex, segments.length - 1));
+      const seg = segments[safeSegIdx];
+
       const sessionId = ++ttsSessionIdRef.current;
       ttsNativePausedRef.current = false;
       ttsPageIndexRef.current = clampedIdx;
-      ttsTextRef.current = fullText;
-      ttsCharOffsetRef.current = safeOffset;
+      ttsSegmentsRef.current = segments;
+      ttsSegmentIndexRef.current = safeSegIdx;
       ttsStatusRef.current = 'playing';
       setTtsStatus('playing');
+      setTtsHighlight(seg);
 
-      try {
-        await Speech.stop();
-      } catch {
-        // Ignore stop errors before starting a fresh utterance
+      if (interruptCurrent) {
+        try {
+          await Speech.stop();
+        } catch {
+          // Ignore stop errors before starting a fresh utterance
+        }
+        if (ttsSessionIdRef.current !== sessionId) return;
       }
-      if (ttsSessionIdRef.current !== sessionId) return;
 
-      Speech.speak(textSlice, {
+      Speech.speak(seg.text, {
         language: 'zh-CN',
         rate,
-        onBoundary: (ev: { charIndex?: number }) => {
-          if (ttsSessionIdRef.current !== sessionId) return;
-          const idx = ev?.charIndex;
-          if (typeof idx === 'number' && idx >= 0) {
-            ttsCharOffsetRef.current = safeOffset + idx;
-          }
-        },
         onDone: () => {
           if (ttsSessionIdRef.current !== sessionId) return;
+          const nextSegIdx = safeSegIdx + 1;
+          if (nextSegIdx < segments.length) {
+            void speakPage(clampedIdx, ttsRateRef.current, nextSegIdx, false, segments);
+            return;
+          }
           const curPages = pagesRef.current;
-          const nextIdx = clampedIdx + 1;
-          if (nextIdx < curPages.length) {
-            setPageIndex(nextIdx);
-            void speakPage(nextIdx, ttsRateRef.current, 0);
+          const nextPageIdx = clampedIdx + 1;
+          if (nextPageIdx < curPages.length) {
+            setPageIndex(nextPageIdx);
+            void speakPage(nextPageIdx, ttsRateRef.current, 0, false);
           } else if (chapterIndexRef.current < chaptersRef.current.length - 1) {
             const nextCh = chapterIndexRef.current + 1;
             autoSpeakChapterRef.current = nextCh;
+            setTtsHighlight(null);
             goToChapter(nextCh, false, true);
           } else {
             ttsStatusRef.current = 'idle';
             setTtsStatus('idle');
+            setTtsHighlight(null);
           }
         },
         onStopped: () => {
@@ -721,12 +733,14 @@ export default function ReaderScreen() {
           ttsNativePausedRef.current = false;
           ttsStatusRef.current = 'idle';
           setTtsStatus('idle');
+          setTtsHighlight(null);
         },
         onError: () => {
           if (ttsSessionIdRef.current !== sessionId) return;
           ttsNativePausedRef.current = false;
           ttsStatusRef.current = 'idle';
           setTtsStatus('idle');
+          setTtsHighlight(null);
         },
       });
     },
@@ -739,7 +753,7 @@ export default function ReaderScreen() {
     if (chapterLoading || isComicBook || !rawContent || pages.length === 0) return;
     autoSpeakChapterRef.current = null;
     pagesRef.current = pages;
-    void speakPageAt(0, ttsRateRef.current, 0);
+    void speakPageAt(0, ttsRateRef.current, 0, false);
   }, [chapterIndex, chapterLoading, isComicBook, rawContent, pages, speakPageAt]);
 
   const handleNextPage = useCallback(
@@ -839,8 +853,9 @@ export default function ReaderScreen() {
     void speakPageAt(
       ttsPageIndexRef.current,
       ttsRateRef.current,
-      ttsCharOffsetRef.current,
-      ttsTextRef.current || undefined
+      ttsSegmentIndexRef.current,
+      true,
+      ttsSegmentsRef.current
     );
   }, [safePageIndex, speakPageAt]);
 
@@ -853,7 +868,7 @@ export default function ReaderScreen() {
       void handleResumeTts();
       return;
     }
-    void speakPageAt(safePageIndex, ttsRateRef.current, 0);
+    void speakPageAt(safePageIndex, ttsRateRef.current, 0, true);
   }, [handlePauseTts, handleResumeTts, safePageIndex, speakPageAt]);
 
   const handleCycleTtsRate = useCallback(() => {
@@ -864,11 +879,12 @@ export default function ReaderScreen() {
       void speakPageAt(
         ttsPageIndexRef.current,
         next,
-        ttsCharOffsetRef.current,
-        ttsTextRef.current || undefined
+        ttsSegmentIndexRef.current,
+        true,
+        ttsSegmentsRef.current
       );
     } else if (ttsStatusRef.current === 'paused' && ttsNativePausedRef.current) {
-      // Discard the old-rate native paused utterance so Resume applies the new rate from current offset
+      // Discard the old-rate native paused utterance so Resume applies the new rate on current sentence
       ttsSessionIdRef.current += 1;
       ttsNativePausedRef.current = false;
       void Speech.stop();
@@ -1059,6 +1075,7 @@ export default function ReaderScreen() {
             hasPrevChapter={chapterIndex > 0}
             hasNextChapter={chapterIndex < chapters.length - 1}
             hudOpen={hudOpen}
+            ttsHighlight={ttsHighlight}
             onNextPage={handleNextPage}
             onPrevPage={handlePrevPage}
             onNextChapter={() => goToChapter(chapterIndex + 1, false)}

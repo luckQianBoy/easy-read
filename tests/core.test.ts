@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import { parseLegadoSourceJson } from '../src/engine/legadoImporter';
 import { purifyChapterContent } from '../src/engine/purifier';
-import { getPageSpeechText, paginateChapter } from '../src/parsers/paginator';
+import {
+  buildPageTtsSegments,
+  getPageSpeechText,
+  paginateChapter,
+} from '../src/parsers/paginator';
 import {
   extractBookTitleFromFilename,
   parseTxtToChapters,
@@ -137,5 +141,24 @@ describe('Paginator', () => {
     expect(secondPageSpeech).not.toContain('第一章 测试分页');
     expect(secondPageSpeech).not.toContain('第1段');
     expect(secondPageSpeech.length).toBeGreaterThan(0);
+
+    const firstSegments = buildPageTtsSegments(pages[0]);
+    expect(firstSegments.length).toBeGreaterThan(2);
+    expect(firstSegments[0].isTitle).toBe(true);
+    expect(firstSegments[0].text).toBe('第一章 测试分页');
+    for (const seg of firstSegments.slice(1)) {
+      expect(seg.isTitle).toBe(false);
+      const slice = pages[0].blocks[seg.blockIndex].text.slice(seg.startOffset, seg.endOffset);
+      expect(slice).toBe(seg.text);
+      expect(slice.startsWith('\u3000')).toBe(false);
+    }
+
+    const secondSegments = buildPageTtsSegments(pages[1]);
+    expect(secondSegments.length).toBeGreaterThan(0);
+    expect(secondSegments[0].isTitle).toBe(false);
+    for (const seg of secondSegments) {
+      const slice = pages[1].blocks[seg.blockIndex].text.slice(seg.startOffset, seg.endOffset);
+      expect(slice).toBe(seg.text);
+    }
   });
 });

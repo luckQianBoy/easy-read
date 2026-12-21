@@ -11,11 +11,16 @@ struct CurlPageContent: Equatable {
   var title: String = ""
   var lines: [String] = []
   var showTitle: Bool = false
+  var highlightIsTitle: Bool = false
+  var highlightBlockIndex: Int = -1
+  var highlightStart: Int = 0
+  var highlightEnd: Int = 0
 }
 
 struct CurlStyleConfig: Equatable {
   var backgroundColor: UIColor = UIColor(red: 0.957, green: 0.925, blue: 0.847, alpha: 1.0)
   var textColor: UIColor = UIColor(red: 0.231, green: 0.184, blue: 0.137, alpha: 1.0)
+  var highlightColor: UIColor = UIColor(red: 0.906, green: 0.831, blue: 0.675, alpha: 1.0)
   var fontSize: CGFloat = 18
   var lineHeight: CGFloat = 1.8
   var horizontalPadding: CGFloat = 20
@@ -23,8 +28,8 @@ struct CurlStyleConfig: Equatable {
 
 private final class CurlPageViewController: UIViewController {
   let slot: CurlPageSlot
-  private let content: CurlPageContent
-  private let style: CurlStyleConfig
+  private var content: CurlPageContent
+  private var style: CurlStyleConfig
 
   private let textView: UITextView = {
     let tv = UITextView()
@@ -64,6 +69,13 @@ private final class CurlPageViewController: UIViewController {
     textView.attributedText = buildAttributedText()
   }
 
+  func updateInPlace(content: CurlPageContent, style: CurlStyleConfig) {
+    self.content = content
+    self.style = style
+    view.backgroundColor = style.backgroundColor
+    textView.attributedText = buildAttributedText()
+  }
+
   private func buildAttributedText() -> NSAttributedString {
     let result = NSMutableAttributedString()
 
@@ -72,6 +84,7 @@ private final class CurlPageViewController: UIViewController {
       let titlePara = NSMutableParagraphStyle()
       titlePara.minimumLineHeight = round((style.fontSize + 5) * 1.4)
       titlePara.paragraphSpacing = 16
+      let titleAttrStart = result.length
       result.append(
         NSAttributedString(
           string: content.title + "\n",
@@ -83,6 +96,16 @@ private final class CurlPageViewController: UIViewController {
           ]
         )
       )
+      if content.highlightIsTitle {
+        let titleUtf16Len = content.title.utf16.count
+        if titleUtf16Len > 0 {
+          result.addAttribute(
+            .backgroundColor,
+            value: style.highlightColor,
+            range: NSRange(location: titleAttrStart, length: titleUtf16Len)
+          )
+        }
+      }
     }
 
     let bodyFont = UIFont.systemFont(ofSize: style.fontSize, weight: .regular)
@@ -97,10 +120,15 @@ private final class CurlPageViewController: UIViewController {
     spacerPara.minimumLineHeight = spacerHeight
     spacerPara.maximumLineHeight = spacerHeight
 
+    var currentBlockIndex = 0
+    var blockCharCursor = 0
+
     for (idx, line) in content.lines.enumerated() {
       let isLast = idx == content.lines.count - 1
       let suffix = isLast ? "" : "\n"
       if line.isEmpty {
+        currentBlockIndex += 1
+        blockCharCursor = 0
         result.append(
           NSAttributedString(
             string: " " + suffix,
@@ -112,6 +140,7 @@ private final class CurlPageViewController: UIViewController {
           )
         )
       } else {
+        let lineAttrStart = result.length
         result.append(
           NSAttributedString(
             string: line + suffix,
@@ -123,6 +152,22 @@ private final class CurlPageViewController: UIViewController {
             ]
           )
         )
+        let lineLen = line.utf16.count
+        if !content.highlightIsTitle &&
+          content.highlightBlockIndex == currentBlockIndex &&
+          content.highlightEnd > content.highlightStart
+        {
+          let ovStart = max(content.highlightStart, blockCharCursor)
+          let ovEnd = min(content.highlightEnd, blockCharCursor + lineLen)
+          if ovEnd > ovStart {
+            result.addAttribute(
+              .backgroundColor,
+              value: style.highlightColor,
+              range: NSRange(location: lineAttrStart + (ovStart - blockCharCursor), length: ovEnd - ovStart)
+            )
+          }
+        }
+        blockCharCursor += lineLen
       }
     }
 
@@ -260,6 +305,12 @@ public final class EasyPageCurlView: ExpoView,
     }
   }
 
+  func setHighlightColorHex(_ hex: String) {
+    if let color = UIColor(easyHex: hex) {
+      styleConfig.highlightColor = color
+    }
+  }
+
   func setFontSize(_ size: CGFloat) {
     styleConfig.fontSize = size
   }
@@ -273,11 +324,35 @@ public final class EasyPageCurlView: ExpoView,
   }
 
   func commitPropsUpdate() {
+    let hasVC = !(pageViewController.viewControllers?.isEmpty ?? true)
+    let samePageAndLayout =
+      hasVC &&
+      currentPageKey == lastRenderedKey &&
+      currentData.title == lastRenderedContent.title &&
+      currentData.lines == lastRenderedContent.lines &&
+      currentData.showTitle == lastRenderedContent.showTitle &&
+      styleConfig.horizontalPadding == lastRenderedStyle.horizontalPadding
+
+    // When only TTS highlight or colors changed on the same page, update UITextView in-place
+    // so there is zero page-controller teardown flash or gesture interruption.
+    if samePageAndLayout {
+      if (currentData != lastRenderedContent || styleConfig != lastRenderedStyle),
+         !isTransitioning,
+         let visibleVC = pageViewController.viewControllers?.first as? CurlPageViewController,
+         visibleVC.slot == .current
+      {
+        lastRenderedContent = currentData
+        lastRenderedStyle = styleConfig
+        visibleVC.updateInPlace(content: currentData, style: styleConfig)
+      }
+      return
+    }
+
     let needsRefresh =
       currentPageKey != lastRenderedKey ||
       currentData != lastRenderedContent ||
       styleConfig != lastRenderedStyle ||
-      (pageViewController.viewControllers?.isEmpty ?? true)
+      !hasVC
 
     if needsRefresh {
       resetCurrentPageController(force: true)

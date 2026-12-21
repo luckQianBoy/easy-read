@@ -21,7 +21,7 @@ import {
   SkiaPageCurlStage,
 } from '@/components/reader/SkiaPageCurlStage';
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
-import type { ReaderPage } from '@/parsers/paginator';
+import type { ReaderPage, TtsSegment } from '@/parsers/paginator';
 import type { PageTurnMode } from '@/types/models';
 import {
   EasyPageCurlView,
@@ -44,6 +44,7 @@ export interface PageTurnStageProps {
   hasPrevChapter: boolean;
   hasNextChapter: boolean;
   hudOpen: boolean;
+  ttsHighlight?: TtsSegment | null;
   onNextPage: (steps?: number) => void;
   onPrevPage: (steps?: number) => void;
   onNextChapter: () => void;
@@ -82,6 +83,7 @@ function PageSheet({
   lineHeight,
   horizontalPadding,
   width,
+  ttsHighlight,
 }: {
   page: ReaderPage;
   theme: ReaderThemeConfig;
@@ -89,6 +91,7 @@ function PageSheet({
   lineHeight: number;
   horizontalPadding: number;
   width: number;
+  ttsHighlight?: TtsSegment | null;
 }) {
   const linePx = Math.round(fontSize * lineHeight);
   const paraGapPx = page.paraGapPx;
@@ -112,24 +115,47 @@ function PageSheet({
               lineHeight: Math.round((fontSize + 5) * 1.4),
             },
           ]}>
-          {page.chapterTitle}
+          {ttsHighlight?.isTitle ? (
+            <Text style={{ backgroundColor: theme.ttsHighlight }}>{page.chapterTitle}</Text>
+          ) : (
+            page.chapterTitle
+          )}
         </Text>
       )}
-      {page.blocks.map((block, index) => (
-        <Text
-          key={index}
-          style={[
-            styles.bodyParagraph,
-            {
-              color: theme.text,
-              fontSize,
-              lineHeight: linePx,
-              marginTop: index > 0 ? paraGapPx : 0,
-            },
-          ]}>
-          {block.text}
-        </Text>
-      ))}
+      {page.blocks.map((block, index) => {
+        const isHit =
+          ttsHighlight != null &&
+          !ttsHighlight.isTitle &&
+          ttsHighlight.blockIndex === index &&
+          ttsHighlight.endOffset > ttsHighlight.startOffset;
+        const start = isHit ? Math.max(0, Math.min(ttsHighlight.startOffset, block.text.length)) : 0;
+        const end = isHit ? Math.max(start, Math.min(ttsHighlight.endOffset, block.text.length)) : 0;
+        return (
+          <Text
+            key={index}
+            style={[
+              styles.bodyParagraph,
+              {
+                color: theme.text,
+                fontSize,
+                lineHeight: linePx,
+                marginTop: index > 0 ? paraGapPx : 0,
+              },
+            ]}>
+            {isHit && end > start ? (
+              <>
+                {block.text.slice(0, start)}
+                <Text style={{ backgroundColor: theme.ttsHighlight }}>
+                  {block.text.slice(start, end)}
+                </Text>
+                {block.text.slice(end)}
+              </>
+            ) : (
+              block.text
+            )}
+          </Text>
+        );
+      })}
     </View>
   );
 }
@@ -140,18 +166,22 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     fontSize,
     lineHeight,
     horizontalPadding,
+    height,
     chapterTitle,
     fullText,
     hasPrevChapter,
     hasNextChapter,
+    ttsHighlight,
     onPrevChapter,
     onNextChapter,
     onToggleHud,
   } = props;
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const paraYRef = useRef<Record<number, number>>({});
 
   useEffect(() => {
+    paraYRef.current = {};
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   }, [chapterTitle]);
 
@@ -160,6 +190,32 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     .map((p) => p.trim())
     .filter(Boolean);
   const linePx = Math.round(fontSize * lineHeight);
+
+  const activeMatch = (() => {
+    if (!ttsHighlight || ttsHighlight.isTitle || !ttsHighlight.text) return null;
+    for (let i = 0; i < paragraphs.length; i++) {
+      const idx = paragraphs[i].indexOf(ttsHighlight.text);
+      if (idx >= 0) {
+        return { paraIdx: i, start: idx, end: idx + ttsHighlight.text.length };
+      }
+    }
+    return null;
+  })();
+
+  const activeParaIdx = activeMatch?.paraIdx ?? -1;
+
+  useEffect(() => {
+    if (ttsHighlight?.isTitle) {
+      scrollRef.current?.scrollTo({ y: 0, animated: true });
+      return;
+    }
+    if (activeParaIdx >= 0) {
+      const y = paraYRef.current[activeParaIdx];
+      if (typeof y === 'number') {
+        scrollRef.current?.scrollTo({ y: Math.max(0, y - height * 0.28), animated: true });
+      }
+    }
+  }, [activeParaIdx, ttsHighlight?.isTitle, height]);
 
   return (
     <ScrollView
@@ -181,22 +237,43 @@ function VerticalScrollStage(props: PageTurnStageProps) {
               lineHeight: Math.round((fontSize + 5) * 1.4),
             },
           ]}>
-          {chapterTitle}
+          {ttsHighlight?.isTitle ? (
+            <Text style={{ backgroundColor: theme.ttsHighlight }}>{chapterTitle}</Text>
+          ) : (
+            chapterTitle
+          )}
         </Text>
-        {paragraphs.map((para, idx) => (
-          <Text
-            key={idx}
-            style={[
-              styles.scrollParagraph,
-              {
-                color: theme.text,
-                fontSize,
-                lineHeight: linePx,
-              },
-            ]}>
-            {`\u3000\u3000${para}`}
-          </Text>
-        ))}
+        {paragraphs.map((para, idx) => {
+          const hit = activeMatch && activeMatch.paraIdx === idx ? activeMatch : null;
+          return (
+            <Text
+              key={idx}
+              onLayout={(e) => {
+                paraYRef.current[idx] = e.nativeEvent.layout.y;
+              }}
+              style={[
+                styles.scrollParagraph,
+                {
+                  color: theme.text,
+                  fontSize,
+                  lineHeight: linePx,
+                },
+              ]}>
+              {'\u3000\u3000'}
+              {hit ? (
+                <>
+                  {para.slice(0, hit.start)}
+                  <Text style={{ backgroundColor: theme.ttsHighlight }}>
+                    {para.slice(hit.start, hit.end)}
+                  </Text>
+                  {para.slice(hit.end)}
+                </>
+              ) : (
+                para
+              )}
+            </Text>
+          );
+        })}
       </Pressable>
 
       <View style={[styles.scrollNavRow, { borderTopColor: theme.border }]}>
@@ -237,6 +314,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
     hasPrevChapter,
     hasNextChapter,
     hudOpen,
+    ttsHighlight,
     onNextPage,
     onPrevPage,
     onToggleHud,
@@ -506,6 +584,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
               lineHeight={lineHeight}
               horizontalPadding={horizontalPadding}
               width={width}
+              ttsHighlight={ttsHighlight}
             />
           </Animated.View>
 
@@ -598,6 +677,17 @@ export function PageTurnStage(props: PageTurnStageProps) {
         hasNext={props.nextPage != null}
         backgroundColorHex={props.theme.background}
         textColorHex={props.theme.text}
+        highlightColorHex={props.theme.ttsHighlight}
+        highlightIsTitle={Boolean(props.ttsHighlight?.isTitle)}
+        highlightBlockIndex={
+          props.ttsHighlight && !props.ttsHighlight.isTitle ? props.ttsHighlight.blockIndex : -1
+        }
+        highlightStart={
+          props.ttsHighlight && !props.ttsHighlight.isTitle ? props.ttsHighlight.startOffset : 0
+        }
+        highlightEnd={
+          props.ttsHighlight && !props.ttsHighlight.isTitle ? props.ttsHighlight.endOffset : 0
+        }
         fontSize={props.fontSize}
         lineHeight={props.lineHeight}
         horizontalPadding={props.horizontalPadding}
@@ -626,6 +716,7 @@ export function PageTurnStage(props: PageTurnStageProps) {
         hasPrevChapter={props.hasPrevChapter}
         hasNextChapter={props.hasNextChapter}
         hudOpen={props.hudOpen}
+        ttsHighlight={props.ttsHighlight}
         onNextPage={props.onNextPage}
         onPrevPage={props.onPrevPage}
         onToggleHud={props.onToggleHud}

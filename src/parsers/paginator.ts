@@ -26,6 +26,19 @@ export interface ReaderPage {
   lines: string[];
 }
 
+export interface TtsSegment {
+  /** Clean spoken text passed to Speech.speak() */
+  text: string;
+  /** True if this segment represents the chapter title on page 0 */
+  isTitle: boolean;
+  /** Target block index inside `page.blocks` (-1 when `isTitle` is true) */
+  blockIndex: number;
+  /** Inclusive UTF-16 start offset inside `page.blocks[blockIndex].text` */
+  startOffset: number;
+  /** Exclusive UTF-16 end offset inside `page.blocks[blockIndex].text` */
+  endOffset: number;
+}
+
 const NO_LINE_START_CHARS = new Set([
   '，', '。', '、', '！', '？', '；', '：', '”', '’', '）', '》', '】', '」', '』',
   ',', '.', '!', '?', ';', ':', ')', ']', '}', '…', '—',
@@ -60,6 +73,115 @@ export function getPageSpeechText(page: ReaderPage | null | undefined): string {
     return body ? `${page.chapterTitle.trim()}。\n${body}` : page.chapterTitle.trim();
   }
   return body;
+}
+
+const SENTENCE_END_RE = /[。！？!?；;…]+(?:[”’」』】）》"'）])*/g;
+const SOFT_CLAUSE_RE = /[，,、：:]+(?:[”’」』】）》"'）])*/g;
+const MAX_SOFT_SENTENCE_LEN = 88;
+
+function pushTrimmedRange(
+  raw: string,
+  rangeStart: number,
+  rangeEnd: number,
+  blockIndex: number,
+  out: TtsSegment[]
+) {
+  let s = rangeStart;
+  let e = rangeEnd;
+  while (s < e && (raw[s] === '\u3000' || /\s/.test(raw[s]))) s++;
+  while (e > s && (raw[e - 1] === '\u3000' || /\s/.test(raw[e - 1]))) e--;
+  if (e <= s) return;
+  const text = raw.slice(s, e);
+  if (text === '（本章暂无内容）') return;
+  out.push({
+    text,
+    isTitle: false,
+    blockIndex,
+    startOffset: s,
+    endOffset: e,
+  });
+}
+
+function splitLongSpanByClause(
+  raw: string,
+  spanStart: number,
+  spanEnd: number,
+  blockIndex: number,
+  out: TtsSegment[]
+) {
+  if (spanEnd - spanStart <= MAX_SOFT_SENTENCE_LEN) {
+    pushTrimmedRange(raw, spanStart, spanEnd, blockIndex, out);
+    return;
+  }
+
+  const sub = raw.slice(spanStart, spanEnd);
+  SOFT_CLAUSE_RE.lastIndex = 0;
+  const cuts: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = SOFT_CLAUSE_RE.exec(sub)) !== null) {
+    cuts.push(spanStart + m.index + m[0].length);
+  }
+
+  if (cuts.length === 0) {
+    pushTrimmedRange(raw, spanStart, spanEnd, blockIndex, out);
+    return;
+  }
+
+  let chunkStart = spanStart;
+  let lastValidCut = -1;
+  for (const cut of cuts) {
+    if (cut - chunkStart >= MAX_SOFT_SENTENCE_LEN && lastValidCut > chunkStart) {
+      pushTrimmedRange(raw, chunkStart, lastValidCut, blockIndex, out);
+      chunkStart = lastValidCut;
+    }
+    lastValidCut = cut;
+    if (cut - chunkStart >= MAX_SOFT_SENTENCE_LEN) {
+      pushTrimmedRange(raw, chunkStart, cut, blockIndex, out);
+      chunkStart = cut;
+      lastValidCut = -1;
+    }
+  }
+  if (chunkStart < spanEnd) {
+    pushTrimmedRange(raw, chunkStart, spanEnd, blockIndex, out);
+  }
+}
+
+/**
+ * Splits a paginated reader page into sentence-level TTS segments with exact
+ * UTF-16 character offsets inside each `page.blocks[blockIndex].text`.
+ */
+export function buildPageTtsSegments(page: ReaderPage | null | undefined): TtsSegment[] {
+  if (!page) return [];
+  const segments: TtsSegment[] = [];
+
+  if (page.isFirstPageOfChapter && page.chapterTitle.trim()) {
+    segments.push({
+      text: page.chapterTitle.trim(),
+      isTitle: true,
+      blockIndex: -1,
+      startOffset: 0,
+      endOffset: page.chapterTitle.length,
+    });
+  }
+
+  for (let blockIndex = 0; blockIndex < page.blocks.length; blockIndex++) {
+    const raw = page.blocks[blockIndex].text;
+    if (!raw || raw.trim() === '（本章暂无内容）') continue;
+
+    SENTENCE_END_RE.lastIndex = 0;
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+    while ((match = SENTENCE_END_RE.exec(raw)) !== null) {
+      const end = match.index + match[0].length;
+      splitLongSpanByClause(raw, cursor, end, blockIndex, segments);
+      cursor = end;
+    }
+    if (cursor < raw.length) {
+      splitLongSpanByClause(raw, cursor, raw.length, blockIndex, segments);
+    }
+  }
+
+  return segments;
 }
 
 /**
