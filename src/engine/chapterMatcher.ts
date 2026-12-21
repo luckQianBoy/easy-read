@@ -1,19 +1,8 @@
 import type { TocEntry } from '@/engine/legadoTypes';
+import { extractChapterOrderNumber } from '@/engine/tocNormalizer';
 
 function normalizeChapterTitle(title: string): string {
   return title.replace(/[\s\u3000:：、.\-—_()（）【】]/g, '').toLowerCase();
-}
-
-function extractChapterNumber(title: string): number | null {
-  const arabicMatch = /(?:第\s*|chapter\s*)(\d+)/i.exec(title);
-  if (arabicMatch?.[1]) {
-    return Number(arabicMatch[1]);
-  }
-  const leadingNum = /^\s*(\d+)[\s.、:：]/.exec(title);
-  if (leadingNum?.[1]) {
-    return Number(leadingNum[1]);
-  }
-  return null;
 }
 
 /**
@@ -35,10 +24,10 @@ export function findMatchingChapterIndex(
     if (exactIdx >= 0) return exactIdx;
   }
 
-  const targetNum = extractChapterNumber(currentChapterTitle);
+  const targetNum = extractChapterOrderNumber(currentChapterTitle);
   if (targetNum !== null) {
     const numIdx = newToc.findIndex(
-      (entry) => extractChapterNumber(entry.title) === targetNum
+      (entry) => extractChapterOrderNumber(entry.title) === targetNum
     );
     if (numIdx >= 0) return numIdx;
   }

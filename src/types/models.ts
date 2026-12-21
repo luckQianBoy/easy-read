@@ -5,6 +5,7 @@ export type ComicOrientation = 'portrait' | 'landscape';
 export type ComicReadMode = 'vertical' | 'horizontal';
 export type ReaderThemeId = 'light' | 'sepia' | 'green' | 'dark';
 export type ShelfLayout = 'grid' | 'list';
+export type TtsEngineId = 'system' | 'edge' | 'azure';
 
 export interface Book {
   id: string;
@@ -57,6 +58,25 @@ export interface BookSourceRecord {
   updatedAt: number;
 }
 
+export type SourceSubscriptionKind = 'legado' | 'venera_index' | 'venera_single';
+
+export interface SourceSubscription {
+  id: string;
+  name: string;
+  url: string;
+  kind: SourceSubscriptionKind;
+  bookType: 'novel' | 'comic';
+  groupName: string;
+  selectedKeys: string[];
+  intervalHours: number; // 0 = manual only, 24 = daily, 72 = 3 days, 168 = weekly
+  autoUpdate: boolean;
+  enabled: boolean;
+  lastSyncedAt: number;
+  lastSourceCount: number;
+  lastError: string | null;
+  createdAt: number;
+}
+
 export interface ReplaceRule {
   id: string;
   name: string;
@@ -77,4 +97,11 @@ export interface ReaderSettings {
   comicReadMode: ComicReadMode;
   shelfLayout: ShelfLayout;
   ttsRate: number;
+  ttsEngine: TtsEngineId;
+  ttsSystemVoice: string;
+  edgeVoice: string;
+  azureSpeechKey: string;
+  azureSpeechRegion: string;
+  azureVoice: string;
+  azureStyle: string;
 }

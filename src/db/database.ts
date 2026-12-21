@@ -2,7 +2,12 @@ import * as SQLite from 'expo-sqlite';
 import { Platform } from 'react-native';
 
 import { SEED_BOOKS, SEED_REPLACE_RULES, SEED_SOURCES } from '@/db/seedData';
-import { deleteBookChapterFiles, saveChapterContent } from '@/db/storage';
+import {
+  deleteBookChapterFiles,
+  getBooksChapterCacheSizeBytes,
+  saveChapterContent,
+} from '@/db/storage';
+import { mergeOnlineTocWithExistingCache } from '@/engine/chapterCachePlanner';
 import type {
   Book,
   BookOrigin,
@@ -11,6 +16,8 @@ import type {
   Chapter,
   ReaderSettings,
   ReplaceRule,
+  SourceSubscription,
+  SourceSubscriptionKind,
 } from '@/types/models';
 
 const DB_NAME = 'easyread.db';
@@ -25,6 +32,13 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   comicReadMode: 'vertical',
   shelfLayout: 'grid',
   ttsRate: 1.0,
+  ttsEngine: 'edge',
+  ttsSystemVoice: '',
+  edgeVoice: 'zh-CN-XiaoxiaoNeural',
+  azureSpeechKey: '',
+  azureSpeechRegion: 'eastasia',
+  azureVoice: 'zh-CN-XiaoxiaoNeural',
+  azureStyle: 'narration-relaxed',
 };
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -35,6 +49,7 @@ const webState = {
   books: new Map<string, Book>(),
   chapters: new Map<string, Chapter[]>(),
   sources: new Map<string, BookSourceRecord>(),
+  subscriptions: new Map<string, SourceSubscription>(),
   rules: new Map<string, ReplaceRule>(),
   settings: { ...DEFAULT_READER_SETTINGS },
 };
@@ -103,6 +118,23 @@ interface RuleRow {
   scope: string;
 }
 
+interface SubscriptionRow {
+  id: string;
+  name: string;
+  url: string;
+  kind: string;
+  book_type: string;
+  group_name: string;
+  selected_keys: string;
+  interval_hours: number;
+  auto_update: number;
+  enabled: number;
+  last_synced_at: number;
+  last_source_count: number;
+  last_error: string | null;
+  created_at: number;
+}
+
 function mapBook(row: BookRow): Book {
   return {
     id: row.id,
@@ -165,6 +197,32 @@ function mapRule(row: RuleRow): ReplaceRule {
     isRegex: row.is_regex === 1,
     enabled: row.enabled === 1,
     scope: row.scope,
+  };
+}
+
+function mapSubscription(row: SubscriptionRow): SourceSubscription {
+  let selectedKeys: string[] = [];
+  try {
+    const parsed = JSON.parse(row.selected_keys || '[]') as unknown;
+    if (Array.isArray(parsed)) selectedKeys = parsed.map(String);
+  } catch {
+    selectedKeys = [];
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    url: row.url,
+    kind: (row.kind as SourceSubscriptionKind) || 'legado',
+    bookType: row.book_type === 'comic' ? 'comic' : 'novel',
+    groupName: row.group_name,
+    selectedKeys,
+    intervalHours: row.interval_hours,
+    autoUpdate: row.auto_update === 1,
+    enabled: row.enabled === 1,
+    lastSyncedAt: row.last_synced_at,
+    lastSourceCount: row.last_source_count,
+    lastError: row.last_error ?? null,
+    createdAt: row.created_at,
   };
 }
 
@@ -270,6 +328,23 @@ export async function initDatabase(): Promise<void> {
     CREATE TABLE IF NOT EXISTS kv_settings (
       key TEXT PRIMARY KEY NOT NULL,
       value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS source_subscriptions (
+      id TEXT PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'legado',
+      book_type TEXT NOT NULL DEFAULT 'novel',
+      group_name TEXT NOT NULL DEFAULT '默认分组',
+      selected_keys TEXT NOT NULL DEFAULT '[]',
+      interval_hours INTEGER NOT NULL DEFAULT 24,
+      auto_update INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_synced_at INTEGER NOT NULL DEFAULT 0,
+      last_source_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at INTEGER NOT NULL DEFAULT 0
     );
   `);
 
@@ -571,39 +646,66 @@ export async function insertOnlineBookWithToc(
   book: Book,
   tocEntries: { title: string; url: string }[]
 ): Promise<void> {
-  const preparedChapters: Chapter[] = tocEntries.map((entry, i) => ({
-    id: `${book.id}_ch_${i}`,
-    bookId: book.id,
-    chapterIndex: i,
-    title: entry.title,
-    url: entry.url,
-    localPath: null,
-    wordCount: 0,
-    isCached: false,
-  }));
-
   if (Platform.OS === 'web') {
-    webState.books.set(book.id, { ...book, totalChapters: preparedChapters.length });
+    const existingBook = webState.books.get(book.id);
+    const existingChapters = webState.chapters.get(book.id) ?? [];
+    const preparedChapters = mergeOnlineTocWithExistingCache(book.id, tocEntries, existingChapters);
+    const clampedChapterIndex = existingBook
+      ? Math.min(existingBook.currentChapterIndex, Math.max(0, preparedChapters.length - 1))
+      : book.currentChapterIndex;
+    webState.books.set(book.id, {
+      ...book,
+      inShelf: Boolean(existingBook?.inShelf || book.inShelf),
+      totalChapters: preparedChapters.length,
+      currentChapterIndex: clampedChapterIndex,
+      currentPageIndex: existingBook ? existingBook.currentPageIndex : book.currentPageIndex,
+      lastOpenedAt: existingBook?.lastOpenedAt ?? book.lastOpenedAt,
+      createdAt: existingBook?.createdAt ?? book.createdAt,
+    });
     webState.chapters.set(book.id, preparedChapters);
     return;
   }
 
   const db = await getDb();
   await db.withTransactionAsync(async () => {
+    const existingBookRow = await db.getFirstAsync<BookRow>(
+      'SELECT * FROM books WHERE id = ?;',
+      [book.id]
+    );
+    const existingChapterRows = await db.getAllAsync<ChapterRow>(
+      'SELECT * FROM chapters WHERE book_id = ?;',
+      [book.id]
+    );
+    const preparedChapters = mergeOnlineTocWithExistingCache(
+      book.id,
+      tocEntries,
+      existingChapterRows.map(mapChapter)
+    );
+
+    const preservedInShelf = existingBookRow ? existingBookRow.in_shelf !== 0 || book.inShelf : book.inShelf;
+    const preservedChapterIdx = existingBookRow
+      ? Math.min(existingBookRow.current_chapter_index, Math.max(0, preparedChapters.length - 1))
+      : book.currentChapterIndex;
+    const preservedPageIdx = existingBookRow
+      ? existingBookRow.current_page_index
+      : book.currentPageIndex;
+    const preservedLastOpenedAt = existingBookRow?.last_opened_at ?? book.lastOpenedAt ?? 0;
+    const preservedCreatedAt = existingBookRow?.created_at ?? book.createdAt;
+
     await db.runAsync(
       `INSERT OR REPLACE INTO books (
         id, title, author, book_type, origin, in_shelf, source_id, source_name,
         book_url, cover_url, cover_color, intro, total_chapters,
         current_chapter_index, current_page_index, latest_chapter_title,
-        unread_count, last_read_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        unread_count, last_read_at, last_opened_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
       [
         book.id,
         book.title,
         book.author,
         book.bookType,
         book.origin,
-        book.inShelf ? 1 : 0,
+        preservedInShelf ? 1 : 0,
         book.sourceId,
         book.sourceName,
         book.bookUrl,
@@ -611,12 +713,13 @@ export async function insertOnlineBookWithToc(
         book.coverColor,
         book.intro,
         preparedChapters.length,
-        book.currentChapterIndex,
-        book.currentPageIndex,
+        preservedChapterIdx,
+        preservedPageIdx,
         book.latestChapterTitle,
         book.unreadCount,
         book.lastReadAt,
-        book.createdAt,
+        preservedLastOpenedAt,
+        preservedCreatedAt,
       ]
     );
 
@@ -626,10 +729,98 @@ export async function insertOnlineBookWithToc(
         `INSERT INTO chapters (
           id, book_id, chapter_index, title, url, local_path, word_count, is_cached
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
-        [ch.id, ch.bookId, ch.chapterIndex, ch.title, ch.url, null, 0, 0]
+        [
+          ch.id,
+          ch.bookId,
+          ch.chapterIndex,
+          ch.title,
+          ch.url,
+          ch.localPath,
+          ch.wordCount,
+          ch.isCached ? 1 : 0,
+        ]
       );
     }
   });
+}
+
+export async function clearOnlineBookCache(bookId: string): Promise<void> {
+  await deleteBookChapterFiles(bookId);
+  if (Platform.OS === 'web') {
+    const list = webState.chapters.get(bookId);
+    if (list) {
+      webState.chapters.set(
+        bookId,
+        list.map((c) => ({ ...c, localPath: null, wordCount: 0, isCached: false }))
+      );
+    }
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE chapters SET local_path = NULL, word_count = 0, is_cached = 0 WHERE book_id = ?;`,
+    [bookId]
+  );
+}
+
+export async function getOnlineCacheStats(): Promise<{
+  bytes: number;
+  cachedChapters: number;
+  onlineBooks: number;
+}> {
+  if (Platform.OS === 'web') {
+    const onlineIds: string[] = [];
+    let cachedChapters = 0;
+    for (const b of webState.books.values()) {
+      if (b.origin !== 'online') continue;
+      onlineIds.push(b.id);
+      const chs = webState.chapters.get(b.id) ?? [];
+      cachedChapters += chs.filter((c) => c.isCached).length;
+    }
+    const bytes = await getBooksChapterCacheSizeBytes(onlineIds);
+    return { bytes, cachedChapters, onlineBooks: onlineIds.length };
+  }
+
+  const db = await getDb();
+  const onlineRows = await db.getAllAsync<{ id: string }>(
+    `SELECT id FROM books WHERE origin = 'online';`
+  );
+  const countRow = await db.getFirstAsync<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM chapters
+     WHERE is_cached = 1 AND book_id IN (SELECT id FROM books WHERE origin = 'online');`
+  );
+  const bytes = await getBooksChapterCacheSizeBytes(onlineRows.map((r) => r.id));
+  return {
+    bytes,
+    cachedChapters: countRow?.cnt ?? 0,
+    onlineBooks: onlineRows.length,
+  };
+}
+
+export async function clearAllOnlineBooksCache(): Promise<number> {
+  if (Platform.OS === 'web') {
+    let clearedBooks = 0;
+    for (const b of webState.books.values()) {
+      if (b.origin !== 'online') continue;
+      await clearOnlineBookCache(b.id);
+      clearedBooks++;
+    }
+    return clearedBooks;
+  }
+
+  const db = await getDb();
+  const onlineRows = await db.getAllAsync<{ id: string }>(
+    `SELECT id FROM books WHERE origin = 'online';`
+  );
+  for (const row of onlineRows) {
+    await deleteBookChapterFiles(row.id);
+  }
+  await db.runAsync(
+    `UPDATE chapters
+     SET local_path = NULL, word_count = 0, is_cached = 0
+     WHERE book_id IN (SELECT id FROM books WHERE origin = 'online');`
+  );
+  return onlineRows.length;
 }
 
 export async function markChapterCached(
@@ -806,6 +997,21 @@ export async function toggleBookSourceEnabled(id: string, enabled: boolean): Pro
   await db.runAsync('UPDATE book_sources SET enabled = ? WHERE id = ?;', [enabled ? 1 : 0, id]);
 }
 
+export async function updateBookSourceRawJson(id: string, rawJson: string): Promise<void> {
+  const now = Date.now();
+  if (Platform.OS === 'web') {
+    const src = webState.sources.get(id);
+    if (src) webState.sources.set(id, { ...src, rawJson, updatedAt: now });
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('UPDATE book_sources SET raw_json = ?, updated_at = ? WHERE id = ?;', [
+    rawJson,
+    now,
+    id,
+  ]);
+}
+
 export async function upsertBookSourcesBatch(sources: BookSourceRecord[]): Promise<void> {
   if (sources.length === 0) return;
   if (Platform.OS === 'web') {
@@ -894,6 +1100,95 @@ export async function deleteBookSource(id: string): Promise<void> {
   }
   const db = await getDb();
   await db.runAsync('DELETE FROM book_sources WHERE id = ?;', [id]);
+}
+
+export async function applySubscriptionBookSourceDiff(
+  toUpsert: BookSourceRecord[],
+  toRemoveIds: string[]
+): Promise<void> {
+  if (toUpsert.length === 0 && toRemoveIds.length === 0) return;
+  if (Platform.OS === 'web') {
+    for (const id of toRemoveIds) webState.sources.delete(id);
+    for (const source of toUpsert) webState.sources.set(source.id, { ...source });
+    return;
+  }
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    for (const id of toRemoveIds) {
+      await db.runAsync('DELETE FROM book_sources WHERE id = ?;', [id]);
+    }
+    for (const source of toUpsert) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO book_sources (
+          id, name, url, group_name, book_type, enabled, latency_ms, rule_summary, raw_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          source.id,
+          source.name,
+          source.url,
+          source.groupName,
+          source.bookType,
+          source.enabled ? 1 : 0,
+          source.latencyMs,
+          source.ruleSummary,
+          source.rawJson,
+          source.updatedAt,
+        ]
+      );
+    }
+  });
+}
+
+// --- Source Subscriptions (Periodic Auto-Update) ---
+export async function listSourceSubscriptions(): Promise<SourceSubscription[]> {
+  if (Platform.OS === 'web') {
+    return Array.from(webState.subscriptions.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  const db = await getDb();
+  const rows = await db.getAllAsync<SubscriptionRow>(
+    'SELECT * FROM source_subscriptions ORDER BY created_at DESC;'
+  );
+  return rows.map(mapSubscription);
+}
+
+export async function upsertSourceSubscription(sub: SourceSubscription): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.subscriptions.set(sub.id, { ...sub, selectedKeys: [...sub.selectedKeys] });
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR REPLACE INTO source_subscriptions (
+      id, name, url, kind, book_type, group_name, selected_keys,
+      interval_hours, auto_update, enabled, last_synced_at,
+      last_source_count, last_error, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    [
+      sub.id,
+      sub.name,
+      sub.url,
+      sub.kind,
+      sub.bookType,
+      sub.groupName,
+      JSON.stringify(sub.selectedKeys ?? []),
+      sub.intervalHours,
+      sub.autoUpdate ? 1 : 0,
+      sub.enabled ? 1 : 0,
+      sub.lastSyncedAt,
+      sub.lastSourceCount,
+      sub.lastError,
+      sub.createdAt,
+    ]
+  );
+}
+
+export async function deleteSourceSubscription(id: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.subscriptions.delete(id);
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('DELETE FROM source_subscriptions WHERE id = ?;', [id]);
 }
 
 // --- Replace / Purification Rules ---

@@ -1,5 +1,6 @@
 import { buildLegadoRequest, executeLegadoRequest } from '@/engine/httpClient';
 import { parseRawLegadoSource, type RequestFetcher } from '@/engine/sourceRunner';
+import { checkVeneraSourceConnectivity, isVeneraSourceRecord } from '@/engine/veneraRuntime';
 import type { BookSourceRecord } from '@/types/models';
 
 export interface SourceCheckResult {
@@ -26,6 +27,10 @@ export async function checkSingleSourceConnectivity(
   timeoutMs = 7000,
   fetcher: RequestFetcher = executeLegadoRequest
 ): Promise<SourceCheckResult> {
+  if (isVeneraSourceRecord(record)) {
+    return checkVeneraSourceConnectivity(record, Math.max(timeoutMs, 8000));
+  }
+
   const raw = parseRawLegadoSource(record);
   const baseUrl = raw?.bookSourceUrl || record.url;
   const keyword = raw?.ruleSearch?.checkKeyWord || '诡秘';

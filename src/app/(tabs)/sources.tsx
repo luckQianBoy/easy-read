@@ -6,6 +6,8 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Keyboard,
+  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -29,8 +31,49 @@ import {
   type CheckSourcesProgress,
 } from '@/engine/sourceChecker';
 import { debugBookSource } from '@/engine/sourceRunner';
+import {
+  BUILTIN_SUBSCRIPTION_PRESETS,
+  type BuiltinSubscriptionPreset,
+  createSubscriptionFromPreset,
+  formatRelativeSyncTime,
+  NOVEL_TICKMAO_EXTENDED_URL,
+  NOVEL_TICKMAO_FULL_URL,
+  stableSubscriptionId,
+  SUBSCRIPTION_INTERVAL_OPTIONS,
+} from '@/engine/sourceSubscription';
+import {
+  buildVeneraBookSourceRecord,
+  buildVeneraFetchCandidates,
+  fetchTextWithMirrors,
+  inspectVeneraSourceCapabilities,
+  isVeneraJsSourceCode,
+  isVeneraSourceRecord,
+  loginVeneraSource,
+  logoutVeneraSource,
+  parseVeneraIndexJson,
+  parseVeneraSourceEnvelope,
+  updateVeneraSourceSettings,
+  VENERA_CN_INDEX_URL,
+  VENERA_OFFICIAL_INDEX_URL,
+  type VeneraIndexEntry,
+  type VeneraSourceCapabilities,
+} from '@/engine/veneraRuntime';
 import { useLibraryStore } from '@/store/useLibraryStore';
-import type { BookSourceRecord } from '@/types/models';
+import type { BookSourceRecord, SourceSubscription } from '@/types/models';
+
+const RECOMMENDED_VENERA_KEYS = new Set([
+  'copy_manga',
+  'baozi',
+  'dm5',
+  'manhuaren',
+  'ikmmh_v2',
+  'guazimanhua',
+  'ffppt',
+  'Komiic',
+  'picacg',
+  'manwaba',
+  'zaimanhua',
+]);
 
 interface SourceGroup {
   name: string;
@@ -46,17 +89,49 @@ type ListRow =
 export default function SourcesScreen() {
   const isDark = useColorScheme() === 'dark';
   const sources = useLibraryStore((s) => s.sources);
+  const subscriptions = useLibraryStore((s) => s.subscriptions);
+  const syncingSubscriptionIds = useLibraryStore((s) => s.syncingSubscriptionIds);
   const importBookSources = useLibraryStore((s) => s.importBookSources);
   const toggleSource = useLibraryStore((s) => s.toggleSource);
   const removeSource = useLibraryStore((s) => s.removeSource);
   const removeSourcesBatch = useLibraryStore((s) => s.removeSourcesBatch);
   const updateSourcesStatusBatch = useLibraryStore((s) => s.updateSourcesStatusBatch);
+  const updateSourceRawJson = useLibraryStore((s) => s.updateSourceRawJson);
+  const saveSubscription = useLibraryStore((s) => s.saveSubscription);
+  const removeSubscription = useLibraryStore((s) => s.removeSubscription);
+  const syncSubscription = useLibraryStore((s) => s.syncSubscription);
+  const syncDueSubscriptions = useLibraryStore((s) => s.syncDueSubscriptions);
 
   // Import modal state
   const [modalVisible, setModalVisible] = useState(false);
   const [importGroupInput, setImportGroupInput] = useState('');
   const [inputText, setInputText] = useState('');
+  const [saveAsSubscription, setSaveAsSubscription] = useState(true);
   const [busy, setBusy] = useState(false);
+
+  // Subscriptions manager modal state
+  const [subsModalVisible, setSubsModalVisible] = useState(false);
+
+  // Venera index picker modal state
+  const [veneraPicker, setVeneraPicker] = useState<{
+    groupName: string;
+    sourceUrl: string;
+    saveSubscription: boolean;
+    entries: VeneraIndexEntry[];
+  } | null>(null);
+  const [veneraFilter, setVeneraFilter] = useState('');
+  const [veneraSelectedKeys, setVeneraSelectedKeys] = useState<Record<string, boolean>>({});
+  const [veneraImporting, setVeneraImporting] = useState<{ done: number; total: number } | null>(
+    null
+  );
+
+  // Venera source config & login modal state
+  const [configTarget, setConfigTarget] = useState<BookSourceRecord | null>(null);
+  const [configCaps, setConfigCaps] = useState<VeneraSourceCapabilities | null>(null);
+  const [configDraftSettings, setConfigDraftSettings] = useState<Record<string, unknown>>({});
+  const [loginAccount, setLoginAccount] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginBusy, setLoginBusy] = useState(false);
 
   // Group expand/collapse state (stores expanded group names)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -167,34 +242,366 @@ export default function SourcesScreen() {
     }
   };
 
-  // --- Import Handlers (always assigns a shared batch group name) ---
+  const installedVeneraKeys = useMemo(() => {
+    const map = new Map<string, BookSourceRecord>();
+    for (const s of sources) {
+      const env = parseVeneraSourceEnvelope(s);
+      if (env?.key) map.set(env.key, s);
+    }
+    return map;
+  }, [sources]);
+
+  const filteredVeneraEntries = useMemo(() => {
+    if (!veneraPicker) return [];
+    const q = veneraFilter.trim().toLowerCase();
+    if (!q) return veneraPicker.entries;
+    return veneraPicker.entries.filter(
+      (e) =>
+        e.name.toLowerCase().includes(q) ||
+        e.key.toLowerCase().includes(q) ||
+        e.fileName.toLowerCase().includes(q)
+    );
+  }, [veneraPicker, veneraFilter]);
+
+  const selectedVeneraEntries = useMemo(() => {
+    if (!veneraPicker) return [];
+    return veneraPicker.entries.filter((e) => veneraSelectedKeys[e.key]);
+  }, [veneraPicker, veneraSelectedKeys]);
+
+  const openVeneraIndexPicker = (
+    entries: VeneraIndexEntry[],
+    groupName: string,
+    sourceUrl: string,
+    shouldSaveSubscription: boolean
+  ) => {
+    const initial: Record<string, boolean> = {};
+    let pickedAny = false;
+    for (const entry of entries) {
+      if (RECOMMENDED_VENERA_KEYS.has(entry.key)) {
+        initial[entry.key] = true;
+        pickedAny = true;
+      }
+    }
+    if (!pickedAny) {
+      for (const entry of entries.slice(0, 8)) {
+        initial[entry.key] = true;
+      }
+    }
+    setVeneraSelectedKeys(initial);
+    setVeneraFilter('');
+    setVeneraPicker({ groupName, sourceUrl, saveSubscription: shouldSaveSubscription, entries });
+    setInputText('');
+    setImportGroupInput('');
+    setModalVisible(false);
+  };
+
+  const handleConfirmVeneraPickerImport = async () => {
+    if (!veneraPicker || selectedVeneraEntries.length === 0 || veneraImporting) return;
+    const targets = selectedVeneraEntries;
+    setVeneraImporting({ done: 0, total: targets.length });
+
+    const records: BookSourceRecord[] = [];
+    const failedNames: string[] = [];
+    let cursor = 0;
+    let done = 0;
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const entry = targets[cursor++];
+        try {
+          const { text, resolvedUrl } = await fetchTextWithMirrors(entry.downloadUrls, 12_000);
+          const existing = installedVeneraKeys.get(entry.key);
+          const rec = buildVeneraBookSourceRecord(text, {
+            groupName: veneraPicker.groupName,
+            sourceUrl: resolvedUrl,
+            fallbackName: entry.name,
+            fallbackKey: entry.key,
+            fallbackVersion: entry.version,
+            existingRawJson: existing?.rawJson,
+          });
+          records.push(rec);
+        } catch {
+          failedNames.push(entry.name);
+        } finally {
+          done += 1;
+          setVeneraImporting({ done, total: targets.length });
+        }
+      }
+    };
+
+    try {
+      const workerCount = Math.min(4, targets.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      if (records.length === 0) {
+        Alert.alert('导入失败', '所选 Venera 漫画源均下载或解析失败，请检查网络后重试。');
+        return;
+      }
+
+      const count = await importBookSources(records);
+      if (veneraPicker.saveSubscription && veneraPicker.sourceUrl) {
+        const now = Date.now();
+        const existingSub = subscriptions.find(
+          (s) => s.url.trim().toLowerCase() === veneraPicker.sourceUrl.trim().toLowerCase()
+        );
+        await saveSubscription({
+          id: existingSub?.id ?? stableSubscriptionId(veneraPicker.sourceUrl),
+          name: existingSub?.name ?? veneraPicker.groupName,
+          url: veneraPicker.sourceUrl,
+          kind: 'venera_index',
+          bookType: 'comic',
+          groupName: veneraPicker.groupName,
+          selectedKeys: targets.map((e) => e.key),
+          intervalHours: existingSub?.intervalHours ?? 24,
+          autoUpdate: existingSub?.autoUpdate ?? true,
+          enabled: true,
+          lastSyncedAt: now,
+          lastSourceCount: count,
+          lastError: null,
+          createdAt: existingSub?.createdAt ?? now,
+        });
+      }
+      setExpandedGroups((prev) => ({ ...prev, [veneraPicker.groupName]: true }));
+      const groupName = veneraPicker.groupName;
+      const savedSub = veneraPicker.saveSubscription;
+      setVeneraPicker(null);
+
+      const failHint =
+        failedNames.length > 0 ? `\n以下 ${failedNames.length} 个未成功：${failedNames.join('、')}` : '';
+      const subHint = savedSub ? '\n已自动加入「订阅」并开启定期更新。' : '';
+      const loginHint = records.some((r) => r.ruleSummary.includes('支持登录'))
+        ? '\n提示：哔咔（Picacg）等需登录的源，请点开分组点击「配置」登录账号后即可搜看。'
+        : '';
+      Alert.alert(
+        'Venera 漫画源导入完成',
+        `已成功导入 ${count} 个漫画源到分组「${groupName}」。${subHint}${failHint}${loginHint}`
+      );
+    } finally {
+      setVeneraImporting(null);
+    }
+  };
+
+  // --- Group One-Tap Enable All / Disable All ---
+  const handleSetGroupEnabled = async (group: SourceGroup, enable: boolean) => {
+    if (group.items.length === 0) return;
+    await updateSourcesStatusBatch(
+      group.items.map((s) => ({
+        id: s.id,
+        enabled: enable,
+        ...(enable && s.latencyMs === -1 ? { latencyMs: null } : {}),
+      }))
+    );
+  };
+
+  // --- Subscription Handlers ---
+  const handleSubscribePreset = async (preset: BuiltinSubscriptionPreset) => {
+    const existing = subscriptions.find(
+      (s) => s.id === preset.id || s.url.trim().toLowerCase() === preset.url.trim().toLowerCase()
+    );
+    const sub = existing ?? createSubscriptionFromPreset(preset);
+    await saveSubscription(sub);
+    const res = await syncSubscription(sub.id);
+    if (res.ok) {
+      setExpandedGroups((prev) => ({ ...prev, [sub.groupName]: true }));
+      Alert.alert(
+        '订阅并同步成功',
+        `已订阅「${sub.name}」并同步 ${res.count} 条书源，后续将按周期自动更新。`
+      );
+    } else {
+      Alert.alert('订阅已保存，但本次同步失败', res.error || '请检查网络后点击「立即更新」重试。');
+    }
+  };
+
+  const handleSyncOneSubscription = async (sub: SourceSubscription) => {
+    const res = await syncSubscription(sub.id);
+    if (res.ok) {
+      Alert.alert('订阅已更新', `「${sub.name}」已同步最新 ${res.count} 条书源。`);
+    } else {
+      Alert.alert('更新失败', res.error || '无法拉取订阅链接，请稍后再试。');
+    }
+  };
+
+  const handleSyncAllSubscriptions = async () => {
+    if (subscriptions.length === 0) return;
+    const { updatedCount, failedCount } = await syncDueSubscriptions(true);
+    Alert.alert(
+      '订阅同步完成',
+      `成功更新 ${updatedCount} 个订阅${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}。`
+    );
+  };
+
+  const handleUpdateSubscriptionConfig = async (
+    sub: SourceSubscription,
+    patch: Partial<SourceSubscription>
+  ) => {
+    await saveSubscription({ ...sub, ...patch });
+  };
+
+  const handleDeleteSubscription = (sub: SourceSubscription) => {
+    Alert.alert(
+      '删除订阅',
+      `确定取消订阅「${sub.name}」吗？（已导入到本地分组「${sub.groupName}」的书源会保留，仅停止自动更新）`,
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '删除订阅',
+          style: 'destructive',
+          onPress: () => void removeSubscription(sub.id),
+        },
+      ]
+    );
+  };
+
+  // --- Venera Config & Account Login Modal ---
+  const openVeneraConfigModal = (src: BookSourceRecord) => {
+    const caps = inspectVeneraSourceCapabilities(src);
+    if (!caps) return;
+    const draft: Record<string, unknown> = {};
+    for (const field of caps.settings) {
+      draft[field.key] = field.value;
+    }
+    setConfigTarget(src);
+    setConfigCaps(caps);
+    setConfigDraftSettings(draft);
+    setLoginAccount(caps.username ?? '');
+    setLoginPassword('');
+  };
+
+  const handleVeneraLogin = async () => {
+    if (!configTarget || loginBusy) return;
+    if (!loginAccount.trim() || !loginPassword) {
+      Alert.alert('提示', '请输入账号和密码');
+      return;
+    }
+    setLoginBusy(true);
+    try {
+      const nextRawJson = await loginVeneraSource(configTarget, loginAccount.trim(), loginPassword);
+      await updateSourceRawJson(configTarget.id, nextRawJson);
+      const updatedRecord = { ...configTarget, rawJson: nextRawJson };
+      setConfigTarget(updatedRecord);
+      setConfigCaps(inspectVeneraSourceCapabilities(updatedRecord));
+      setLoginPassword('');
+      Alert.alert('登录成功', `「${configTarget.name}」账号已登录并保存凭证。`);
+    } catch (err) {
+      Alert.alert('登录失败', err instanceof Error ? err.message : String(err ?? '请检查账号密码或网络'));
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleVeneraLogout = async () => {
+    if (!configTarget || loginBusy) return;
+    setLoginBusy(true);
+    try {
+      const nextRawJson = await logoutVeneraSource(configTarget);
+      await updateSourceRawJson(configTarget.id, nextRawJson);
+      const updatedRecord = { ...configTarget, rawJson: nextRawJson };
+      setConfigTarget(updatedRecord);
+      setConfigCaps(inspectVeneraSourceCapabilities(updatedRecord));
+      Alert.alert('已退出登录', `已清除「${configTarget.name}」的登录凭证与 Cookie。`);
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleSaveVeneraSettings = async () => {
+    if (!configTarget) return;
+    const nextRawJson = updateVeneraSourceSettings(configTarget, configDraftSettings);
+    await updateSourceRawJson(configTarget.id, nextRawJson);
+    const updatedRecord = { ...configTarget, rawJson: nextRawJson };
+    setConfigTarget(updatedRecord);
+    setConfigCaps(inspectVeneraSourceCapabilities(updatedRecord));
+    Alert.alert('配置已保存', `「${configTarget.name}」线路与选项已生效。`);
+  };
+
+  // --- Import Handlers (supports Legado JSON, Venera index.json / GitHub repo, and single .js) ---
   const handleImportFromInput = async () => {
     const trimmed = inputText.trim();
     if (!trimmed) {
-      Alert.alert('提示', '请输入书源 JSON 内容或订阅 URL');
+      Alert.alert('提示', '请输入书源 JSON、Venera 仓库链接或单源 .js 链接');
       return;
     }
 
     setBusy(true);
     try {
       const isUrl = /^https?:\/\//i.test(trimmed);
-      let jsonPayload = trimmed;
+      let payload = trimmed;
+      let resolvedUrl = trimmed;
+      let repoHint: string | undefined;
+
       if (isUrl) {
-        const res = await fetch(trimmed);
-        if (!res.ok) throw new Error(`请求失败（HTTP ${res.status}）`);
-        jsonPayload = await res.text();
+        const candidates = buildVeneraFetchCandidates(trimmed);
+        repoHint = candidates.repoHint;
+        const fetched = await fetchTextWithMirrors(candidates.urls, 12_000);
+        payload = fetched.text;
+        resolvedUrl = fetched.resolvedUrl;
       }
 
-      const groupName = inferImportGroupName({
-        customName: importGroupInput,
-        url: isUrl ? trimmed : undefined,
-      });
+      const defaultGroup =
+        importGroupInput.trim() ||
+        (repoHint ? `Venera · ${repoHint.split('/')[1]}` : '') ||
+        inferImportGroupName({
+          customName: importGroupInput,
+          url: isUrl ? resolvedUrl : undefined,
+        });
 
-      const parsed = parseLegadoSourceJson(jsonPayload, groupName);
+      // 1. Venera repository `index.json`
+      if (isUrl) {
+        const veneraEntries = parseVeneraIndexJson(payload, resolvedUrl);
+        if (veneraEntries) {
+          openVeneraIndexPicker(
+            veneraEntries,
+            defaultGroup || 'Venera 漫画源',
+            resolvedUrl,
+            saveAsSubscription
+          );
+          return;
+        }
+      }
+
+      // 2. Single Venera `.js` ComicSource script
+      if (isVeneraJsSourceCode(payload)) {
+        const record = buildVeneraBookSourceRecord(payload, {
+          groupName: importGroupInput.trim() || 'Venera 漫画源',
+          sourceUrl: isUrl ? resolvedUrl : undefined,
+        });
+        await importBookSources([record]);
+        if (isUrl && saveAsSubscription) {
+          const now = Date.now();
+          await saveSubscription({
+            id: stableSubscriptionId(resolvedUrl),
+            name: record.name,
+            url: resolvedUrl,
+            kind: 'venera_single',
+            bookType: 'comic',
+            groupName: record.groupName,
+            selectedKeys: [],
+            intervalHours: 24,
+            autoUpdate: true,
+            enabled: true,
+            lastSyncedAt: now,
+            lastSourceCount: 1,
+            lastError: null,
+            createdAt: now,
+          });
+        }
+        setExpandedGroups((prev) => ({ ...prev, [record.groupName]: true }));
+        setInputText('');
+        setImportGroupInput('');
+        setModalVisible(false);
+        Alert.alert(
+          'Venera 漫画源导入成功',
+          `已导入漫画源「${record.name}」到分组「${record.groupName}」${isUrl && saveAsSubscription ? '，并已加入定期订阅。' : '。'}`
+        );
+        return;
+      }
+
+      // 3. Standard Legado 3.0 JSON
+      const parsed = parseLegadoSourceJson(payload, defaultGroup);
       if (parsed.length === 0) {
         Alert.alert(
           '未识别到有效书源',
-          '请确认内容符合 Legado 3.0 书源 JSON 格式（需包含 bookSourceName 与 bookSourceUrl）。'
+          '请确认内容符合 Legado 3.0 JSON 格式，或为有效的 Venera 漫画源链接（如 index.json / .js）。'
         );
         return;
       }
@@ -202,12 +609,38 @@ export default function SourcesScreen() {
       const count = await importBookSources(parsed);
       const novelCnt = parsed.filter((s) => s.bookType === 'novel').length;
       const comicCnt = parsed.filter((s) => s.bookType === 'comic').length;
+      if (isUrl && saveAsSubscription) {
+        const now = Date.now();
+        const existingSub = subscriptions.find(
+          (s) => s.url.trim().toLowerCase() === resolvedUrl.trim().toLowerCase()
+        );
+        await saveSubscription({
+          id: existingSub?.id ?? stableSubscriptionId(resolvedUrl),
+          name: existingSub?.name ?? defaultGroup,
+          url: resolvedUrl,
+          kind: 'legado',
+          bookType: comicCnt > novelCnt ? 'comic' : 'novel',
+          groupName: defaultGroup,
+          selectedKeys: [],
+          intervalHours: existingSub?.intervalHours ?? 24,
+          autoUpdate: existingSub?.autoUpdate ?? true,
+          enabled: true,
+          lastSyncedAt: now,
+          lastSourceCount: count,
+          lastError: null,
+          createdAt: existingSub?.createdAt ?? now,
+        });
+      }
       const breakdown = comicCnt > 0 ? `（小说 ${novelCnt} · 漫画 ${comicCnt}）` : '';
-      setExpandedGroups((prev) => ({ ...prev, [groupName]: true }));
+      const subSuffix = isUrl && saveAsSubscription ? '\n已自动加入「订阅」并开启定期更新。' : '';
+      setExpandedGroups((prev) => ({ ...prev, [defaultGroup]: true }));
       setInputText('');
       setImportGroupInput('');
       setModalVisible(false);
-      Alert.alert('导入成功', `已导入 ${count} 条书源${breakdown}到分组「${groupName}」。`);
+      Alert.alert(
+        '导入成功',
+        `已导入 ${count} 条书源${breakdown}到分组「${defaultGroup}」。${subSuffix}`
+      );
     } catch (err) {
       Alert.alert('导入失败', err instanceof Error ? err.message : '解析书源出错');
     } finally {
@@ -218,7 +651,7 @@ export default function SourcesScreen() {
   const handleImportJsonFile = async () => {
     try {
       const picked = await DocumentPicker.getDocumentAsync({
-        type: ['application/json', 'text/plain', '*/*'],
+        type: ['application/json', 'text/plain', 'application/javascript', 'text/javascript', '*/*'],
         copyToCacheDirectory: true,
         multiple: false,
       });
@@ -237,9 +670,22 @@ export default function SourcesScreen() {
         fileName: asset.name,
       });
 
+      if (isVeneraJsSourceCode(raw)) {
+        const record = buildVeneraBookSourceRecord(raw, {
+          groupName: importGroupInput.trim() || 'Venera 漫画源',
+          fallbackName: asset.name.replace(/\.js$/i, ''),
+        });
+        await importBookSources([record]);
+        setExpandedGroups((prev) => ({ ...prev, [record.groupName]: true }));
+        setImportGroupInput('');
+        setModalVisible(false);
+        Alert.alert('导入成功', `已导入 Venera 漫画源「${record.name}」到分组「${record.groupName}」。`);
+        return;
+      }
+
       const parsed = parseLegadoSourceJson(raw, groupName);
       if (parsed.length === 0) {
-        Alert.alert('未识别到有效书源', '该文件中未找到 Legado 3.0 书源配置。');
+        Alert.alert('未识别到有效书源', '该文件中未找到 Legado 3.0 JSON 或 Venera JS 漫画源。');
         return;
       }
 
@@ -376,20 +822,36 @@ export default function SourcesScreen() {
   };
 
   const openDebugModal = (src: BookSourceRecord) => {
+    const kw =
+      src.bookType === 'comic' && debugKeyword === '诡秘之主'
+        ? '海贼王'
+        : src.bookType !== 'comic' && debugKeyword === '海贼王'
+          ? '诡秘之主'
+          : debugKeyword;
+    setDebugKeyword(kw);
     setDebugTarget(src);
-    void runDebug(src, debugKeyword);
+    void runDebug(src, kw);
   };
 
   const handleLongPressSource = (item: BookSourceRecord) => {
+    const isVenera = isVeneraSourceRecord(item);
     Alert.alert(item.name, item.url, [
       { text: '取消', style: 'cancel' },
+      ...(isVenera
+        ? [
+            {
+              text: '配置 / 登录',
+              onPress: () => openVeneraConfigModal(item),
+            },
+          ]
+        : []),
       {
         text: '调试',
         onPress: () => openDebugModal(item),
       },
       {
         text: '删除书源',
-        style: 'destructive',
+        style: 'destructive' as const,
         onPress: () => void removeSource(item.id),
       },
     ]);
@@ -409,6 +871,18 @@ export default function SourcesScreen() {
           </Text>
         </View>
         <View style={styles.headerActions}>
+          <Pressable
+            onPress={() => setSubsModalVisible(true)}
+            style={[styles.chipBtn, { backgroundColor: cardBg }]}>
+            {syncingSubscriptionIds.length > 0 ? (
+              <ActivityIndicator size="small" color="#7C3AED" />
+            ) : (
+              <Ionicons name="sync-outline" size={14} color="#7C3AED" />
+            )}
+            <Text style={[styles.chipBtnText, { color: '#7C3AED' }]}>
+              {subscriptions.length > 0 ? `订阅(${subscriptions.length})` : '订阅'}
+            </Text>
+          </Pressable>
           {sources.length > 0 && (
             <>
               <Pressable
@@ -506,47 +980,75 @@ export default function SourcesScreen() {
                   { backgroundColor: cardBg },
                   expanded && styles.groupHeaderExpanded,
                 ]}>
-                {editMode && (
-                  <Pressable
-                    onPress={() => toggleSelectGroup(group)}
-                    hitSlop={8}
-                    style={{ marginRight: 8 }}>
-                    <Ionicons
-                      name={
-                        allGroupSelected
-                          ? 'checkbox'
-                          : someGroupSelected
-                            ? 'remove-circle'
-                            : 'square-outline'
-                      }
-                      size={20}
-                      color={allGroupSelected || someGroupSelected ? '#007AFF' : subTextColor}
-                    />
-                  </Pressable>
-                )}
+                <View style={styles.groupHeaderTop}>
+                  {editMode && (
+                    <Pressable
+                      onPress={() => toggleSelectGroup(group)}
+                      hitSlop={8}
+                      style={{ marginRight: 8 }}>
+                      <Ionicons
+                        name={
+                          allGroupSelected
+                            ? 'checkbox'
+                            : someGroupSelected
+                              ? 'remove-circle'
+                              : 'square-outline'
+                        }
+                        size={20}
+                        color={allGroupSelected || someGroupSelected ? '#007AFF' : subTextColor}
+                      />
+                    </Pressable>
+                  )}
 
-                <Ionicons
-                  name={expanded ? 'chevron-down' : 'chevron-forward'}
-                  size={16}
-                  color={subTextColor}
-                  style={{ marginRight: 6 }}
-                />
+                  <Ionicons
+                    name={expanded ? 'chevron-down' : 'chevron-forward'}
+                    size={16}
+                    color={subTextColor}
+                    style={{ marginRight: 6 }}
+                  />
 
-                <View style={{ flex: 1, marginRight: 8 }}>
-                  <Text style={[styles.groupName, { color: textColor }]} numberOfLines={1}>
-                    {group.name}
-                  </Text>
-                  <Text style={[styles.groupCount, { color: subTextColor }]}>
-                    启用 {group.enabledCount} / {group.items.length} 条
-                  </Text>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.groupName, { color: textColor }]} numberOfLines={1}>
+                      {group.name}
+                    </Text>
+                    <Text style={[styles.groupCount, { color: subTextColor }]}>
+                      启用 {group.enabledCount} / {group.items.length} 条
+                    </Text>
+                  </View>
                 </View>
 
                 {!editMode && (
                   <View style={styles.groupQuickActions}>
                     <Pressable
+                      onPress={() => void handleSetGroupEnabled(group, true)}
+                      disabled={group.enabledCount === group.items.length}
+                      hitSlop={4}
+                      style={[
+                        styles.groupMiniBtn,
+                        { backgroundColor: inputBg },
+                        group.enabledCount === group.items.length && { opacity: 0.45 },
+                      ]}>
+                      <Text style={{ color: '#28A745', fontSize: 11, fontWeight: '600' }}>
+                        全开
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void handleSetGroupEnabled(group, false)}
+                      disabled={group.enabledCount === 0}
+                      hitSlop={4}
+                      style={[
+                        styles.groupMiniBtn,
+                        { backgroundColor: inputBg },
+                        group.enabledCount === 0 && { opacity: 0.45 },
+                      ]}>
+                      <Text style={{ color: '#FF9500', fontSize: 11, fontWeight: '600' }}>
+                        全关
+                      </Text>
+                    </Pressable>
+                    <Pressable
                       onPress={() => void startConnectivityCheck(group.items, group.name)}
                       disabled={checking}
-                      hitSlop={6}
+                      hitSlop={4}
                       style={[styles.groupMiniBtn, { backgroundColor: inputBg }]}>
                       <Text style={{ color: '#007AFF', fontSize: 11, fontWeight: '600' }}>
                         测本组
@@ -554,7 +1056,7 @@ export default function SourcesScreen() {
                     </Pressable>
                     <Pressable
                       onPress={() => handleDeleteGroup(group)}
-                      hitSlop={6}
+                      hitSlop={4}
                       style={[styles.groupMiniBtn, { backgroundColor: inputBg }]}>
                       <Text style={{ color: '#FF3B30', fontSize: 11, fontWeight: '600' }}>
                         删组
@@ -569,10 +1071,21 @@ export default function SourcesScreen() {
           const src = item.source;
           const isSelected = Boolean(selectedIds[src.id]);
           const isUnreachable = src.latencyMs === -1;
+          const veneraEnv = parseVeneraSourceEnvelope(src);
+          const isVenera = veneraEnv !== null;
+          const isVeneraLogged = Boolean(
+            veneraEnv?.isLogged || veneraEnv?.data?.token || veneraEnv?.data?.account
+          );
 
           return (
             <Pressable
-              onPress={() => (editMode ? toggleSelectOne(src.id) : openDebugModal(src))}
+              onPress={() =>
+                editMode
+                  ? toggleSelectOne(src.id)
+                  : isVenera
+                    ? openVeneraConfigModal(src)
+                    : openDebugModal(src)
+              }
               onLongPress={() => !editMode && handleLongPressSource(src)}
               style={[
                 styles.sourceRow,
@@ -599,6 +1112,13 @@ export default function SourcesScreen() {
                   <View style={styles.typePill}>
                     <Text style={styles.typePillText}>{typeLabel(src.bookType)}</Text>
                   </View>
+                  {isVenera && (
+                    <View style={styles.veneraPill}>
+                      <Text style={styles.veneraPillText}>
+                        {isVeneraLogged ? 'Venera · 已登录' : 'Venera'}
+                      </Text>
+                    </View>
+                  )}
                   {src.latencyMs != null && (
                     <View
                       style={[
@@ -625,6 +1145,11 @@ export default function SourcesScreen() {
                   <Text style={[styles.sourceMeta, { color: subTextColor }]} numberOfLines={1}>
                     {src.ruleSummary} · {src.url}
                   </Text>
+                  {!editMode && isVenera && (
+                    <Pressable onPress={() => openVeneraConfigModal(src)} hitSlop={8}>
+                      <Text style={styles.configLink}>配置</Text>
+                    </Pressable>
+                  )}
                   {!editMode && (
                     <Pressable onPress={() => openDebugModal(src)} hitSlop={8}>
                       <Text style={styles.debugLink}>调试</Text>
@@ -684,55 +1209,707 @@ export default function SourcesScreen() {
         </View>
       )}
 
-      {/* Import Modal (with Group Name input) */}
+      {/* Import Modal (Legado JSON + Venera Repo/JS) */}
       <Modal
         visible={modalVisible}
         transparent
         animationType="slide"
         onRequestClose={() => setModalVisible(false)}>
-        <View style={styles.modalOverlay}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
           <View style={[styles.modalSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, { color: textColor }]}>导入 Legado 3.0 书源</Text>
+              <Text style={[styles.modalTitle, { color: textColor }]}>
+                导入书源 / Venera 漫画源
+              </Text>
               <Pressable onPress={() => setModalVisible(false)}>
                 <Text style={{ color: subTextColor, fontSize: 14 }}>关闭</Text>
               </Pressable>
             </View>
-            <Text style={[styles.modalDesc, { color: subTextColor }]}>
-              同一次导入的书源会自动归入同一个可折叠分组，方便后续批量管理或删除。
-            </Text>
+            <ScrollView
+              bounces={false}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}>
+              <Text style={[styles.modalDesc, { color: subTextColor }]}>
+                支持 Legado 3.0 小说/漫画 JSON、Venera 漫画仓库（index.json）或单源 .js，也可点击下方内置推荐源一键填入：
+              </Text>
+              <Pressable
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setInputText(NOVEL_TICKMAO_FULL_URL);
+                  setImportGroupInput('Tickmao 精选小说源');
+                }}
+                style={[styles.veneraQuickBtn, { backgroundColor: inputBg }]}>
+                <Ionicons name="book-outline" size={14} color="#007AFF" />
+                <Text style={[styles.veneraQuickBtnText, { color: '#007AFF' }]} numberOfLines={1}>
+                  小说推荐 1：Tickmao 精选校验源（387条 · 定期淘汰死源）
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setInputText(NOVEL_TICKMAO_EXTENDED_URL);
+                  setImportGroupInput('Tickmao 扩充小说源');
+                }}
+                style={[styles.veneraQuickBtn, { backgroundColor: inputBg }]}>
+                <Ionicons name="library-outline" size={14} color="#0284C7" />
+                <Text style={[styles.veneraQuickBtnText, { color: '#0284C7' }]} numberOfLines={1}>
+                  小说推荐 2：Tickmao 扩充小说源（991条 · 冷门补全）
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setInputText(VENERA_CN_INDEX_URL);
+                  setImportGroupInput('Venera 中文漫画源（直连修复）');
+                }}
+                style={[styles.veneraQuickBtn, { backgroundColor: inputBg }]}>
+                <Ionicons name="flash-outline" size={14} color="#16A34A" />
+                <Text style={[styles.veneraQuickBtnText, { color: '#16A34A' }]} numberOfLines={1}>
+                  漫画推荐 1：中文直连修复源（拷贝/包子/动漫屋/漫画人 64 源）
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  Keyboard.dismiss();
+                  setInputText(VENERA_OFFICIAL_INDEX_URL);
+                  setImportGroupInput('Venera 官方漫画源');
+                }}
+                style={[styles.veneraQuickBtn, { backgroundColor: inputBg }]}>
+                <Ionicons name="sparkles-outline" size={14} color="#7C3AED" />
+                <Text style={styles.veneraQuickBtnText} numberOfLines={1}>
+                  漫画推荐 2：官方 venera-configs（含哔咔 Picacg · 部分需代理）
+                </Text>
+              </Pressable>
+              <TextInput
+                value={importGroupInput}
+                onChangeText={setImportGroupInput}
+                placeholder="分组名称（可选，留空自动按文件名或仓库命名）"
+                placeholderTextColor={subTextColor}
+                style={[styles.groupInput, { backgroundColor: inputBg, color: textColor }]}
+              />
+              <TextInput
+                value={inputText}
+                onChangeText={setInputText}
+                multiline
+                placeholder='粘贴订阅链接、GitHub 仓库链接、.js 或 Legado JSON'
+                placeholderTextColor={subTextColor}
+                style={[styles.modalInput, { backgroundColor: inputBg, color: textColor }]}
+              />
+              <View style={styles.subToggleRow}>
+                <View style={{ flex: 1, marginRight: 10 }}>
+                  <Text style={{ fontSize: 13, fontWeight: '600', color: textColor }}>
+                    保存为定期自动更新订阅
+                  </Text>
+                  <Text style={{ fontSize: 11, color: subTextColor, marginTop: 2 }}>
+                    通过链接导入时自动加入「订阅」，启动 App 定期拉取最新规则
+                  </Text>
+                </View>
+                <Switch
+                  value={saveAsSubscription}
+                  onValueChange={setSaveAsSubscription}
+                  trackColor={{ false: isDark ? '#3A3A3C' : '#E5E5EA', true: '#34C759' }}
+                />
+              </View>
+              <View style={styles.modalActions}>
+                <Pressable
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    void handleImportJsonFile();
+                  }}
+                  style={[styles.secondaryBtn, { backgroundColor: inputBg }]}>
+                  <Text style={[styles.secondaryBtnText, { color: textColor }]}>
+                    选择 JSON / JS 文件
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    void handleImportFromInput();
+                  }}
+                  disabled={busy}
+                  style={styles.primaryBtn}>
+                  {busy ? (
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                  ) : (
+                    <Text style={styles.primaryBtnText}>解析并导入</Text>
+                  )}
+                </Pressable>
+              </View>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Venera Repository Index Picker Modal */}
+      <Modal
+        visible={veneraPicker != null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (!veneraImporting) setVeneraPicker(null);
+        }}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+          <View style={[styles.modalSheet, styles.tallSheet, { backgroundColor: cardBg }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.modalTitle, { color: textColor }]} numberOfLines={1}>
+                  选择 Venera 漫画源（{veneraPicker?.entries.length ?? 0}）
+                </Text>
+                <Text style={{ fontSize: 11, color: subTextColor, marginTop: 2 }}>
+                  导入到分组「{veneraPicker?.groupName}」· 勾选需要的漫画源即可
+                </Text>
+              </View>
+              <Pressable
+                disabled={veneraImporting != null}
+                onPress={() => setVeneraPicker(null)}>
+                <Text style={{ color: subTextColor, fontSize: 14 }}>关闭</Text>
+              </Pressable>
+            </View>
+
             <TextInput
-              value={importGroupInput}
-              onChangeText={setImportGroupInput}
-              placeholder="分组名称（可选，留空自动按文件名或链接命名）"
+              value={veneraFilter}
+              onChangeText={setVeneraFilter}
+              placeholder="搜索漫画源（如 哔咔 / 拷贝 / 包子 / 漫蛙）"
               placeholderTextColor={subTextColor}
               style={[styles.groupInput, { backgroundColor: inputBg, color: textColor }]}
             />
-            <TextInput
-              value={inputText}
-              onChangeText={setInputText}
-              multiline
-              placeholder='粘贴 https://... 书源订阅链接或 [{"bookSourceName":...}]'
-              placeholderTextColor={subTextColor}
-              style={[styles.modalInput, { backgroundColor: inputBg, color: textColor }]}
-            />
-            <View style={styles.modalActions}>
+
+            <View style={styles.pickerQuickRow}>
               <Pressable
-                onPress={handleImportJsonFile}
-                style={[styles.secondaryBtn, { backgroundColor: inputBg }]}>
-                <Text style={[styles.secondaryBtnText, { color: textColor }]}>选择 JSON 文件</Text>
+                onPress={() => {
+                  if (!veneraPicker) return;
+                  const next: Record<string, boolean> = {};
+                  for (const e of veneraPicker.entries) {
+                    if (RECOMMENDED_VENERA_KEYS.has(e.key)) next[e.key] = true;
+                  }
+                  setVeneraSelectedKeys(next);
+                }}
+                style={[styles.pickerQuickPill, { backgroundColor: inputBg }]}>
+                <Text style={{ fontSize: 11, fontWeight: '600', color: '#7C3AED' }}>推荐精选</Text>
               </Pressable>
               <Pressable
-                onPress={handleImportFromInput}
-                disabled={busy}
-                style={styles.primaryBtn}>
-                {busy ? (
+                onPress={() => {
+                  if (!veneraPicker) return;
+                  const next: Record<string, boolean> = {};
+                  for (const e of filteredVeneraEntries) next[e.key] = true;
+                  setVeneraSelectedKeys(next);
+                }}
+                style={[styles.pickerQuickPill, { backgroundColor: inputBg }]}>
+                <Text style={{ fontSize: 11, fontWeight: '600', color: '#007AFF' }}>全选</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setVeneraSelectedKeys({})}
+                style={[styles.pickerQuickPill, { backgroundColor: inputBg }]}>
+                <Text style={{ fontSize: 11, fontWeight: '600', color: subTextColor }}>清空</Text>
+              </Pressable>
+              <Text style={{ marginLeft: 'auto', fontSize: 11, color: subTextColor }}>
+                已选 {selectedVeneraEntries.length} 个
+              </Text>
+            </View>
+
+            <FlatList
+              data={filteredVeneraEntries}
+              keyExtractor={(e) => e.key}
+              keyboardShouldPersistTaps="handled"
+              style={styles.pickerList}
+              renderItem={({ item: entry }) => {
+                const checked = Boolean(veneraSelectedKeys[entry.key]);
+                const alreadyInstalled = installedVeneraKeys.has(entry.key);
+                return (
+                  <Pressable
+                    onPress={() =>
+                      setVeneraSelectedKeys((prev) => ({
+                        ...prev,
+                        [entry.key]: !prev[entry.key],
+                      }))
+                    }
+                    style={[styles.pickerRow, { borderBottomColor: dividerColor }]}>
+                    <Ionicons
+                      name={checked ? 'checkbox' : 'square-outline'}
+                      size={20}
+                      color={checked ? '#007AFF' : subTextColor}
+                    />
+                    <View style={{ flex: 1, marginLeft: 10 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                        <Text style={[styles.sourceName, { color: textColor }]} numberOfLines={1}>
+                          {entry.name}
+                        </Text>
+                        <View style={styles.veneraPill}>
+                          <Text style={styles.veneraPillText}>v{entry.version}</Text>
+                        </View>
+                        {alreadyInstalled && (
+                          <Text style={{ fontSize: 10, color: '#28A745', fontWeight: '600' }}>
+                            已装(将更新)
+                          </Text>
+                        )}
+                      </View>
+                      <Text style={{ fontSize: 11, color: subTextColor, marginTop: 2 }}>
+                        {entry.fileName}
+                      </Text>
+                    </View>
+                  </Pressable>
+                );
+              }}
+            />
+
+            <Pressable
+              onPress={() => void handleConfirmVeneraPickerImport()}
+              disabled={selectedVeneraEntries.length === 0 || veneraImporting != null}
+              style={[
+                styles.primaryBtn,
+                { flex: 0, marginTop: 12 },
+                (selectedVeneraEntries.length === 0 || veneraImporting != null) && { opacity: 0.5 },
+              ]}>
+              {veneraImporting ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <ActivityIndicator size="small" color="#FFFFFF" />
-                ) : (
-                  <Text style={styles.primaryBtnText}>解析并导入</Text>
-                )}
+                  <Text style={styles.primaryBtnText}>
+                    正在下载导入 {veneraImporting.done}/{veneraImporting.total}…
+                  </Text>
+                </View>
+              ) : (
+                <Text style={styles.primaryBtnText}>
+                  导入已选 {selectedVeneraEntries.length} 个漫画源
+                </Text>
+              )}
+            </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Venera Source Settings & Account Login Modal */}
+      <Modal
+        visible={configTarget != null && configCaps != null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setConfigTarget(null)}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+          <View style={[styles.modalSheet, styles.tallSheet, { backgroundColor: cardBg }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.modalTitle, { color: textColor }]} numberOfLines={1}>
+                  配置 · {configCaps?.name}
+                </Text>
+                <Text style={{ fontSize: 11, color: subTextColor, marginTop: 2 }}>
+                  Venera JS v{configCaps?.version} · key: {configCaps?.key}
+                </Text>
+              </View>
+              <Pressable onPress={() => setConfigTarget(null)}>
+                <Text style={{ color: subTextColor, fontSize: 14 }}>关闭</Text>
               </Pressable>
             </View>
+
+            <ScrollView
+              style={{ maxHeight: 420 }}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}>
+              {/* Account Login Section */}
+              {configCaps?.hasLogin && (
+                <View style={[styles.configSection, { borderColor: dividerColor }]}>
+                  <View style={styles.configSectionHeader}>
+                    <Text style={[styles.configSectionTitle, { color: textColor }]}>账号登录</Text>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: '600',
+                        color: configCaps.isLogged ? '#28A745' : '#FF9500',
+                      }}>
+                      {configCaps.isLogged
+                        ? `已登录${configCaps.username ? ` (${configCaps.username})` : ''}`
+                        : '未登录'}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 11, color: subTextColor, marginBottom: 10 }}>
+                    哔咔（Picacg）等源需登录账号才能搜索和看图；账号仅保存在本机 SQLite。
+                  </Text>
+                  <TextInput
+                    value={loginAccount}
+                    onChangeText={setLoginAccount}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="账号 / 邮箱"
+                    placeholderTextColor={subTextColor}
+                    style={[styles.groupInput, { backgroundColor: inputBg, color: textColor }]}
+                  />
+                  <TextInput
+                    value={loginPassword}
+                    onChangeText={setLoginPassword}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="密码"
+                    placeholderTextColor={subTextColor}
+                    style={[styles.groupInput, { backgroundColor: inputBg, color: textColor }]}
+                  />
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <Pressable
+                      onPress={() => void handleVeneraLogin()}
+                      disabled={loginBusy}
+                      style={[styles.primaryBtn, { height: 40 }]}>
+                      {loginBusy ? (
+                        <ActivityIndicator size="small" color="#FFFFFF" />
+                      ) : (
+                        <Text style={styles.primaryBtnText}>
+                          {configCaps.isLogged ? '重新登录' : '登录并保存'}
+                        </Text>
+                      )}
+                    </Pressable>
+                    {configCaps.isLogged && (
+                      <Pressable
+                        onPress={() => void handleVeneraLogout()}
+                        disabled={loginBusy}
+                        style={[
+                          styles.secondaryBtn,
+                          { height: 40, flex: 0, paddingHorizontal: 14, backgroundColor: inputBg },
+                        ]}>
+                        <Text style={{ color: '#FF3B30', fontSize: 13, fontWeight: '600' }}>
+                          退出
+                        </Text>
+                      </Pressable>
+                    )}
+                  </View>
+                </View>
+              )}
+
+              {/* Source Settings Section */}
+              {configCaps && configCaps.settings.length > 0 && (
+                <View style={[styles.configSection, { borderColor: dividerColor }]}>
+                  <Text style={[styles.configSectionTitle, { color: textColor, marginBottom: 10 }]}>
+                    线路与偏好设置
+                  </Text>
+                  {configCaps.settings.map((field) => {
+                    const currentVal = configDraftSettings[field.key];
+                    if (field.type === 'switch') {
+                      return (
+                        <View key={field.key} style={styles.settingSwitchRow}>
+                          <Text style={[styles.settingLabel, { color: textColor, flex: 1 }]}>
+                            {field.title}
+                          </Text>
+                          <Switch
+                            value={Boolean(currentVal)}
+                            onValueChange={(v) =>
+                              setConfigDraftSettings((prev) => ({ ...prev, [field.key]: v }))
+                            }
+                            trackColor={{
+                              false: isDark ? '#3A3A3C' : '#E5E5EA',
+                              true: '#34C759',
+                            }}
+                          />
+                        </View>
+                      );
+                    }
+                    if (field.type === 'select' && field.options && field.options.length > 0) {
+                      return (
+                        <View key={field.key} style={{ marginBottom: 12 }}>
+                          <Text style={[styles.settingLabel, { color: textColor, marginBottom: 6 }]}>
+                            {field.title}
+                          </Text>
+                          <View style={styles.settingChipWrap}>
+                            {field.options.map((opt) => {
+                              const active = String(currentVal ?? '') === opt.value;
+                              return (
+                                <Pressable
+                                  key={`${field.key}::${opt.value}`}
+                                  onPress={() =>
+                                    setConfigDraftSettings((prev) => ({
+                                      ...prev,
+                                      [field.key]: opt.value,
+                                    }))
+                                  }
+                                  style={[
+                                    styles.settingChip,
+                                    {
+                                      backgroundColor: active ? '#007AFF' : inputBg,
+                                    },
+                                  ]}>
+                                  <Text
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: '600',
+                                      color: active ? '#FFFFFF' : textColor,
+                                    }}>
+                                    {opt.text || opt.value || '默认'}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      );
+                    }
+                    return (
+                      <View key={field.key} style={{ marginBottom: 12 }}>
+                        <Text style={[styles.settingLabel, { color: textColor, marginBottom: 6 }]}>
+                          {field.title}
+                        </Text>
+                        <TextInput
+                          value={String(currentVal ?? '')}
+                          onChangeText={(txt) =>
+                            setConfigDraftSettings((prev) => ({ ...prev, [field.key]: txt }))
+                          }
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          placeholderTextColor={subTextColor}
+                          style={[styles.groupInput, { backgroundColor: inputBg, color: textColor }]}
+                        />
+                      </View>
+                    );
+                  })}
+                  <Pressable
+                    onPress={() => void handleSaveVeneraSettings()}
+                    style={[styles.primaryBtn, { flex: 0, height: 40, marginTop: 4 }]}>
+                    <Text style={styles.primaryBtnText}>保存线路与配置</Text>
+                  </Pressable>
+                </View>
+              )}
+
+              {configCaps && !configCaps.hasLogin && configCaps.settings.length === 0 && (
+                <Text style={{ color: subTextColor, fontSize: 13, paddingVertical: 16 }}>
+                  该 Venera 漫画源无需登录或额外配置，直接前往「搜索 → 漫画」即可搜看。
+                </Text>
+              )}
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Subscriptions Manager Modal */}
+      <Modal
+        visible={subsModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSubsModalVisible(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalSheet, styles.tallSheet, { backgroundColor: cardBg }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={[styles.modalTitle, { color: textColor }]}>书源定期订阅</Text>
+                <Text style={{ fontSize: 11, color: subTextColor, marginTop: 2 }}>
+                  到期后打开 App 自动静默更新，保留漫画账号登录态与配置
+                </Text>
+              </View>
+              {subscriptions.length > 0 && (
+                <Pressable
+                  onPress={() => void handleSyncAllSubscriptions()}
+                  disabled={syncingSubscriptionIds.length > 0}
+                  style={[styles.groupMiniBtn, { backgroundColor: inputBg, marginRight: 10 }]}>
+                  <Text style={{ color: '#007AFF', fontSize: 12, fontWeight: '600' }}>
+                    {syncingSubscriptionIds.length > 0 ? '同步中…' : '全部更新'}
+                  </Text>
+                </Pressable>
+              )}
+              <Pressable onPress={() => setSubsModalVisible(false)}>
+                <Text style={{ color: subTextColor, fontSize: 14 }}>关闭</Text>
+              </Pressable>
+            </View>
+
+            <ScrollView style={{ maxHeight: 480 }} showsVerticalScrollIndicator={false}>
+              {/* Active User Subscriptions */}
+              <Text style={[styles.subSectionLabel, { color: subTextColor }]}>
+                我的订阅（{subscriptions.length}）
+              </Text>
+              {subscriptions.length === 0 ? (
+                <View style={[styles.configSection, { borderColor: dividerColor }]}>
+                  <Text style={{ fontSize: 12, color: subTextColor, lineHeight: 18 }}>
+                    暂未添加任何订阅。可直接点下方「内置定期更新源」一键订阅，或在「+ 导入」粘贴任意书源链接自动保存为订阅。
+                  </Text>
+                </View>
+              ) : (
+                subscriptions.map((sub) => {
+                  const isSyncing = syncingSubscriptionIds.includes(sub.id);
+                  return (
+                    <View
+                      key={sub.id}
+                      style={[styles.configSection, { borderColor: dividerColor }]}>
+                      <View style={styles.configSectionHeader}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                          <Text
+                            style={[styles.configSectionTitle, { color: textColor, flexShrink: 1 }]}
+                            numberOfLines={1}>
+                            {sub.name}
+                          </Text>
+                          <View
+                            style={[
+                              styles.typePill,
+                              sub.bookType === 'comic' && {
+                                backgroundColor: 'rgba(124,58,237,0.14)',
+                              },
+                            ]}>
+                            <Text
+                              style={[
+                                styles.typePillText,
+                                sub.bookType === 'comic' && { color: '#7C3AED' },
+                              ]}>
+                              {sub.bookType === 'comic' ? '漫画' : '小说'}
+                            </Text>
+                          </View>
+                        </View>
+                        <Switch
+                          value={sub.autoUpdate}
+                          onValueChange={(v) =>
+                            void handleUpdateSubscriptionConfig(sub, { autoUpdate: v })
+                          }
+                          trackColor={{
+                            false: isDark ? '#3A3A3C' : '#E5E5EA',
+                            true: '#34C759',
+                          }}
+                        />
+                      </View>
+                      <Text style={{ fontSize: 11, color: subTextColor, marginBottom: 6 }} numberOfLines={1}>
+                        {formatRelativeSyncTime(sub.lastSyncedAt)} · {sub.lastSourceCount} 条 · 分组「
+                        {sub.groupName}」
+                      </Text>
+                      {sub.lastError && (
+                        <Text style={{ fontSize: 11, color: '#FF3B30', marginBottom: 6 }}>
+                          上次同步提示：{sub.lastError}
+                        </Text>
+                      )}
+                      <View style={styles.settingChipWrap}>
+                        {SUBSCRIPTION_INTERVAL_OPTIONS.map((opt) => {
+                          const active = sub.intervalHours === opt.hours;
+                          return (
+                            <Pressable
+                              key={`${sub.id}::${opt.hours}`}
+                              onPress={() =>
+                                void handleUpdateSubscriptionConfig(sub, {
+                                  intervalHours: opt.hours,
+                                  autoUpdate: opt.hours > 0,
+                                })
+                              }
+                              style={[
+                                styles.settingChip,
+                                { backgroundColor: active ? '#007AFF' : inputBg },
+                              ]}>
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: '600',
+                                  color: active ? '#FFFFFF' : textColor,
+                                }}>
+                                {opt.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                      <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                        <Pressable
+                          onPress={() => void handleSyncOneSubscription(sub)}
+                          disabled={isSyncing}
+                          style={[styles.primaryBtn, { height: 34 }]}>
+                          {isSyncing ? (
+                            <ActivityIndicator size="small" color="#FFFFFF" />
+                          ) : (
+                            <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+                              立即更新
+                            </Text>
+                          )}
+                        </Pressable>
+                        <Pressable
+                          onPress={() => handleDeleteSubscription(sub)}
+                          disabled={isSyncing}
+                          style={[
+                            styles.secondaryBtn,
+                            { height: 34, flex: 0, paddingHorizontal: 12, backgroundColor: inputBg },
+                          ]}>
+                          <Text style={{ color: '#FF3B30', fontSize: 12, fontWeight: '600' }}>
+                            取消订阅
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+
+              {/* Built-in Recommended Periodic Subscriptions (2 Novel + 2 Comic) */}
+              <Text style={[styles.subSectionLabel, { color: subTextColor, marginTop: 6 }]}>
+                内置推荐定期更新源（2 小说 + 2 漫画）
+              </Text>
+              {BUILTIN_SUBSCRIPTION_PRESETS.map((preset) => {
+                const alreadySub = subscriptions.find(
+                  (s) =>
+                    s.id === preset.id ||
+                    s.url.trim().toLowerCase() === preset.url.trim().toLowerCase()
+                );
+                const isSyncing =
+                  alreadySub != null && syncingSubscriptionIds.includes(alreadySub.id);
+                return (
+                  <View
+                    key={preset.id}
+                    style={[styles.configSection, { borderColor: dividerColor }]}>
+                    <View style={styles.configSectionHeader}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                        <Text
+                          style={[styles.configSectionTitle, { color: textColor, flexShrink: 1 }]}
+                          numberOfLines={1}>
+                          {preset.name}
+                        </Text>
+                        <View
+                          style={[
+                            styles.typePill,
+                            preset.bookType === 'comic' && {
+                              backgroundColor: 'rgba(124,58,237,0.14)',
+                            },
+                          ]}>
+                          <Text
+                            style={[
+                              styles.typePillText,
+                              preset.bookType === 'comic' && { color: '#7C3AED' },
+                            ]}>
+                            {preset.bookType === 'comic' ? '漫画' : '小说'}
+                          </Text>
+                        </View>
+                      </View>
+                      {alreadySub ? (
+                        <Text style={{ fontSize: 11, fontWeight: '600', color: '#28A745' }}>
+                          已订阅
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Text style={{ fontSize: 11, color: subTextColor, marginBottom: 8 }}>
+                      {preset.description}
+                    </Text>
+                    <Pressable
+                      onPress={() => void handleSubscribePreset(preset)}
+                      disabled={isSyncing}
+                      style={[
+                        styles.primaryBtn,
+                        {
+                          flex: 0,
+                          height: 34,
+                          backgroundColor: alreadySub ? inputBg : '#007AFF',
+                        },
+                      ]}>
+                      {isSyncing ? (
+                        <ActivityIndicator
+                          size="small"
+                          color={alreadySub ? '#007AFF' : '#FFFFFF'}
+                        />
+                      ) : (
+                        <Text
+                          style={{
+                            color: alreadySub ? '#007AFF' : '#FFFFFF',
+                            fontSize: 12,
+                            fontWeight: '600',
+                          }}>
+                          {alreadySub ? '立即同步更新' : '一键订阅并导入'}
+                        </Text>
+                      )}
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </ScrollView>
           </View>
         </View>
       </Modal>
@@ -743,7 +1920,10 @@ export default function SourcesScreen() {
         transparent
         animationType="slide"
         onRequestClose={() => setDebugTarget(null)}>
-        <View style={styles.modalOverlay}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
           <View style={[styles.modalSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, { color: textColor }]} numberOfLines={1}>
@@ -772,7 +1952,7 @@ export default function SourcesScreen() {
                 )}
               </Pressable>
             </View>
-            <ScrollView style={styles.debugConsole}>
+            <ScrollView style={styles.debugConsole} keyboardShouldPersistTaps="handled">
               {debugLogs.map((log, idx) => (
                 <Text
                   key={idx}
@@ -787,7 +1967,7 @@ export default function SourcesScreen() {
               ))}
             </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     </SafeAreaView>
   );
@@ -862,8 +2042,11 @@ const styles = StyleSheet.create({
   groupHeader: {
     borderRadius: 16,
     paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingVertical: 12,
     marginTop: 10,
+    gap: 8,
+  },
+  groupHeaderTop: {
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -873,9 +2056,15 @@ const styles = StyleSheet.create({
   },
   groupName: { fontSize: 15, fontWeight: '700' },
   groupCount: { fontSize: 11, marginTop: 2 },
-  groupQuickActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  groupQuickActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    paddingLeft: 22,
+  },
   groupMiniBtn: {
-    paddingHorizontal: 8,
+    paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 8,
   },
@@ -899,6 +2088,13 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   typePillText: { color: '#007AFF', fontSize: 10, fontWeight: '600' },
+  veneraPill: {
+    backgroundColor: 'rgba(124,58,237,0.14)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  veneraPillText: { color: '#7C3AED', fontSize: 10, fontWeight: '600' },
   latencyPill: {
     paddingHorizontal: 6,
     paddingVertical: 2,
@@ -906,6 +2102,7 @@ const styles = StyleSheet.create({
   },
   metaRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 },
   sourceMeta: { fontSize: 11, flex: 1 },
+  configLink: { color: '#7C3AED', fontSize: 12, fontWeight: '600' },
   debugLink: { color: '#007AFF', fontSize: 12, fontWeight: '600' },
   batchBar: {
     position: 'absolute',
@@ -948,6 +2145,84 @@ const styles = StyleSheet.create({
   },
   modalTitle: { fontSize: 16, fontWeight: '700', flex: 1, marginRight: 10 },
   modalDesc: { fontSize: 12, lineHeight: 18, marginBottom: 10 },
+  tallSheet: { maxHeight: '84%' },
+  subToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 12,
+    paddingHorizontal: 2,
+  },
+  subSectionLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  veneraQuickBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 11,
+    marginBottom: 10,
+  },
+  veneraQuickBtnText: {
+    color: '#7C3AED',
+    fontSize: 12,
+    fontWeight: '600',
+    flex: 1,
+  },
+  pickerQuickRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  pickerQuickPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  pickerList: {
+    maxHeight: 330,
+  },
+  pickerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  configSection: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 12,
+  },
+  configSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  configSectionTitle: { fontSize: 14, fontWeight: '700' },
+  settingSwitchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 6,
+    marginBottom: 6,
+  },
+  settingLabel: { fontSize: 13, fontWeight: '600' },
+  settingChipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  settingChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
   groupInput: {
     height: 42,
     borderRadius: 12,

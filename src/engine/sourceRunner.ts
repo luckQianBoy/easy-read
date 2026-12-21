@@ -18,6 +18,13 @@ import {
   evaluateStringRule,
   htmlToReadableText,
 } from '@/engine/ruleParser';
+import { normalizeTocChapters } from '@/engine/tocNormalizer';
+import {
+  fetchVeneraBookInfoAndToc,
+  fetchVeneraChapterImages,
+  isVeneraSourceRecord,
+  searchWithVeneraSource,
+} from '@/engine/veneraRuntime';
 import type { BookSourceRecord } from '@/types/models';
 
 export type RequestFetcher = (
@@ -110,6 +117,22 @@ function cleanAuthorName(raw: string): string {
   return raw.replace(/^(作者[:：\s]*)/i, '').trim() || '未知作者';
 }
 
+const PLACEHOLDER_COVER_RE =
+  /(?:^|[/_-])(?:no[-_]?cover|no[-_]?pic|no[-_]?img|default[-_]?cover|blank|spacer|loading)\.(?:jpg|jpeg|png|gif|webp)(?:\?|$)/i;
+
+function sanitizeCoverUrl(baseUrl: string, rawCover: string): string | null {
+  const cleaned = rawCover
+    .trim()
+    .replace(/,\s*\{[\s\S]*$/, '')
+    .replace(/^["'\s]+|["'\s]+$/g, '')
+    .trim();
+  if (!cleaned || cleaned.startsWith('data:')) return null;
+  const resolved = resolveUrl(baseUrl, cleaned);
+  if (!/^https?:\/\//i.test(resolved)) return null;
+  if (PLACEHOLDER_COVER_RE.test(resolved)) return null;
+  return resolved;
+}
+
 export async function searchWithSource(
   record: BookSourceRecord,
   keyword: string,
@@ -117,6 +140,13 @@ export async function searchWithSource(
   fetcher: RequestFetcher = executeLegadoRequest,
   options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<{ items: SearchBookCandidate[]; latencyMs: number; status: number }> {
+  if (isVeneraSourceRecord(record)) {
+    return searchWithVeneraSource(record, keyword, page, {
+      timeoutMs: Math.max(options.timeoutMs ?? 4500, 8000),
+      signal: options.signal,
+    });
+  }
+
   const raw = parseRawLegadoSource(record);
   if (!raw || !raw.searchUrl || !raw.ruleSearch?.bookList) {
     return { items: [], latencyMs: 0, status: 0 };
@@ -146,8 +176,11 @@ export async function searchWithSource(
 
     const cleanBookUrl = rawBookUrl.replace(/,\s*\{[\s\S]*\}\s*$/, '').trim();
     const bookUrl = resolveUrl(res.url || raw.bookSourceUrl, cleanBookUrl);
-    const rawCover = evaluateStringRule(itemCtx, raw.ruleSearch.coverUrl);
-    const coverUrl = rawCover ? resolveUrl(res.url || raw.bookSourceUrl, rawCover) : null;
+    let rawCover = evaluateStringRule(itemCtx, raw.ruleSearch.coverUrl);
+    if (!rawCover && itemCtx.kind === 'html' && raw.ruleSearch.coverUrl) {
+      rawCover = evaluateStringRule(itemCtx, 'img@data-original||img@data-src||img@src');
+    }
+    const coverUrl = rawCover ? sanitizeCoverUrl(res.url || raw.bookSourceUrl, rawCover) : null;
     const intro = htmlToReadableText(evaluateStringRule(itemCtx, raw.ruleSearch.intro));
     const latestChapter = evaluateStringRule(itemCtx, raw.ruleSearch.lastChapter);
     const kind = evaluateStringRule(itemCtx, raw.ruleSearch.kind);
@@ -200,7 +233,13 @@ function mergeCandidatesIntoMap(
         existing.candidates.sort((a, b) => a.latencyMs - b.latencyMs);
         changed = true;
       }
-      if (!existing.coverUrl && item.coverUrl) existing.coverUrl = item.coverUrl;
+      if (
+        item.coverUrl &&
+        (!existing.coverUrl ||
+          (existing.coverUrl.startsWith('http://') && item.coverUrl.startsWith('https://')))
+      ) {
+        existing.coverUrl = item.coverUrl;
+      }
       if (!existing.intro && item.intro) existing.intro = item.intro;
       if (!existing.latestChapter && item.latestChapter) existing.latestChapter = item.latestChapter;
       if (!existing.kind && item.kind) existing.kind = item.kind;
@@ -259,6 +298,7 @@ export async function searchAllSources(
   const runnableSources = sources
     .filter((s) => {
       if (!s.enabled || s.latencyMs === -1) return false;
+      if (isVeneraSourceRecord(s)) return true;
       const raw = parseRawLegadoSource(s);
       if (!raw || !/^https?:\/\//i.test(raw.bookSourceUrl || '')) return false;
       const su = (raw.searchUrl || '').trim();
@@ -342,6 +382,10 @@ export async function fetchBookInfoAndToc(
   bookUrl: string,
   fetcher: RequestFetcher = executeLegadoRequest
 ): Promise<BookInfoAndTocResult> {
+  if (isVeneraSourceRecord(record)) {
+    return fetchVeneraBookInfoAndToc(record, bookUrl);
+  }
+
   const raw = parseRawLegadoSource(record);
   if (!raw || !raw.ruleToc?.chapterList) {
     throw new Error('该书源缺少目录解析规则（ruleToc.chapterList）');
@@ -368,10 +412,13 @@ export async function fetchBookInfoAndToc(
   const intro = raw.ruleBookInfo?.intro
     ? htmlToReadableText(evaluateStringRule(infoCtx, raw.ruleBookInfo.intro))
     : undefined;
-  const rawCover = raw.ruleBookInfo?.coverUrl
+  let rawCover = raw.ruleBookInfo?.coverUrl
     ? evaluateStringRule(infoCtx, raw.ruleBookInfo.coverUrl)
     : '';
-  const coverUrl = rawCover ? resolveUrl(infoRes.url || bookUrl, rawCover) : null;
+  if (!rawCover && infoCtx.kind === 'html' && raw.ruleBookInfo?.coverUrl) {
+    rawCover = evaluateStringRule(infoCtx, 'img@data-original||img@data-src||img@src');
+  }
+  const coverUrl = rawCover ? sanitizeCoverUrl(infoRes.url || bookUrl, rawCover) : null;
   const latestChapter = raw.ruleBookInfo?.lastChapter
     ? evaluateStringRule(infoCtx, raw.ruleBookInfo.lastChapter)
     : undefined;
@@ -391,8 +438,7 @@ export async function fetchBookInfoAndToc(
 
   const parseTocFromCtx = (targetCtx: ReturnType<typeof createEvalContext>): TocEntry[] => {
     const chapterNodes = evaluateListRule(targetCtx, raw.ruleToc!.chapterList);
-    const list: TocEntry[] = [];
-    const seenUrls = new Set<string>();
+    const rawEntries: TocEntry[] = [];
 
     for (const node of chapterNodes) {
       const title = evaluateStringRule(node, raw.ruleToc!.chapterName);
@@ -400,11 +446,9 @@ export async function fetchBookInfoAndToc(
       if (!title) continue;
       const cleanHref = rawHref.replace(/,\s*\{[\s\S]*\}\s*$/, '').trim();
       const url = cleanHref ? resolveUrl(targetCtx.baseUrl, cleanHref) : targetCtx.baseUrl;
-      if (cleanHref && seenUrls.has(url)) continue;
-      if (cleanHref) seenUrls.add(url);
-      list.push({ title: title.trim(), url });
+      rawEntries.push({ title: title.trim(), url });
     }
-    return list;
+    return normalizeTocChapters(rawEntries);
   };
 
   let chapters: TocEntry[] = [];
@@ -436,9 +480,15 @@ export async function fetchBookInfoAndToc(
 }
 
 export const COMIC_CONTENT_PREFIX = '__EASYREAD_COMIC_IMAGES__\n';
+const COMIC_HEADERS_PREFIX = '__HEADERS__:';
 
-export function serializeComicImages(urls: string[]): string {
-  return `${COMIC_CONTENT_PREFIX}${urls.join('\n')}`;
+export function serializeComicImages(urls: string[], headers?: Record<string, string>): string {
+  const lines: string[] = [];
+  if (headers && Object.keys(headers).length > 0) {
+    lines.push(`${COMIC_HEADERS_PREFIX}${JSON.stringify(headers)}`);
+  }
+  lines.push(...urls);
+  return `${COMIC_CONTENT_PREFIX}${lines.join('\n')}`;
 }
 
 export function parseComicImages(content: string): string[] {
@@ -447,7 +497,26 @@ export function parseComicImages(content: string): string[] {
     .slice(COMIC_CONTENT_PREFIX.length)
     .split('\n')
     .map((u) => u.trim())
-    .filter(Boolean);
+    .filter((u) => Boolean(u) && !u.startsWith(COMIC_HEADERS_PREFIX));
+}
+
+export function parseComicImageHeaders(content: string): Record<string, string> | undefined {
+  if (!content.startsWith(COMIC_CONTENT_PREFIX)) return undefined;
+  const firstLine = content.slice(COMIC_CONTENT_PREFIX.length).split('\n')[0]?.trim() ?? '';
+  if (!firstLine.startsWith(COMIC_HEADERS_PREFIX)) return undefined;
+  try {
+    const parsed = JSON.parse(firstLine.slice(COMIC_HEADERS_PREFIX.length)) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (v != null) out[k] = String(v);
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    }
+  } catch {
+    // Ignore malformed header metadata
+  }
+  return undefined;
 }
 
 /**
@@ -512,6 +581,11 @@ export async function fetchChapterContent(
   chapterUrl: string,
   fetcher: RequestFetcher = executeLegadoRequest
 ): Promise<string> {
+  if (isVeneraSourceRecord(record)) {
+    const { images, headers } = await fetchVeneraChapterImages(record, chapterUrl);
+    return serializeComicImages(images, headers);
+  }
+
   const raw = parseRawLegadoSource(record);
   if (!raw || !raw.ruleContent?.content) {
     throw new Error('该书源缺少正文解析规则（ruleContent.content）');

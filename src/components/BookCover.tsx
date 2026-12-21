@@ -11,12 +11,24 @@ import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
 import { parseRawLegadoSource } from '@/engine/sourceRunner';
 import type { Book, BookSourceRecord } from '@/types/models';
 
-function buildCoverHeaders(
-  book: Book,
-  sourceRecord?: BookSourceRecord
+function safeHttpOrigin(url?: string | null): string {
+  if (!url || !/^https?:\/\//i.test(url)) return '';
+  if (/cdn\.jsdelivr\.net|raw\.githubusercontent\.com|github\.com/i.test(url)) return '';
+  try {
+    return `${new URL(url).origin}/`;
+  } catch {
+    return '';
+  }
+}
+
+export function buildCoverRequestHeaders(
+  coverUrl: string,
+  options: { sourceRecord?: BookSourceRecord; bookUrl?: string | null } = {}
 ): Record<string, string> {
+  const { sourceRecord, bookUrl } = options;
   const cleanSourceUrl = sourceRecord?.url ? cleanBaseUrl(sourceRecord.url) : '';
-  const fallbackReferer = cleanSourceUrl || book.bookUrl || '';
+  const fallbackReferer =
+    safeHttpOrigin(cleanSourceUrl) || safeHttpOrigin(bookUrl) || safeHttpOrigin(coverUrl);
   const base: Record<string, string> = {
     'User-Agent': DEFAULT_USER_AGENT,
     ...(fallbackReferer ? { Referer: fallbackReferer } : {}),
@@ -25,6 +37,70 @@ function buildCoverHeaders(
   const raw = parseRawLegadoSource(sourceRecord);
   if (!raw?.header) return base;
   return mergeHeadersCaseInsensitive(base, parseSourceHeaders(raw.header, cleanSourceUrl));
+}
+
+export interface CoverCandidate {
+  uri: string;
+  headers?: Record<string, string>;
+}
+
+/**
+ * Multi-candidate resilient cover image:
+ * - Always renders a styled color + title fallback underneath so failed/loading covers are never blank.
+ * - Automatically cascades through candidate cover URLs (across multiple search sources) on 404/403/network error.
+ */
+export function MultiCandidateCover({
+  title,
+  candidates,
+  coverColor,
+  style,
+  titleLines = 2,
+  titleFontSize = 11,
+}: {
+  title: string;
+  candidates: CoverCandidate[];
+  coverColor: string;
+  style: object;
+  titleLines?: number;
+  titleFontSize?: number;
+}) {
+  const signature = candidates.map((c) => c.uri).join('|');
+  const [failState, setFailState] = useState<{ sig: string; index: number }>({
+    sig: signature,
+    index: 0,
+  });
+
+  const activeIdx = failState.sig === signature ? failState.index : 0;
+  const current = activeIdx < candidates.length ? candidates[activeIdx] : null;
+
+  return (
+    <View style={[style, styles.multiCoverWrap, { backgroundColor: coverColor }]}>
+      <Text
+        style={[
+          styles.multiCoverTitle,
+          { fontSize: titleFontSize, lineHeight: Math.round(titleFontSize * 1.35) },
+        ]}
+        numberOfLines={titleLines}>
+        {title}
+      </Text>
+      {current && (
+        <Image
+          key={current.uri}
+          source={{ uri: current.uri, headers: current.headers }}
+          style={StyleSheet.absoluteFill}
+          contentFit="cover"
+          cachePolicy="memory-disk"
+          transition={120}
+          onError={() => {
+            setFailState((prev) => ({
+              sig: signature,
+              index: (prev.sig === signature ? prev.index : 0) + 1,
+            }));
+          }}
+        />
+      )}
+    </View>
+  );
 }
 
 export function BookCover({
@@ -42,8 +118,11 @@ export function BookCover({
   const hasRealCover = Boolean(book.coverUrl && failedUri !== book.coverUrl);
 
   const headers = useMemo(
-    () => (hasRealCover ? buildCoverHeaders(book, sourceRecord) : undefined),
-    [hasRealCover, book, sourceRecord]
+    () =>
+      hasRealCover && book.coverUrl
+        ? buildCoverRequestHeaders(book.coverUrl, { sourceRecord, bookUrl: book.bookUrl })
+        : undefined,
+    [hasRealCover, book.coverUrl, book.bookUrl, sourceRecord]
   );
 
   const isComic = book.bookType === 'comic';
@@ -169,4 +248,13 @@ const styles = StyleSheet.create({
     justifyContent: 'flex-end',
   },
   listCoverTitle: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
+  multiCoverWrap: {
+    overflow: 'hidden',
+    padding: 6,
+    justifyContent: 'flex-end',
+  },
+  multiCoverTitle: {
+    color: '#FFFFFF',
+    fontWeight: '700',
+  },
 });

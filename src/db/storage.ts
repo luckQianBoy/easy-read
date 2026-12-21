@@ -78,6 +78,34 @@ export async function deleteBookChapterFiles(bookId: string): Promise<void> {
   }
 }
 
+export async function getBooksChapterCacheSizeBytes(bookIds: string[]): Promise<number> {
+  if (bookIds.length === 0) return 0;
+  if (Platform.OS === 'web') {
+    const idSet = new Set(bookIds);
+    let total = 0;
+    for (const [key, val] of memoryChapters.entries()) {
+      const bookId = key.split('::')[0];
+      if (idSet.has(bookId)) {
+        total += val.length * 2;
+      }
+    }
+    return total;
+  }
+
+  let total = 0;
+  for (const bookId of bookIds) {
+    try {
+      const dir = getBookChapterDir(bookId);
+      if (dir.exists) {
+        total += dir.size ?? 0;
+      }
+    } catch {
+      // Ignore missing or unreadable book cache dirs.
+    }
+  }
+  return total;
+}
+
 export async function getChapterCacheSizeBytes(): Promise<number> {
   if (Platform.OS === 'web') {
     let total = 0;

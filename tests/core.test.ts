@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
+import {
+  buildAzureSsml,
+  buildAzureTtsEndpoint,
+  formatProsodyRate,
+  resolveSupportedStyle,
+} from '../src/engine/azureTtsConfig';
+import {
+  buildCacheOrder,
+  mergeOnlineTocWithExistingCache,
+} from '../src/engine/chapterCachePlanner';
+import { buildEdgeTtsWsUrl, generateSecMsGecV2 } from '../src/engine/edgeTtsDrm';
 import { parseLegadoSourceJson } from '../src/engine/legadoImporter';
 import { purifyChapterContent } from '../src/engine/purifier';
 import {
@@ -11,7 +22,7 @@ import {
   extractBookTitleFromFilename,
   parseTxtToChapters,
 } from '../src/parsers/txtParser';
-import type { ReplaceRule } from '../src/types/models';
+import type { Chapter, ReplaceRule } from '../src/types/models';
 
 describe('TXT chapter parser', () => {
   it('splits Chinese chapter headings and keeps substantial prologue', () => {
@@ -160,5 +171,89 @@ describe('Paginator', () => {
       const slice = pages[1].blocks[seg.blockIndex].text.slice(seg.startOffset, seg.endOffset);
       expect(slice).toBe(seg.text);
     }
+  });
+});
+
+describe('Chapter cache ordering', () => {
+  const makeChapters = (count: number, cachedIndices: number[] = []): Chapter[] =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `b_ch_${i}`,
+      bookId: 'b',
+      chapterIndex: i,
+      title: `第${i + 1}章`,
+      url: `https://example.com/ch/${i}`,
+      localPath: cachedIndices.includes(i) ? `/tmp/ch_${i}.txt` : null,
+      wordCount: cachedIndices.includes(i) ? 1000 : 0,
+      isCached: cachedIndices.includes(i),
+    }));
+
+  it('caches ahead 50 chapters from current index and skips already cached ones', () => {
+    const chapters = makeChapters(80, [10, 12, 15]);
+    const queue = buildCacheOrder(chapters, 10, 'ahead50');
+    expect(queue[0].chapterIndex).toBe(11);
+    expect(queue[queue.length - 1].chapterIndex).toBe(60);
+    expect(queue.some((c) => c.chapterIndex === 10 || c.chapterIndex === 12 || c.chapterIndex === 15)).toBe(
+      false
+    );
+    expect(queue).toHaveLength(48);
+  });
+
+  it('prioritizes upcoming chapters first then backfills earlier chapters for full-book cache', () => {
+    const chapters = makeChapters(6, [1, 4]);
+    const queue = buildCacheOrder(chapters, 3, 'all');
+    expect(queue.map((c) => c.chapterIndex)).toEqual([3, 5, 0, 2]);
+  });
+
+  it('preserves existing cached chapters when re-opening a book from search with refreshed TOC', () => {
+    const existing = makeChapters(4, [0, 2]);
+    const refreshedToc = [
+      { title: '第1章 改名', url: 'https://example.com/ch/0' },
+      { title: '第2章', url: 'https://example.com/ch/1' },
+      { title: '第3章', url: 'https://example.com/ch/2' },
+      { title: '第4章', url: 'https://example.com/ch/3' },
+      { title: '第5章 新增', url: 'https://example.com/ch/4' },
+    ];
+    const merged = mergeOnlineTocWithExistingCache('b', refreshedToc, existing);
+    expect(merged).toHaveLength(5);
+    expect(merged[0].isCached).toBe(true);
+    expect(merged[0].localPath).toBe('/tmp/ch_0.txt');
+    expect(merged[1].isCached).toBe(false);
+    expect(merged[2].isCached).toBe(true);
+    expect(merged[2].localPath).toBe('/tmp/ch_2.txt');
+    expect(merged[4].isCached).toBe(false);
+  });
+});
+
+describe('Azure TTS SSML builder', () => {
+  it('builds valid SSML with XML escaping, prosody rate, and supported style', () => {
+    const ssml = buildAzureSsml({
+      text: '他说："A < B & C > D"',
+      voice: 'zh-CN-XiaoxiaoNeural',
+      style: 'narration-relaxed',
+      rate: 1.2,
+    });
+    expect(ssml).toContain("voice name='zh-CN-XiaoxiaoNeural'");
+    expect(ssml).toContain("style='narration-relaxed'");
+    expect(ssml).toContain("rate='+20%'");
+    expect(ssml).toContain('A &lt; B &amp; C &gt; D');
+  });
+
+  it('falls back to supported style and sanitizes region endpoint', () => {
+    expect(resolveSupportedStyle('zh-CN-liaoning-XiaobeiNeural', 'narration-relaxed')).toBe('general');
+    expect(formatProsodyRate(0.8)).toBe('-20%');
+    expect(buildAzureTtsEndpoint(' EastAsia ')).toBe(
+      'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1'
+    );
+  });
+});
+
+describe('Edge TTS DRM v2 token', () => {
+  it('matches the reference Sec-MS-GEC v2 token bit-for-bit', () => {
+    expect(generateSecMsGecV2(1700000000)).toBe(
+      '2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2'
+    );
+    const url = buildEdgeTtsWsUrl('abc123', 1700000000);
+    expect(url).toContain('Sec-MS-GEC=2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2');
+    expect(url).toContain('Sec-MS-GEC-Version=2-');
   });
 });

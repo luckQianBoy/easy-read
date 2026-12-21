@@ -1,11 +1,13 @@
 import { create } from 'zustand';
 
 import {
+  applySubscriptionBookSourceDiff,
   batchDeleteBookSources,
   batchUpdateBookSourcesStatus,
   clearReadingHistory,
   deleteBook,
   deleteBookSource,
+  deleteSourceSubscription,
   initDatabase,
   insertBookWithChapters,
   insertOnlineBookWithToc,
@@ -13,6 +15,7 @@ import {
   listBookSources,
   listReadingHistory,
   listReplaceRules,
+  listSourceSubscriptions,
   recordBookOpened,
   removeHistoryEntry,
   setBookInShelf,
@@ -20,10 +23,24 @@ import {
   toggleBookSourceEnabled,
   toggleReplaceRuleEnabled,
   updateBookProgress,
+  updateBookSourceRawJson,
   upsertBookSourcesBatch,
   upsertReplaceRule,
+  upsertSourceSubscription,
 } from '@/db/database';
-import type { Book, BookSourceRecord, Chapter, ReplaceRule } from '@/types/models';
+import { cancelBookCacheTask } from '@/engine/chapterCacheManager';
+import {
+  fetchSubscriptionUpdate,
+  isSubscriptionDue,
+} from '@/engine/sourceSubscription';
+import { registerVeneraPersistCallback } from '@/engine/veneraRuntime';
+import type {
+  Book,
+  BookSourceRecord,
+  Chapter,
+  ReplaceRule,
+  SourceSubscription,
+} from '@/types/models';
 
 interface LibraryStore {
   ready: boolean;
@@ -31,6 +48,8 @@ interface LibraryStore {
   books: Book[];
   history: Book[];
   sources: BookSourceRecord[];
+  subscriptions: SourceSubscription[];
+  syncingSubscriptionIds: string[];
   rules: ReplaceRule[];
   bootstrap: () => Promise<void>;
   refresh: () => Promise<void>;
@@ -71,6 +90,15 @@ interface LibraryStore {
   updateSourcesStatusBatch: (
     updates: { id: string; enabled: boolean; latencyMs?: number | null }[]
   ) => Promise<void>;
+  updateSourceRawJson: (id: string, rawJson: string) => Promise<void>;
+  saveSubscription: (sub: SourceSubscription) => Promise<void>;
+  removeSubscription: (id: string) => Promise<void>;
+  syncSubscription: (
+    id: string
+  ) => Promise<{ ok: boolean; count: number; failedNames: string[]; error?: string }>;
+  syncDueSubscriptions: (
+    forceAll?: boolean
+  ) => Promise<{ updatedCount: number; failedCount: number }>;
   toggleRule: (id: string) => Promise<void>;
   addRule: (rule: ReplaceRule) => Promise<void>;
 }
@@ -81,29 +109,40 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   books: [],
   history: [],
   sources: [],
+  subscriptions: [],
+  syncingSubscriptionIds: [],
   rules: [],
 
   bootstrap: async () => {
     if (get().ready) return;
     set({ loading: true });
     await initDatabase();
-    const [books, history, sources, rules] = await Promise.all([
+    registerVeneraPersistCallback((sourceId, rawJson) => {
+      void get().updateSourceRawJson(sourceId, rawJson);
+    });
+    const [books, history, sources, subscriptions, rules] = await Promise.all([
       listBooks(),
       listReadingHistory(),
       listBookSources(),
+      listSourceSubscriptions(),
       listReplaceRules(),
     ]);
-    set({ books, history, sources, rules, ready: true, loading: false });
+    set({ books, history, sources, subscriptions, rules, ready: true, loading: false });
+    // Silently refresh any overdue auto-update subscriptions in the background
+    if (subscriptions.some((sub) => isSubscriptionDue(sub))) {
+      void get().syncDueSubscriptions(false);
+    }
   },
 
   refresh: async () => {
-    const [books, history, sources, rules] = await Promise.all([
+    const [books, history, sources, subscriptions, rules] = await Promise.all([
       listBooks(),
       listReadingHistory(),
       listBookSources(),
+      listSourceSubscriptions(),
       listReplaceRules(),
     ]);
-    set({ books, history, sources, rules });
+    set({ books, history, sources, subscriptions, rules });
   },
 
   refreshHistory: async () => {
@@ -156,6 +195,7 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   },
 
   switchBookSource: async (bookId, params) => {
+    cancelBookCacheTask(bookId);
     const newChapters = await switchBookSourceAndToc(bookId, params);
     const [books, history] = await Promise.all([listBooks(), listReadingHistory()]);
     set({ books, history });
@@ -163,6 +203,7 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   },
 
   removeBook: async (bookId) => {
+    cancelBookCacheTask(bookId);
     await deleteBook(bookId);
     set((s) => ({
       books: s.books.filter((b) => b.id !== bookId),
@@ -249,6 +290,107 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
         };
       }),
     }));
+  },
+
+  updateSourceRawJson: async (id, rawJson) => {
+    await updateBookSourceRawJson(id, rawJson);
+    const now = Date.now();
+    set((s) => ({
+      sources: s.sources.map((item) =>
+        item.id === id ? { ...item, rawJson, updatedAt: now } : item
+      ),
+    }));
+  },
+
+  saveSubscription: async (sub) => {
+    await upsertSourceSubscription(sub);
+    const subscriptions = await listSourceSubscriptions();
+    set({ subscriptions });
+  },
+
+  removeSubscription: async (id) => {
+    await deleteSourceSubscription(id);
+    set((s) => ({
+      subscriptions: s.subscriptions.filter((item) => item.id !== id),
+    }));
+  },
+
+  syncSubscription: async (id) => {
+    const target = get().subscriptions.find((s) => s.id === id);
+    if (!target) {
+      return { ok: false, count: 0, failedNames: [], error: '订阅不存在' };
+    }
+    if (get().syncingSubscriptionIds.includes(id)) {
+      return { ok: false, count: 0, failedNames: [], error: '正在同步中' };
+    }
+
+    set((s) => ({
+      syncingSubscriptionIds: [...s.syncingSubscriptionIds, id],
+    }));
+
+    try {
+      const result = await fetchSubscriptionUpdate(target, get().sources);
+      await applySubscriptionBookSourceDiff(result.toUpsert, result.toRemoveIds);
+      const updatedSub: SourceSubscription = {
+        ...target,
+        lastSyncedAt: Date.now(),
+        lastSourceCount: result.syncedCount,
+        lastError:
+          result.failedNames.length > 0
+            ? `部分失败（${result.failedNames.slice(0, 3).join('、')}）`
+            : null,
+      };
+      await upsertSourceSubscription(updatedSub);
+      const [sources, subscriptions] = await Promise.all([
+        listBookSources(),
+        listSourceSubscriptions(),
+      ]);
+      set({ sources, subscriptions });
+      return {
+        ok: true,
+        count: result.syncedCount,
+        failedNames: result.failedNames,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : '订阅更新失败';
+      const failedSub: SourceSubscription = {
+        ...target,
+        lastError: errMsg,
+      };
+      await upsertSourceSubscription(failedSub);
+      const subscriptions = await listSourceSubscriptions();
+      set({ subscriptions });
+      return { ok: false, count: 0, failedNames: [], error: errMsg };
+    } finally {
+      set((s) => ({
+        syncingSubscriptionIds: s.syncingSubscriptionIds.filter((sid) => sid !== id),
+      }));
+    }
+  },
+
+  syncDueSubscriptions: async (forceAll = false) => {
+    const targets = get().subscriptions.filter((sub) =>
+      forceAll ? sub.enabled : isSubscriptionDue(sub)
+    );
+    if (targets.length === 0) {
+      return { updatedCount: 0, failedCount: 0 };
+    }
+    let updatedCount = 0;
+    let failedCount = 0;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const sub = targets[cursor++];
+        const res = await get().syncSubscription(sub.id);
+        if (res.ok) updatedCount += 1;
+        else failedCount += 1;
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(2, targets.length) }, () => worker());
+    await Promise.all(workers);
+    return { updatedCount, failedCount };
   },
 
   toggleRule: async (id) => {

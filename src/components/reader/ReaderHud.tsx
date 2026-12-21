@@ -1,9 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useMemo, useState } from 'react';
+import { type ComponentRef, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -14,6 +15,13 @@ import {
   READER_THEME_LIST,
   type ReaderThemeConfig,
 } from '@/constants/reader-themes';
+import {
+  AZURE_STYLE_LABELS,
+  AZURE_VOICE_PRESETS,
+  getAzureVoicePreset,
+  resolveSupportedStyle,
+} from '@/engine/azureTtsConfig';
+import type { BookCacheMode, BookCacheProgress } from '@/engine/chapterCacheManager';
 import type { SearchBookCandidate } from '@/engine/legadoTypes';
 import type {
   Chapter,
@@ -21,12 +29,19 @@ import type {
   ComicReadMode,
   PageTurnMode,
   ReaderThemeId,
+  TtsEngineId,
 } from '@/types/models';
 
 const TOC_ITEM_HEIGHT = 40;
 
-export type ActiveHudPanel = null | 'toc' | 'style' | 'tts' | 'source';
+export type ActiveHudPanel = null | 'toc' | 'style' | 'tts' | 'source' | 'cache';
 export type TtsStatus = 'idle' | 'playing' | 'paused';
+
+export interface SystemVoiceOption {
+  identifier: string;
+  name: string;
+  isEnhanced: boolean;
+}
 
 export interface ReaderHudProps {
   visible: boolean;
@@ -36,6 +51,7 @@ export interface ReaderHudProps {
   rightInset?: number;
   bookTitle: string;
   isComicBook: boolean;
+  isOnlineBook: boolean;
   inShelf: boolean;
   sourceId: string | null;
   sourceName: string;
@@ -52,6 +68,15 @@ export interface ReaderHudProps {
   comicReadMode: ComicReadMode;
   ttsStatus: TtsStatus;
   ttsRate: number;
+  ttsEngine: TtsEngineId;
+  ttsSystemVoice: string;
+  edgeVoice: string;
+  systemVoices: SystemVoiceOption[];
+  azureConfigured: boolean;
+  azureVoice: string;
+  azureStyle: string;
+  ttsNotice: string | null;
+  cacheProgress: BookCacheProgress | null;
   sourceCandidates: SearchBookCandidate[];
   searchingSources: boolean;
   switchingSourceId: string | null;
@@ -71,9 +96,20 @@ export interface ReaderHudProps {
   onToggleTtsPlayPause: () => void;
   onStopTts: () => void;
   onCycleTtsRate: () => void;
+  onSelectTtsEngine: (engine: TtsEngineId) => void;
+  onSelectSystemVoice: (voiceId: string) => void;
+  onSelectEdgeVoice: (voiceId: string) => void;
+  onSelectAzureVoice: (voiceId: string) => void;
+  onOpenTtsSettings: () => void;
+  onStartCache: (mode: BookCacheMode) => void;
+  onCancelCache: () => void;
+  onClearBookCache: () => void;
   onOpenSourceSwitcher: () => void;
+  onRefreshSources: () => void;
   onSelectSourceCandidate: (candidate: SearchBookCandidate) => void;
 }
+
+const SOURCE_ITEM_HEIGHT = 54;
 
 export function ReaderHud(props: ReaderHudProps) {
   const {
@@ -84,6 +120,7 @@ export function ReaderHud(props: ReaderHudProps) {
     rightInset = 0,
     bookTitle,
     isComicBook,
+    isOnlineBook,
     inShelf,
     sourceId,
     sourceName,
@@ -100,6 +137,15 @@ export function ReaderHud(props: ReaderHudProps) {
     comicReadMode,
     ttsStatus,
     ttsRate,
+    ttsEngine,
+    ttsSystemVoice,
+    edgeVoice,
+    systemVoices,
+    azureConfigured,
+    azureVoice,
+    azureStyle,
+    ttsNotice,
+    cacheProgress,
     sourceCandidates,
     searchingSources,
     switchingSourceId,
@@ -119,16 +165,56 @@ export function ReaderHud(props: ReaderHudProps) {
     onToggleTtsPlayPause,
     onStopTts,
     onCycleTtsRate,
+    onSelectTtsEngine,
+    onSelectSystemVoice,
+    onSelectEdgeVoice,
+    onSelectAzureVoice,
+    onOpenTtsSettings,
+    onStartCache,
+    onCancelCache,
+    onClearBookCache,
     onOpenSourceSwitcher,
+    onRefreshSources,
     onSelectSourceCandidate,
   } = props;
 
   const [tocReversed, setTocReversed] = useState(false);
+  const sourceListRef = useRef<ComponentRef<typeof FlatList<SearchBookCandidate>>>(null);
+
+  const currentSourceIndex = useMemo(
+    () => (sourceId ? sourceCandidates.findIndex((item) => item.sourceId === sourceId) : -1),
+    [sourceCandidates, sourceId]
+  );
+
+  useEffect(() => {
+    if (!visible || activePanel !== 'source' || currentSourceIndex < 0) return;
+    const timer = setTimeout(() => {
+      sourceListRef.current?.scrollToIndex({
+        index: currentSourceIndex,
+        animated: false,
+        viewPosition: 0.25,
+      });
+    }, 30);
+    return () => clearTimeout(timer);
+  }, [visible, activePanel, currentSourceIndex]);
 
   const orderedChapters = useMemo(
     () => (tocReversed ? [...chapters].reverse() : chapters),
     [chapters, tocReversed]
   );
+
+  const cachedChapterCount = useMemo(
+    () => chapters.reduce((acc, c) => acc + (c.isCached ? 1 : 0), 0),
+    [chapters]
+  );
+  const allChaptersCached = chapters.length > 0 && cachedChapterCount >= chapters.length;
+  const isCaching = cacheProgress?.status === 'running';
+  const cacheRunningPct =
+    isCaching && cacheProgress && cacheProgress.total > 0
+      ? Math.min(99, Math.round((cacheProgress.completed / cacheProgress.total) * 100))
+      : 0;
+  const overallCacheRatio =
+    chapters.length === 0 ? 0 : Math.min(1, cachedChapterCount / chapters.length);
 
   const ttsActive = ttsStatus !== 'idle';
 
@@ -233,6 +319,29 @@ export function ReaderHud(props: ReaderHudProps) {
               </Text>
             </Pressable>
           )}
+          {isOnlineBook && (
+            <Pressable
+              onPress={() => togglePanel('cache')}
+              style={[
+                styles.switchSourcePill,
+                {
+                  backgroundColor:
+                    activePanel === 'cache' || isCaching
+                      ? theme.accent
+                      : 'rgba(0,122,255,0.12)',
+                },
+              ]}
+              hitSlop={8}>
+              <Text
+                style={{
+                  color: activePanel === 'cache' || isCaching ? '#FFFFFF' : theme.accent,
+                  fontSize: 12,
+                  fontWeight: '600',
+                }}>
+                {isCaching ? `缓存 ${cacheRunningPct}%` : allChaptersCached ? '已缓存' : '缓存'}
+              </Text>
+            </Pressable>
+          )}
           <Pressable
             onPress={onOpenSourceSwitcher}
             style={[
@@ -272,7 +381,8 @@ export function ReaderHud(props: ReaderHudProps) {
           <View style={[styles.panelBox, { borderBottomColor: theme.border }]}>
             <View style={styles.tocHeaderRow}>
               <Text style={[styles.panelTitle, { color: theme.subText, marginBottom: 0 }]}>
-                目录（第 {currentChapterIndex + 1} / {chapters.length} 章）
+                目录（第 {currentChapterIndex + 1} / {chapters.length} 章
+                {isOnlineBook ? ` · 已缓存 ${cachedChapterCount}` : ''}）
               </Text>
               <Pressable
                 onPress={() => setTocReversed((r) => !r)}
@@ -315,11 +425,13 @@ export function ReaderHud(props: ReaderHudProps) {
                       numberOfLines={1}>
                       {item.title}
                     </Text>
-                    {active && (
+                    {active ? (
                       <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
                         当前
                       </Text>
-                    )}
+                    ) : isOnlineBook && item.isCached ? (
+                      <Text style={{ color: theme.subText, fontSize: 10 }}>已缓存</Text>
+                    ) : null}
                   </Pressable>
                 );
               }}
@@ -520,8 +632,20 @@ export function ReaderHud(props: ReaderHudProps) {
             <View style={styles.tocHeaderRow}>
               <Text style={[styles.panelTitle, { color: theme.subText, marginBottom: 0 }]}>
                 一键换源 · {bookTitle}
+                {sourceCandidates.length > 0 ? `（${sourceCandidates.length}）` : ''}
               </Text>
-              {searchingSources && <ActivityIndicator size="small" color={theme.accent} />}
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                {searchingSources ? (
+                  <ActivityIndicator size="small" color={theme.accent} />
+                ) : (
+                  <Pressable onPress={onRefreshSources} hitSlop={8} style={styles.tocSortBtn}>
+                    <Ionicons name="refresh-outline" size={14} color={theme.accent} />
+                    <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                      重新搜源
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
             {sourceCandidates.length === 0 ? (
               <Text style={{ color: theme.subText, fontSize: 12, paddingVertical: 14 }}>
@@ -531,10 +655,20 @@ export function ReaderHud(props: ReaderHudProps) {
               </Text>
             ) : (
               <FlatList
+                ref={sourceListRef}
                 data={sourceCandidates}
-                keyExtractor={(item, index) => `${item.sourceId}:${item.bookUrl}:${index}`}
+                keyExtractor={(item) => `${item.sourceId}:${item.bookUrl}`}
+                initialScrollIndex={
+                  currentSourceIndex > 0 ? Math.max(0, currentSourceIndex - 1) : 0
+                }
+                getItemLayout={(_, index) => ({
+                  length: SOURCE_ITEM_HEIGHT,
+                  offset: SOURCE_ITEM_HEIGHT * index,
+                  index,
+                })}
+                onScrollToIndexFailed={() => undefined}
                 style={styles.sourceList}
-                renderItem={({ item }) => {
+                renderItem={({ item, index }) => {
                   const isCurrent = item.sourceId === sourceId;
                   const isSwitching = switchingSourceId === item.sourceId;
                   return (
@@ -553,7 +687,7 @@ export function ReaderHud(props: ReaderHudProps) {
                             fontWeight: isCurrent ? '700' : '600',
                           }}
                           numberOfLines={1}>
-                          {item.sourceName}
+                          {index + 1}. {item.sourceName}
                         </Text>
                         <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }} numberOfLines={1}>
                           {item.latestChapter || item.author}
@@ -562,8 +696,17 @@ export function ReaderHud(props: ReaderHudProps) {
                       {isSwitching ? (
                         <ActivityIndicator size="small" color={theme.accent} />
                       ) : (
-                        <Text style={{ color: theme.subText, fontSize: 11 }}>
-                          {isCurrent ? '当前' : `${item.latencyMs}ms`}
+                        <Text
+                          style={{
+                            color: isCurrent ? theme.accent : theme.subText,
+                            fontSize: 11,
+                            fontWeight: isCurrent ? '700' : '500',
+                          }}>
+                          {isCurrent
+                            ? '当前源'
+                            : item.latencyMs > 0
+                              ? `${item.latencyMs}ms`
+                              : ''}
                         </Text>
                       )}
                     </Pressable>
@@ -574,20 +717,124 @@ export function ReaderHud(props: ReaderHudProps) {
           </View>
         )}
 
+        {/* Expandable Panel: Chapter Offline Cache */}
+        {activePanel === 'cache' && isOnlineBook && (
+          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 12 }]}>
+            <View style={styles.tocHeaderRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>
+                  离线缓存 · 已缓存 {cachedChapterCount} / {chapters.length} 章
+                </Text>
+                <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }}>
+                  {isCaching && cacheProgress
+                    ? `正在后台缓存 ${cacheProgress.completed} / ${cacheProgress.total} 章${
+                        cacheProgress.failed > 0 ? `（失败 ${cacheProgress.failed} 章）` : ''
+                      } · 可关闭菜单继续阅读`
+                    : allChaptersCached
+                      ? '全书章节均已缓存到本地，弱网或离线均可流畅阅读'
+                      : cacheProgress?.status === 'done' && cacheProgress.failed > 0
+                        ? `本次缓存完成，成功 ${cacheProgress.succeeded} 章，失败 ${cacheProgress.failed} 章（可重新点缓存补全）`
+                        : '阅读时已自动预缓存后 5 章，也可手动缓存更多章节'}
+                </Text>
+              </View>
+              {isCaching && <ActivityIndicator size="small" color={theme.accent} />}
+            </View>
+
+            <View style={[styles.progressTrack, { backgroundColor: theme.border, height: 5 }]}>
+              <View
+                style={[
+                  styles.progressFill,
+                  {
+                    backgroundColor: theme.accent,
+                    width: `${Math.round(overallCacheRatio * 100)}%`,
+                  },
+                ]}
+              />
+            </View>
+
+            <View style={styles.cacheBtnRow}>
+              {isCaching ? (
+                <Pressable
+                  onPress={onCancelCache}
+                  style={[styles.cacheActionBtn, { borderColor: '#FF3B30', borderWidth: 1 }]}>
+                  <Text style={{ color: '#FF3B30', fontSize: 13, fontWeight: '600' }}>
+                    停止缓存
+                  </Text>
+                </Pressable>
+              ) : (
+                <>
+                  <Pressable
+                    onPress={() => onStartCache('ahead50')}
+                    disabled={allChaptersCached}
+                    style={[
+                      styles.cacheActionBtn,
+                      {
+                        borderColor: theme.border,
+                        borderWidth: 1,
+                        opacity: allChaptersCached ? 0.45 : 1,
+                      },
+                    ]}>
+                    <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>
+                      缓存后 50 章
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => onStartCache('all')}
+                    disabled={allChaptersCached}
+                    style={[
+                      styles.cacheActionBtn,
+                      {
+                        backgroundColor: allChaptersCached ? theme.border : theme.accent,
+                      },
+                    ]}>
+                    <Text
+                      style={{
+                        color: allChaptersCached ? theme.subText : '#FFFFFF',
+                        fontSize: 13,
+                        fontWeight: '600',
+                      }}>
+                      {allChaptersCached ? '✓ 全文已缓存' : '缓存全文'}
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
+
+            {!isCaching && cachedChapterCount > 0 && (
+              <Pressable
+                onPress={onClearBookCache}
+                style={[styles.cacheClearBtn, { borderColor: theme.border }]}>
+                <Ionicons name="trash-outline" size={14} color="#FF3B30" />
+                <Text style={{ color: '#FF3B30', fontSize: 12, fontWeight: '600' }}>
+                  清空本书缓存（{cachedChapterCount} 章）
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        )}
+
         {/* Expandable Panel: TTS */}
         {activePanel === 'tts' && (
-          <View style={[styles.panelBox, { borderBottomColor: theme.border }]}>
+          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 10 }]}>
             <View style={styles.controlRow}>
               <View style={{ flex: 1, marginRight: 10 }}>
                 <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>
-                  系统离线听书（AVSpeech）
+                  {ttsEngine === 'edge'
+                    ? `Edge 免费情感 · ${getAzureVoicePreset(edgeVoice).label}`
+                    : ttsEngine === 'azure' && azureConfigured
+                      ? `Azure 情感 · ${getAzureVoicePreset(azureVoice).label}（${
+                          AZURE_STYLE_LABELS[resolveSupportedStyle(azureVoice, azureStyle)] ?? '默认'
+                        }）`
+                      : '系统离线听书（AVSpeech）'}
                 </Text>
-                <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }}>
-                  {ttsStatus === 'playing'
-                    ? `正在朗读 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
-                    : ttsStatus === 'paused'
-                      ? `已暂停 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
-                      : `从当前页（第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页）开始朗读`}
+                <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }} numberOfLines={2}>
+                  {ttsNotice
+                    ? ttsNotice
+                    : ttsStatus === 'playing'
+                      ? `正在朗读 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
+                      : ttsStatus === 'paused'
+                        ? `已暂停 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
+                        : `从当前页（第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页）开始朗读`}
                 </Text>
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -618,6 +865,176 @@ export function ReaderHud(props: ReaderHudProps) {
                 )}
               </View>
             </View>
+
+            {/* Engine Switcher Row */}
+            <View style={styles.ttsEngineRow}>
+              <Pressable
+                onPress={() => onSelectTtsEngine('edge')}
+                style={[
+                  styles.ttsEnginePill,
+                  {
+                    borderColor: ttsEngine === 'edge' ? theme.accent : theme.border,
+                    backgroundColor: ttsEngine === 'edge' ? theme.accent : 'transparent',
+                  },
+                ]}>
+                <Text
+                  style={{
+                    color: ttsEngine === 'edge' ? '#FFFFFF' : theme.text,
+                    fontSize: 11,
+                    fontWeight: '600',
+                  }}>
+                  Edge 免费
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => onSelectTtsEngine('system')}
+                style={[
+                  styles.ttsEnginePill,
+                  {
+                    borderColor: ttsEngine === 'system' ? theme.accent : theme.border,
+                    backgroundColor: ttsEngine === 'system' ? theme.accent : 'transparent',
+                  },
+                ]}>
+                <Text
+                  style={{
+                    color: ttsEngine === 'system' ? '#FFFFFF' : theme.text,
+                    fontSize: 11,
+                    fontWeight: '600',
+                  }}>
+                  系统离线
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => onSelectTtsEngine('azure')}
+                style={[
+                  styles.ttsEnginePill,
+                  {
+                    borderColor: ttsEngine === 'azure' ? theme.accent : theme.border,
+                    backgroundColor: ttsEngine === 'azure' ? theme.accent : 'transparent',
+                  },
+                ]}>
+                <Text
+                  style={{
+                    color: ttsEngine === 'azure' ? '#FFFFFF' : theme.text,
+                    fontSize: 11,
+                    fontWeight: '600',
+                  }}>
+                  Azure
+                </Text>
+              </Pressable>
+              <View style={{ flex: 1 }} />
+              <Pressable onPress={onOpenTtsSettings} style={styles.ttsConfigLink} hitSlop={6}>
+                <Ionicons name="settings-outline" size={13} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>设置</Text>
+              </Pressable>
+            </View>
+
+            {/* Voice Selector */}
+            {ttsEngine === 'edge' ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.voiceChipRow}>
+                {AZURE_VOICE_PRESETS.map((v) => {
+                  const active = edgeVoice === v.id;
+                  return (
+                    <Pressable
+                      key={v.id}
+                      onPress={() => onSelectEdgeVoice(v.id)}
+                      style={[
+                        styles.voiceChip,
+                        {
+                          borderColor: active ? theme.accent : theme.border,
+                          backgroundColor: active ? 'rgba(0,122,255,0.14)' : 'transparent',
+                        },
+                      ]}>
+                      <Text
+                        style={{
+                          color: active ? theme.accent : theme.text,
+                          fontSize: 11,
+                          fontWeight: active ? '700' : '500',
+                        }}>
+                        {v.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : ttsEngine === 'azure' ? (
+              azureConfigured ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.voiceChipRow}>
+                  {AZURE_VOICE_PRESETS.map((v) => {
+                    const active = azureVoice === v.id;
+                    return (
+                      <Pressable
+                        key={v.id}
+                        onPress={() => onSelectAzureVoice(v.id)}
+                        style={[
+                          styles.voiceChip,
+                          {
+                            borderColor: active ? theme.accent : theme.border,
+                            backgroundColor: active ? 'rgba(0,122,255,0.14)' : 'transparent',
+                          },
+                        ]}>
+                        <Text
+                          style={{
+                            color: active ? theme.accent : theme.text,
+                            fontSize: 11,
+                            fontWeight: active ? '700' : '500',
+                          }}>
+                          {v.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : (
+                <Pressable
+                  onPress={onOpenTtsSettings}
+                  style={[styles.azurePromptBanner, { borderColor: theme.border }]}>
+                  <Text style={{ color: theme.subText, fontSize: 11, flex: 1 }}>
+                    尚未填写 Azure 免费 Key（每月 50 万字免费，含晓晓/云希/云健情感音色）
+                  </Text>
+                  <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+                    去配置 →
+                  </Text>
+                </Pressable>
+              )
+            ) : systemVoices.length > 0 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.voiceChipRow}>
+                {systemVoices.slice(0, 12).map((v) => {
+                  const active = ttsSystemVoice === v.identifier;
+                  return (
+                    <Pressable
+                      key={v.identifier}
+                      onPress={() => onSelectSystemVoice(v.identifier)}
+                      style={[
+                        styles.voiceChip,
+                        {
+                          borderColor: active ? theme.accent : theme.border,
+                          backgroundColor: active ? 'rgba(0,122,255,0.14)' : 'transparent',
+                        },
+                      ]}>
+                      <Text
+                        style={{
+                          color: active ? theme.accent : theme.text,
+                          fontSize: 11,
+                          fontWeight: active ? '700' : '500',
+                        }}>
+                        {v.name}
+                        {v.isEnhanced ? ' · 增强' : ''}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
           </View>
         )}
 
@@ -784,9 +1201,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  sourceList: { maxHeight: 200 },
+  sourceList: { maxHeight: 220 },
   sourceItem: {
-    paddingVertical: 9,
+    height: SOURCE_ITEM_HEIGHT,
     paddingHorizontal: 10,
     borderRadius: 10,
     flexDirection: 'row',
@@ -882,6 +1299,65 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  ttsEngineRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  ttsEnginePill: {
+    height: 26,
+    paddingHorizontal: 10,
+    borderRadius: 13,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ttsConfigLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  voiceChipRow: {
+    gap: 6,
+    paddingVertical: 2,
+  },
+  voiceChip: {
+    height: 26,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  azurePromptBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  cacheBtnRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  cacheActionBtn: {
+    flex: 1,
+    height: 36,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cacheClearBtn: {
+    height: 34,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
   },
   floatingTtsBar: {
     position: 'absolute',

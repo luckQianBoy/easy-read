@@ -12,6 +12,7 @@ import type {
   ReaderSettings,
   ReaderThemeId,
   ShelfLayout,
+  TtsEngineId,
 } from '@/types/models';
 
 interface ReaderStore extends ReaderSettings {
@@ -25,6 +26,15 @@ interface ReaderStore extends ReaderSettings {
   setComicReadMode: (mode: ComicReadMode) => void;
   setShelfLayout: (layout: ShelfLayout) => void;
   setTtsRate: (rate: number) => void;
+  setTtsEngine: (engine: TtsEngineId) => void;
+  setTtsSystemVoice: (voiceId: string) => void;
+  setEdgeVoice: (voiceId: string) => void;
+  setAzureConfig: (patch: {
+    azureSpeechKey?: string;
+    azureSpeechRegion?: string;
+    azureVoice?: string;
+    azureStyle?: string;
+  }) => void;
 }
 
 function extractSettings(state: ReaderStore): ReaderSettings {
@@ -38,6 +48,13 @@ function extractSettings(state: ReaderStore): ReaderSettings {
     comicReadMode: state.comicReadMode,
     shelfLayout: state.shelfLayout,
     ttsRate: state.ttsRate,
+    ttsEngine: state.ttsEngine,
+    ttsSystemVoice: state.ttsSystemVoice,
+    edgeVoice: state.edgeVoice,
+    azureSpeechKey: state.azureSpeechKey,
+    azureSpeechRegion: state.azureSpeechRegion,
+    azureVoice: state.azureVoice,
+    azureStyle: state.azureStyle,
   };
 }
 
@@ -90,6 +107,35 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   setTtsRate: (ttsRate) => {
     const clamped = Math.min(2.0, Math.max(0.6, Number(ttsRate.toFixed(1))));
     set({ ttsRate: clamped });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setTtsEngine: (ttsEngine) => {
+    set({ ttsEngine });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setTtsSystemVoice: (ttsSystemVoice) => {
+    set({ ttsSystemVoice });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setEdgeVoice: (edgeVoice) => {
+    set({ edgeVoice });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setAzureConfig: (patch) => {
+    set((prev) => ({
+      azureSpeechKey:
+        patch.azureSpeechKey !== undefined ? patch.azureSpeechKey.trim() : prev.azureSpeechKey,
+      azureSpeechRegion:
+        patch.azureSpeechRegion !== undefined
+          ? patch.azureSpeechRegion.trim().toLowerCase()
+          : prev.azureSpeechRegion,
+      azureVoice: patch.azureVoice !== undefined ? patch.azureVoice : prev.azureVoice,
+      azureStyle: patch.azureStyle !== undefined ? patch.azureStyle : prev.azureStyle,
+    }));
     void saveReaderSettings(extractSettings(get()));
   },
 }));

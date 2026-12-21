@@ -1,5 +1,4 @@
 import { Ionicons } from '@expo/vector-icons';
-import { Image } from 'expo-image';
 import { router } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -18,6 +17,11 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import {
+  buildCoverRequestHeaders,
+  type CoverCandidate,
+  MultiCandidateCover,
+} from '@/components/BookCover';
 import { pickCoverColor } from '@/constants/reader-themes';
 import type { AggregatedSearchBook, SearchBookCandidate } from '@/engine/legadoTypes';
 import { fetchBookInfoAndToc, searchAllSources } from '@/engine/sourceRunner';
@@ -121,6 +125,56 @@ export default function SearchScreen() {
   }, []);
 
   const enabledSources = useMemo(() => sources.filter((s) => s.enabled), [sources]);
+  const sourceById = useMemo(() => {
+    const map = new Map<string, BookSourceRecord>();
+    for (const s of sources) map.set(s.id, s);
+    return map;
+  }, [sources]);
+
+  const buildBookCoverCandidates = (
+    item: AggregatedSearchBook,
+    preferredCandidate?: SearchBookCandidate | null
+  ): CoverCandidate[] => {
+    const out: CoverCandidate[] = [];
+    const seen = new Set<string>();
+    const pushOne = (uri: string, sourceRecord?: BookSourceRecord, bookUrl?: string) => {
+      if (seen.has(uri)) return;
+      seen.add(uri);
+      out.push({
+        uri,
+        headers: buildCoverRequestHeaders(uri, { sourceRecord, bookUrl }),
+      });
+    };
+    const push = (uri: string | null | undefined, sourceId?: string, bookUrl?: string) => {
+      const clean = uri?.trim();
+      if (!clean || !/^https?:\/\//i.test(clean)) return;
+      const sourceRecord = sourceId ? sourceById.get(sourceId) : undefined;
+      if (clean.startsWith('http://')) {
+        // Try HTTPS upgrade first (works even under strict iOS ATS), then fall back to original HTTP
+        pushOne(clean.replace(/^http:\/\//i, 'https://'), sourceRecord, bookUrl);
+      }
+      pushOne(clean, sourceRecord, bookUrl);
+    };
+
+    if (preferredCandidate?.coverUrl) {
+      push(preferredCandidate.coverUrl, preferredCandidate.sourceId, preferredCandidate.bookUrl);
+    }
+    // Prefer HTTPS covers first, then fall back to HTTP covers across all matched sources
+    for (const cand of item.candidates) {
+      if (cand.coverUrl?.startsWith('https://')) {
+        push(cand.coverUrl, cand.sourceId, cand.bookUrl);
+      }
+    }
+    if (item.coverUrl) {
+      push(item.coverUrl, item.candidates[0]?.sourceId, item.candidates[0]?.bookUrl);
+    }
+    for (const cand of item.candidates) {
+      if (cand.coverUrl) {
+        push(cand.coverUrl, cand.sourceId, cand.bookUrl);
+      }
+    }
+    return out;
+  };
 
   const novelSourceCount = useMemo(
     () => enabledSources.filter((s) => s.bookType === 'novel').length,
@@ -529,23 +583,14 @@ export default function SearchScreen() {
                 pressed && { opacity: 0.82 },
               ]}>
               <View style={styles.searchCardRow}>
-                {item.coverUrl ? (
-                  <Image
-                    source={{ uri: item.coverUrl }}
-                    style={styles.resultCover}
-                    contentFit="cover"
-                  />
-                ) : (
-                  <View
-                    style={[
-                      styles.resultCoverFallback,
-                      { backgroundColor: pickCoverColor(item.title) },
-                    ]}>
-                    <Text style={styles.resultCoverText} numberOfLines={2}>
-                      {item.title}
-                    </Text>
-                  </View>
-                )}
+                <MultiCandidateCover
+                  title={item.title}
+                  coverColor={pickCoverColor(item.title)}
+                  candidates={buildBookCoverCandidates(item)}
+                  style={styles.resultCover}
+                  titleLines={2}
+                  titleFontSize={11}
+                />
 
                 <View style={{ flex: 1 }}>
                   <View style={styles.cardTop}>
@@ -657,23 +702,14 @@ export default function SearchScreen() {
               {/* Book Hero Card */}
               <View style={[styles.heroCard, { backgroundColor: cardBg }]}>
                 <View style={styles.heroRow}>
-                  {activeCandidate?.coverUrl || detailBook.coverUrl ? (
-                    <Image
-                      source={{ uri: (activeCandidate?.coverUrl || detailBook.coverUrl)! }}
-                      style={styles.heroCover}
-                      contentFit="cover"
-                    />
-                  ) : (
-                    <View
-                      style={[
-                        styles.heroCoverFallback,
-                        { backgroundColor: pickCoverColor(detailBook.title) },
-                      ]}>
-                      <Text style={styles.heroCoverText} numberOfLines={3}>
-                        {detailBook.title}
-                      </Text>
-                    </View>
-                  )}
+                  <MultiCandidateCover
+                    title={detailBook.title}
+                    coverColor={pickCoverColor(detailBook.title)}
+                    candidates={buildBookCoverCandidates(detailBook, activeCandidate)}
+                    style={styles.heroCover}
+                    titleLines={3}
+                    titleFontSize={13}
+                  />
 
                   <View style={{ flex: 1, justifyContent: 'space-between' }}>
                     <View>

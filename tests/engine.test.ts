@@ -23,6 +23,10 @@ import {
   scoreSearchRelevance,
   searchAllSources,
 } from '../src/engine/sourceRunner';
+import {
+  extractChapterOrderNumber,
+  normalizeTocChapters,
+} from '../src/engine/tocNormalizer';
 
 describe('Legado HTTP request builder', () => {
   it('parses POST searchUrl with JSON options and interpolates key/page', () => {
@@ -646,5 +650,64 @@ describe('Chapter matcher for source switching', () => {
       'https://f40-1-4.g-mh.online/p1.jpg',
       'https://cdn.example.com/p2.webp',
     ]);
+  });
+
+  it('normalizes TOCs with top 最新章节 duplicates, descending prefixes, and fully reversed lists', () => {
+    expect(extractChapterOrderNumber('178 第 178 章')).toBe(178);
+    expect(extractChapterOrderNumber('1第1章')).toBe(1);
+    expect(extractChapterOrderNumber('第一百零八章 大结局')).toBe(108);
+    expect(extractChapterOrderNumber('Chapter 42')).toBe(42);
+
+    // Case 1: Classic biquge top 最新章节 duplicate URLs (187..176 followed by 1..187)
+    const biqugeRaw = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        title: `${187 - i} 第 ${187 - i} 章`,
+        url: `https://biqu.test/c/${187 - i}`,
+      })),
+      ...Array.from({ length: 187 }, (_, i) => ({
+        title: `${i + 1} 第 ${i + 1} 章`,
+        url: `https://biqu.test/c/${i + 1}`,
+      })),
+    ];
+    const fixed1 = normalizeTocChapters(biqugeRaw);
+    expect(fixed1).toHaveLength(187);
+    expect(fixed1[0].title).toBe('1 第 1 章');
+    expect(fixed1[186].title).toBe('187 第 187 章');
+
+    // Case 2: Non-duplicated descending latest prefix (`178, 177, 176, 1, 2, ..., 175`)
+    const prefixOnly = [
+      { title: '178 第 178 章', url: 'https://s.test/178' },
+      { title: '177 第 177 章', url: 'https://s.test/177' },
+      { title: '176 第 176 章', url: 'https://s.test/176' },
+      ...Array.from({ length: 175 }, (_, i) => ({
+        title: `${i + 1} 第 ${i + 1} 章`,
+        url: `https://s.test/${i + 1}`,
+      })),
+    ];
+    const fixed2 = normalizeTocChapters(prefixOnly);
+    expect(fixed2).toHaveLength(178);
+    expect(fixed2[0].title).toBe('1 第 1 章');
+    expect(fixed2[175].title).toBe('176 第 176 章');
+    expect(fixed2[177].title).toBe('178 第 178 章');
+
+    // Case 3: Entire TOC listed newest-first (`第20章 .. 第1章`)
+    const fullyReversed = Array.from({ length: 20 }, (_, i) => ({
+      title: `第${20 - i}章`,
+      url: `https://rev.test/${20 - i}`,
+    }));
+    const fixed3 = normalizeTocChapters(fullyReversed);
+    expect(fixed3[0].title).toBe('第1章');
+    expect(fixed3[19].title).toBe('第20章');
+
+    // Case 4: Normal multi-volume TOC with prologue & extras must NOT be falsely altered
+    const normalMultiVol = [
+      { title: '楔子 序幕', url: 'https://n.test/0' },
+      { title: '第1章 起航', url: 'https://n.test/1' },
+      { title: '第2章 相遇', url: 'https://n.test/2' },
+      { title: '第3章 试炼', url: 'https://n.test/3' },
+      { title: '第4章 终局', url: 'https://n.test/4' },
+      { title: '番外1 后记', url: 'https://n.test/ex1' },
+    ];
+    expect(normalizeTocChapters(normalMultiVol)).toEqual(normalMultiVol);
   });
 });
