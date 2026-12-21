@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "EasyRead",
+    "name": "易读",
     "slug": "easy-read",
     "version": "1.0.0",
     "orientation": "default",
@@ -8,9 +8,9 @@
     "scheme": "easyread",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "bundleIdentifier": "com.easyread.app",
-      "icon": "./assets/expo.icon",
+      "bundleIdentifier": "com.thousander.easyread",
       "infoPlist": {
+        "CFBundleDisplayName": "易读",
         "UIViewControllerBasedStatusBarAppearance": true
       }
     },
@@ -32,9 +32,9 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
+          "backgroundColor": "#1E4B9E",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 120
         }
       ],
       "expo-sqlite"

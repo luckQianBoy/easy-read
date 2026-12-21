@@ -26,6 +26,7 @@ import type {
 const TOC_ITEM_HEIGHT = 40;
 
 export type ActiveHudPanel = null | 'toc' | 'style' | 'tts' | 'source';
+export type TtsStatus = 'idle' | 'playing' | 'paused';
 
 export interface ReaderHudProps {
   visible: boolean;
@@ -42,12 +43,14 @@ export interface ReaderHudProps {
   activePanel: ActiveHudPanel;
   chapters: Chapter[];
   currentChapterIndex: number;
+  currentPageIndex: number;
+  totalPages: number;
   fontSize: number;
   lineHeight: number;
   pageTurnMode: PageTurnMode;
   comicOrientation: ComicOrientation;
   comicReadMode: ComicReadMode;
-  ttsPlaying: boolean;
+  ttsStatus: TtsStatus;
   ttsRate: number;
   sourceCandidates: SearchBookCandidate[];
   searchingSources: boolean;
@@ -55,6 +58,7 @@ export interface ReaderHudProps {
   onBack: () => void;
   onAddToShelf: () => void;
   onSetPanel: (panel: ActiveHudPanel) => void;
+  onOpenTtsPanel: () => void;
   onSelectChapter: (index: number) => void;
   onPrevChapter: () => void;
   onNextChapter: () => void;
@@ -64,7 +68,8 @@ export interface ReaderHudProps {
   onSelectPageTurnMode: (mode: PageTurnMode) => void;
   onSelectComicOrientation: (orientation: ComicOrientation) => void;
   onSelectComicReadMode: (mode: ComicReadMode) => void;
-  onToggleTts: () => void;
+  onToggleTtsPlayPause: () => void;
+  onStopTts: () => void;
   onCycleTtsRate: () => void;
   onOpenSourceSwitcher: () => void;
   onSelectSourceCandidate: (candidate: SearchBookCandidate) => void;
@@ -86,12 +91,14 @@ export function ReaderHud(props: ReaderHudProps) {
     activePanel,
     chapters,
     currentChapterIndex,
+    currentPageIndex,
+    totalPages,
     fontSize,
     lineHeight,
     pageTurnMode,
     comicOrientation,
     comicReadMode,
-    ttsPlaying,
+    ttsStatus,
     ttsRate,
     sourceCandidates,
     searchingSources,
@@ -99,6 +106,7 @@ export function ReaderHud(props: ReaderHudProps) {
     onBack,
     onAddToShelf,
     onSetPanel,
+    onOpenTtsPanel,
     onSelectChapter,
     onPrevChapter,
     onNextChapter,
@@ -108,7 +116,8 @@ export function ReaderHud(props: ReaderHudProps) {
     onSelectPageTurnMode,
     onSelectComicOrientation,
     onSelectComicReadMode,
-    onToggleTts,
+    onToggleTtsPlayPause,
+    onStopTts,
     onCycleTtsRate,
     onOpenSourceSwitcher,
     onSelectSourceCandidate,
@@ -121,7 +130,54 @@ export function ReaderHud(props: ReaderHudProps) {
     [chapters, tocReversed]
   );
 
-  if (!visible) return null;
+  const ttsActive = ttsStatus !== 'idle';
+
+  if (!visible) {
+    if (!isComicBook && ttsActive) {
+      return (
+        <View
+          style={[
+            styles.floatingTtsBar,
+            {
+              bottom: Math.max(20, bottomInset + 12),
+              right: Math.max(16, rightInset + 12),
+              backgroundColor: theme.hudBackground,
+              borderColor: theme.border,
+            },
+          ]}>
+          <Pressable onPress={onOpenTtsPanel} style={styles.floatingTtsInfo} hitSlop={6}>
+            <Ionicons
+              name={ttsStatus === 'playing' ? 'volume-high' : 'pause-circle-outline'}
+              size={16}
+              color={theme.accent}
+            />
+            <Text style={[styles.floatingTtsLabel, { color: theme.text }]}>
+              {ttsStatus === 'playing' ? '朗读中' : '已暂停'} · {currentPageIndex + 1}/{Math.max(1, totalPages)}
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={onToggleTtsPlayPause}
+            style={[styles.floatingTtsIconBtn, { backgroundColor: theme.accent }]}
+            hitSlop={6}
+            accessibilityLabel={ttsStatus === 'playing' ? '暂停听书' : '继续听书'}>
+            <Ionicons
+              name={ttsStatus === 'playing' ? 'pause' : 'play'}
+              size={14}
+              color="#FFFFFF"
+            />
+          </Pressable>
+          <Pressable
+            onPress={onStopTts}
+            style={[styles.floatingTtsIconBtn, { backgroundColor: 'rgba(255,59,48,0.14)' }]}
+            hitSlop={6}
+            accessibilityLabel="停止听书">
+            <Ionicons name="stop" size={14} color="#FF3B30" />
+          </Pressable>
+        </View>
+      );
+    }
+    return null;
+  }
 
   const currentListPosition = tocReversed
     ? Math.max(0, chapters.length - 1 - currentChapterIndex)
@@ -476,7 +532,7 @@ export function ReaderHud(props: ReaderHudProps) {
             ) : (
               <FlatList
                 data={sourceCandidates}
-                keyExtractor={(item) => `${item.sourceId}:${item.bookUrl}`}
+                keyExtractor={(item, index) => `${item.sourceId}:${item.bookUrl}:${index}`}
                 style={styles.sourceList}
                 renderItem={({ item }) => {
                   const isCurrent = item.sourceId === sourceId;
@@ -522,12 +578,16 @@ export function ReaderHud(props: ReaderHudProps) {
         {activePanel === 'tts' && (
           <View style={[styles.panelBox, { borderBottomColor: theme.border }]}>
             <View style={styles.controlRow}>
-              <View>
+              <View style={{ flex: 1, marginRight: 10 }}>
                 <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>
                   系统离线听书（AVSpeech）
                 </Text>
                 <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }}>
-                  {ttsPlaying ? '正在朗读当前章节…' : '已就绪 · 朗读完自动切下一章'}
+                  {ttsStatus === 'playing'
+                    ? `正在朗读 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
+                    : ttsStatus === 'paused'
+                      ? `已暂停 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
+                      : `从当前页（第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页）开始朗读`}
                 </Text>
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -539,12 +599,23 @@ export function ReaderHud(props: ReaderHudProps) {
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={onToggleTts}
+                  onPress={onToggleTtsPlayPause}
                   style={[styles.ttsPlayBtn, { backgroundColor: theme.accent }]}>
                   <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
-                    {ttsPlaying ? '停止' : '开始听书'}
+                    {ttsStatus === 'playing'
+                      ? '暂停'
+                      : ttsStatus === 'paused'
+                        ? '继续'
+                        : '开始听书'}
                   </Text>
                 </Pressable>
+                {ttsActive && (
+                  <Pressable
+                    onPress={onStopTts}
+                    style={[styles.ttsStopBtn, { borderColor: '#FF3B30' }]}>
+                    <Text style={{ color: '#FF3B30', fontSize: 12, fontWeight: '600' }}>停止</Text>
+                  </Pressable>
+                )}
               </View>
             </View>
           </View>
@@ -640,16 +711,26 @@ export function ReaderHud(props: ReaderHudProps) {
           ) : (
             <Pressable onPress={() => togglePanel('tts')} style={styles.actionBtn}>
               <Ionicons
-                name={ttsPlaying ? 'volume-high' : 'headset-outline'}
+                name={
+                  ttsStatus === 'playing'
+                    ? 'volume-high'
+                    : ttsStatus === 'paused'
+                      ? 'pause-circle-outline'
+                      : 'headset-outline'
+                }
                 size={20}
-                color={activePanel === 'tts' || ttsPlaying ? theme.accent : theme.text}
+                color={activePanel === 'tts' || ttsActive ? theme.accent : theme.text}
               />
               <Text
                 style={[
                   styles.actionLabel,
-                  { color: activePanel === 'tts' || ttsPlaying ? theme.accent : theme.text },
+                  { color: activePanel === 'tts' || ttsActive ? theme.accent : theme.text },
                 ]}>
-                {ttsPlaying ? '听书中' : '听书'}
+                {ttsStatus === 'playing'
+                  ? '朗读中'
+                  : ttsStatus === 'paused'
+                    ? '已暂停'
+                    : '听书'}
               </Text>
             </Pressable>
           )}
@@ -791,6 +872,48 @@ const styles = StyleSheet.create({
     height: 34,
     paddingHorizontal: 14,
     borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ttsStopBtn: {
+    height: 34,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  floatingTtsBar: {
+    position: 'absolute',
+    zIndex: 35,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 6,
+    paddingLeft: 12,
+    paddingRight: 8,
+    borderRadius: 22,
+    borderWidth: StyleSheet.hairlineWidth,
+    shadowColor: '#000',
+    shadowOpacity: 0.14,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
+  },
+  floatingTtsInfo: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingRight: 2,
+  },
+  floatingTtsLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  floatingTtsIconBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -47,6 +47,22 @@ export function splitParagraphs(content: string): string[] {
 }
 
 /**
+ * Extracts clean speech text for a single paginated reader page.
+ * Includes the chapter title only on the first page of a chapter.
+ */
+export function getPageSpeechText(page: ReaderPage | null | undefined): string {
+  if (!page) return '';
+  const body = page.blocks
+    .map((b) => b.text.replace(/^[\u3000\s]+/, '').trim())
+    .filter((t) => t.length > 0 && t !== '（本章暂无内容）')
+    .join('\n');
+  if (page.isFirstPageOfChapter && page.chapterTitle.trim()) {
+    return body ? `${page.chapterTitle.trim()}。\n${body}` : page.chapterTitle.trim();
+  }
+  return body;
+}
+
+/**
  * Maps flat `<Text onTextLayout>` lines from `paragraphs.map(p => '\u3000\u3000' + p).join('\n')`
  * back into exact per-paragraph CoreText line arrays, regardless of whether iOS preserves `\n`.
  */

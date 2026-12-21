@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { parseLegadoSourceJson } from '../src/engine/legadoImporter';
 import { purifyChapterContent } from '../src/engine/purifier';
-import { paginateChapter } from '../src/parsers/paginator';
+import { getPageSpeechText, paginateChapter } from '../src/parsers/paginator';
 import {
   extractBookTitleFromFilename,
   parseTxtToChapters,
@@ -129,5 +129,13 @@ describe('Paginator', () => {
     expect(pages[0].isFirstPageOfChapter).toBe(true);
     expect(pages[1].isFirstPageOfChapter).toBe(false);
     expect(pages.every((p) => p.lines.length > 0)).toBe(true);
+
+    const firstPageSpeech = getPageSpeechText(pages[0]);
+    const secondPageSpeech = getPageSpeechText(pages[1]);
+    expect(firstPageSpeech).toContain('第一章 测试分页');
+    expect(firstPageSpeech).toContain('第1段');
+    expect(secondPageSpeech).not.toContain('第一章 测试分页');
+    expect(secondPageSpeech).not.toContain('第1段');
+    expect(secondPageSpeech.length).toBeGreaterThan(0);
   });
 });

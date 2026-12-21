@@ -27,6 +27,26 @@ import type { Book, BookSourceRecord } from '@/types/models';
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const searchCache = new Map<string, { timestamp: number; results: AggregatedSearchBook[] }>();
 
+function getCandidateKey(candidate: SearchBookCandidate): string {
+  return `${candidate.sourceId}:${candidate.bookUrl}`;
+}
+
+function findNextUntriedCandidateIndex(
+  candidates: SearchBookCandidate[],
+  currentIdx: number,
+  failedMap: Record<string, string>
+): number {
+  const total = candidates.length;
+  for (let offset = 1; offset < total; offset++) {
+    const idx = (currentIdx + offset) % total;
+    const cand = candidates[idx];
+    if (cand && !failedMap[getCandidateKey(cand)]) {
+      return idx;
+    }
+  }
+  return -1;
+}
+
 function buildOnlineBook(
   item: AggregatedSearchBook,
   sourceRecord: BookSourceRecord,
@@ -91,6 +111,7 @@ export default function SearchScreen() {
   const [detailBook, setDetailBook] = useState<AggregatedSearchBook | null>(null);
   const [selectedCandidateIndex, setSelectedCandidateIndex] = useState(0);
   const [failedSourceKeys, setFailedSourceKeys] = useState<Record<string, string>>({});
+  const failedSourceKeysRef = useRef<Record<string, string>>({});
   const [submittingAction, setSubmittingAction] = useState<'read' | 'shelf' | null>(null);
 
   useEffect(() => {
@@ -242,6 +263,7 @@ export default function SearchScreen() {
     }
     setDetailBook(item);
     setSelectedCandidateIndex(0);
+    failedSourceKeysRef.current = {};
     setFailedSourceKeys({});
     setSubmittingAction(null);
   };
@@ -258,13 +280,20 @@ export default function SearchScreen() {
       return;
     }
 
-    const candKey = `${candidate.sourceId}:${candidate.bookUrl}`;
+    const candKey = getCandidateKey(candidate);
     setSubmittingAction(openImmediately ? 'read' : 'shelf');
 
     try {
       const tocRes = await fetchBookInfoAndToc(sourceRecord, candidate.bookUrl);
       if (tocRes.chapters.length === 0) {
         throw new Error('未能解析出章节目录');
+      }
+
+      if (failedSourceKeysRef.current[candKey]) {
+        const nextFailed = { ...failedSourceKeysRef.current };
+        delete nextFailed[candKey];
+        failedSourceKeysRef.current = nextFailed;
+        setFailedSourceKeys(nextFailed);
       }
 
       const book = buildOnlineBook(item, sourceRecord, candidate, tocRes, !openImmediately);
@@ -283,18 +312,17 @@ export default function SearchScreen() {
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : '拉取目录失败';
-      setFailedSourceKeys((prev) => ({ ...prev, [candKey]: reason }));
+      const nextFailed = { ...failedSourceKeysRef.current, [candKey]: reason };
+      failedSourceKeysRef.current = nextFailed;
+      setFailedSourceKeys(nextFailed);
 
-      const nextIdx = item.candidates.findIndex((c, idx) => {
-        if (idx === candidateIdx) return false;
-        const k = `${c.sourceId}:${c.bookUrl}`;
-        return !failedSourceKeys[k];
-      });
+      const nextIdx = findNextUntriedCandidateIndex(item.candidates, candidateIdx, nextFailed);
 
       if (nextIdx >= 0) {
+        const nextCandidate = item.candidates[nextIdx];
         Alert.alert(
           `书源「${sourceRecord.name}」不可用`,
-          `${reason}\n\n你可以直接在下方列表中选择其他书源，或点「试下一个源」。`,
+          `${reason}\n\n你可以直接在下方列表中选择其他书源，或点「试下一个源」（下一个：${nextCandidate.sourceName}）。`,
           [
             { text: '手动选源', style: 'cancel' },
             {
@@ -307,7 +335,12 @@ export default function SearchScreen() {
           ]
         );
       } else {
-        Alert.alert(`书源「${sourceRecord.name}」不可用`, reason);
+        Alert.alert(
+          `书源「${sourceRecord.name}」不可用`,
+          item.candidates.length > 1
+            ? `${reason}\n\n所有候选书源均已尝试且不可用。`
+            : reason
+        );
       }
     } finally {
       setSubmittingAction(null);
