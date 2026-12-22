@@ -27,6 +27,7 @@ import Animated, {
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
 import { mergeHeadersCaseInsensitive } from '@/engine/httpClient';
 import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
+import { useVerticalChapterOverscroll } from '@/hooks/useVerticalChapterOverscroll';
 import type { ComicReadMode } from '@/types/models';
 
 const MIN_ZOOM = 1;
@@ -221,6 +222,20 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
   const zoomDisplay = zoomState.key === sessionKey ? zoomState.level : 1;
   const currentPageIdx = pageState.key === sessionKey ? pageState.idx : clampedInitial;
   const isZoomed = zoomDisplay > 1.02;
+
+  const {
+    pullState: verticalPullState,
+    onScrollBeginDrag: onVerticalScrollBeginDrag,
+    onScroll: onVerticalScroll,
+    onScrollEndDrag: onVerticalScrollEndDrag,
+  } = useVerticalChapterOverscroll({
+    enabled: !isHorizontal && !isZoomed,
+    resetKey: `${chapterKey}:${readMode}`,
+    hasPrevChapter,
+    hasNextChapter,
+    onPrevChapter,
+    onNextChapter,
+  });
 
   const onPageIndexChangeRef = useRef(onPageIndexChange);
   const isRestoringRef = useRef(false);
@@ -588,8 +603,33 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     );
   }
 
+  const comicBottomHint = !hasNextChapter
+    ? '已经是最后一话喵，先歇会儿吧 (=^-ω-^=)'
+    : verticalPullState === 'ready_next'
+      ? '松手就翻到下一话喵 (=´∇｀=)'
+      : '已经到底喵~ 继续上拉看下一话 (=^･ω･^=)';
+
+  const comicTopHint =
+    !isHorizontal &&
+    hasPrevChapter &&
+    (verticalPullState === 'pulling_prev' || verticalPullState === 'ready_prev')
+      ? verticalPullState === 'ready_prev'
+        ? '松手就回上一话喵 (=ﾟωﾟ)ﾉ'
+        : '往下拉可以回上一话喵 (ﾐⓛᆽⓛﾐ)'
+      : null;
+
   return (
     <View style={[styles.container, { backgroundColor: stageBg }]}>
+      {comicTopHint && (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.comicOverscrollTopPill,
+            verticalPullState === 'ready_prev' && { backgroundColor: '#007AFF' },
+          ]}>
+          <Text style={styles.comicOverscrollTopText}>{comicTopHint}</Text>
+        </View>
+      )}
       <GestureDetector gesture={stageGesture}>
         <Animated.View style={[styles.zoomStage, zoomAnimatedStyle]}>
           <FlatList
@@ -599,6 +639,12 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
             horizontal={isHorizontal}
             pagingEnabled={isHorizontal}
             scrollEnabled={!isZoomed}
+            bounces
+            alwaysBounceVertical={!isHorizontal}
+            scrollEventThrottle={16}
+            onScrollBeginDrag={!isHorizontal ? onVerticalScrollBeginDrag : undefined}
+            onScroll={!isHorizontal ? onVerticalScroll : undefined}
+            onScrollEndDrag={!isHorizontal ? onVerticalScrollEndDrag : undefined}
             keyExtractor={(uri, idx) => `${idx}:${uri}`}
             style={styles.list}
             showsVerticalScrollIndicator={false}
@@ -649,25 +695,14 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
             )}
             ListFooterComponent={
               !isHorizontal ? (
-                <View style={styles.footerNav}>
-                  <Pressable
-                    onPress={() => {
-                      markButtonPress();
-                      onPrevChapter();
-                    }}
-                    disabled={!hasPrevChapter}
-                    style={[styles.footerBtn, !hasPrevChapter && { opacity: 0.35 }]}>
-                    <Text style={styles.footerBtnText}>上一话</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => {
-                      markButtonPress();
-                      onNextChapter();
-                    }}
-                    disabled={!hasNextChapter}
-                    style={[styles.footerBtnPrimary, !hasNextChapter && { opacity: 0.35 }]}>
-                    <Text style={styles.footerBtnPrimaryText}>下一话</Text>
-                  </Pressable>
+                <View style={styles.footerWrap}>
+                  <Text
+                    style={[
+                      styles.footerPullHint,
+                      verticalPullState === 'ready_next' && { color: '#0A84FF', fontWeight: '700' },
+                    ]}>
+                    {comicBottomHint}
+                  </Text>
                 </View>
               ) : undefined
             }
@@ -766,32 +801,34 @@ const styles = StyleSheet.create({
     borderColor: '#3A3A3C',
   },
   retryPillText: { color: '#0A84FF', fontSize: 12, fontWeight: '600' },
-  footerNav: {
-    flexDirection: 'row',
-    gap: 12,
+  footerWrap: {
     paddingHorizontal: 18,
     paddingTop: 22,
-    paddingBottom: 48,
-  },
-  footerBtn: {
-    flex: 1,
-    height: 44,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#3A3A3C',
+    paddingBottom: 52,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  footerBtnText: { color: '#F2F2F7', fontSize: 14, fontWeight: '600' },
-  footerBtnPrimary: {
-    flex: 1,
-    height: 44,
-    borderRadius: 12,
-    backgroundColor: '#007AFF',
-    alignItems: 'center',
-    justifyContent: 'center',
+  footerPullHint: {
+    color: '#8E8E93',
+    fontSize: 12,
+    fontWeight: '500',
+    textAlign: 'center',
   },
-  footerBtnPrimaryText: { color: '#FFFFFF', fontSize: 14, fontWeight: '700' },
+  comicOverscrollTopPill: {
+    position: 'absolute',
+    top: 14,
+    alignSelf: 'center',
+    zIndex: 25,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 16,
+    backgroundColor: 'rgba(28, 28, 30, 0.88)',
+  },
+  comicOverscrollTopText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '600',
+  },
   horizontalOverlay: {
     position: 'absolute',
     left: 14,

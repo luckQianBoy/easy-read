@@ -1,5 +1,5 @@
 export const DEFAULT_USER_AGENT =
-  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 
 export interface LegadoJsEnv {
   result: unknown;
@@ -8,9 +8,72 @@ export interface LegadoJsEnv {
   vars: Record<string, string>;
 }
 
+const RESERVED_OR_BOUND_NAMES = new Set([
+  'result',
+  'src',
+  'baseUrl',
+  'java',
+  'globalThis',
+  'window',
+  'self',
+  'global',
+  'return',
+  'var',
+  'let',
+  'const',
+  'if',
+  'else',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'case',
+  'break',
+  'continue',
+  'try',
+  'catch',
+  'finally',
+  'throw',
+  'new',
+  'typeof',
+  'instanceof',
+  'in',
+  'of',
+  'void',
+  'delete',
+  'function',
+  'class',
+  'this',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'async',
+  'await',
+]);
+
+/**
+ * Finds identifiers assigned without `var`/`let`/`const` (e.g. `URL = '/v1/...'` or `a = result.trim()`)
+ * so we can declare them locally inside a `'use strict'` function scope and prevent third-party
+ * Legado scripts from EVER overwriting host globals like `globalThis.URL`!
+ */
+function collectBareAssignedIdentifiers(code: string): string[] {
+  const found = new Set<string>();
+  const re = /(?:^|[;\n{,(])\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?![=>])/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(code)) !== null) {
+    const name = match[1];
+    if (!RESERVED_OR_BOUND_NAMES.has(name)) {
+      found.add(name);
+    }
+  }
+  return Array.from(found);
+}
+
 /**
  * Executes lightweight pure-JS Legado rule snippets (no Android JavaImporter/Packages)
  * operating on `result`, `src`, `baseUrl`, and `java.put/get/t2s/getWebViewUA/log`.
+ * Always executes in `'use strict'` with shadowed global roots so scripts cannot pollute `globalThis`.
  */
 export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
   const code = jsCode.trim();
@@ -38,22 +101,47 @@ export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
 
   // 1. Fast path: single expression (including multiline `JSON.stringify({\n...\n})`)
   const withoutTrailingSemi = code.replace(/;+\s*$/, '');
-  try {
-    const exprFn = new Function(
-      'result',
-      'src',
-      'baseUrl',
-      'java',
-      `return (\n${withoutTrailingSemi}\n);`
-    ) as (r: unknown, s: string, b: string, j: typeof javaShim) => unknown;
+  const exprHasBareAssign = collectBareAssignedIdentifiers(withoutTrailingSemi).length > 0;
+  if (!exprHasBareAssign) {
     try {
-      const out = exprFn(env.result, env.src, env.baseUrl, javaShim);
-      return out !== undefined ? out : env.result;
+      const exprFn = new Function(
+        'result',
+        'src',
+        'baseUrl',
+        'java',
+        'globalThis',
+        'window',
+        'self',
+        'global',
+        `'use strict';\nreturn (\n${withoutTrailingSemi}\n);`
+      ) as (
+        r: unknown,
+        s: string,
+        b: string,
+        j: typeof javaShim,
+        gt: undefined,
+        w: undefined,
+        sf: undefined,
+        g: undefined
+      ) => unknown;
+      try {
+        const out = exprFn(
+          env.result,
+          env.src,
+          env.baseUrl,
+          javaShim,
+          undefined,
+          undefined,
+          undefined,
+          undefined
+        );
+        return out !== undefined ? out : env.result;
+      } catch {
+        return env.result;
+      }
     } catch {
-      return env.result;
+      // Not a single expression — execute as multi-statement script below
     }
-  } catch {
-    // Not a single expression — execute as multi-statement script below
   }
 
   const lines = code
@@ -76,17 +164,42 @@ export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
     bodyLines.push('return result;');
   }
 
+  const localNames = collectBareAssignedIdentifiers(code);
+  const localDecls = localNames.length > 0 ? `var ${localNames.join(', ')};\n` : '';
+
   try {
-    // Legado Rhino scripts frequently assign undeclared variables (e.g. `a = result.replace(...)`),
-    // so run in standard non-strict function scope with isolated arguments.
+    // Execute strictly inside isolated function scope so undeclared assignments (e.g. `URL = ...`)
+    // bind to local `var` declarations and can NEVER overwrite host globals like `globalThis.URL`.
     const fn = new Function(
       'result',
       'src',
       'baseUrl',
       'java',
-      bodyLines.join('\n')
-    ) as (r: unknown, s: string, b: string, j: typeof javaShim) => unknown;
-    const out = fn(env.result, env.src, env.baseUrl, javaShim);
+      'globalThis',
+      'window',
+      'self',
+      'global',
+      `'use strict';\n${localDecls}${bodyLines.join('\n')}`
+    ) as (
+      r: unknown,
+      s: string,
+      b: string,
+      j: typeof javaShim,
+      gt: undefined,
+      w: undefined,
+      sf: undefined,
+      g: undefined
+    ) => unknown;
+    const out = fn(
+      env.result,
+      env.src,
+      env.baseUrl,
+      javaShim,
+      undefined,
+      undefined,
+      undefined,
+      undefined
+    );
     return out !== undefined ? out : env.result;
   } catch {
     return env.result;

@@ -163,7 +163,7 @@ export default function SettingsScreen() {
     setTestingSystem(true);
     const chosen = overrideVoiceId !== undefined ? overrideVoiceId : activeSystemVoiceId;
     const safeVoice = isUsableSystemVoiceId(chosen) ? chosen : undefined;
-    Speech.speak('微风拂过书页，欢迎使用易读离线语音听书，祝你阅读愉快。', {
+    Speech.speak('微风拂过书页，欢迎使用闪耀之书离线语音听书，祝你阅读愉快。', {
       language: 'zh-CN',
       ...(safeVoice ? { voice: safeVoice } : {}),
       rate: ttsRate,

@@ -21,6 +21,7 @@ import {
   SkiaPageCurlStage,
 } from '@/components/reader/SkiaPageCurlStage';
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
+import { useVerticalChapterOverscroll } from '@/hooks/useVerticalChapterOverscroll';
 import type { ReaderPage, TtsSegment } from '@/parsers/paginator';
 import type { PageTurnMode } from '@/types/models';
 import {
@@ -179,11 +180,22 @@ function VerticalScrollStage(props: PageTurnStageProps) {
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const paraYRef = useRef<Record<number, number>>({});
+  const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
+
+  const { pullState, onScrollBeginDrag, onScroll, onScrollEndDrag } =
+    useVerticalChapterOverscroll({
+      enabled: true,
+      resetKey: chapterResetKey,
+      hasPrevChapter,
+      hasNextChapter,
+      onPrevChapter,
+      onNextChapter,
+    });
 
   useEffect(() => {
     paraYRef.current = {};
     scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [chapterTitle]);
+  }, [chapterResetKey]);
 
   const paragraphs = fullText
     .split(/\n+/)
@@ -217,16 +229,57 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     }
   }, [activeParaIdx, ttsHighlight?.isTitle, height]);
 
+  const bottomPullHint = !hasNextChapter
+    ? '已经是最后一章喵，先歇会儿吧 (=^-ω-^=)'
+    : pullState === 'ready_next'
+      ? '松手就翻到下一章喵 (=´∇｀=)'
+      : '已经到底喵~ 继续上拉看下一章 (=^･ω･^=)';
+
+  const topPullHint =
+    hasPrevChapter && (pullState === 'pulling_prev' || pullState === 'ready_prev')
+      ? pullState === 'ready_prev'
+        ? '松手就回上一章喵 (=ﾟωﾟ)ﾉ'
+        : '往下拉可以回上一章喵 (ﾐⓛᆽⓛﾐ)'
+      : null;
+
   return (
-    <ScrollView
-      ref={scrollRef}
-      style={[styles.scrollContainer, { backgroundColor: theme.background }]}
-      contentContainerStyle={{
-        paddingHorizontal: horizontalPadding,
-        paddingTop: 10,
-        paddingBottom: 56,
-      }}
-      showsVerticalScrollIndicator={false}>
+    <View style={[styles.scrollContainer, { backgroundColor: theme.background }]}>
+      {topPullHint && (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.overscrollBannerTop,
+            {
+              backgroundColor:
+                pullState === 'ready_prev' ? theme.accent : theme.hudBackground,
+              borderColor: theme.border,
+            },
+          ]}>
+          <Text
+            style={{
+              color: pullState === 'ready_prev' ? '#FFFFFF' : theme.subText,
+              fontSize: 12,
+              fontWeight: '600',
+            }}>
+            {topPullHint}
+          </Text>
+        </View>
+      )}
+      <ScrollView
+        ref={scrollRef}
+        style={[styles.scrollContainer, { backgroundColor: theme.background }]}
+        contentContainerStyle={{
+          paddingHorizontal: horizontalPadding,
+          paddingTop: 10,
+          paddingBottom: 64,
+        }}
+        bounces
+        alwaysBounceVertical
+        scrollEventThrottle={16}
+        onScrollBeginDrag={onScrollBeginDrag}
+        onScroll={onScroll}
+        onScrollEndDrag={onScrollEndDrag}
+        showsVerticalScrollIndicator={false}>
       <Pressable onPress={onToggleHud}>
         <Text
           style={[
@@ -276,27 +329,18 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         })}
       </Pressable>
 
-      <View style={[styles.scrollNavRow, { borderTopColor: theme.border }]}>
-        <Pressable
-          onPress={onPrevChapter}
-          disabled={!hasPrevChapter}
-          style={[
-            styles.scrollNavBtn,
-            { borderColor: theme.border, opacity: hasPrevChapter ? 1 : 0.4 },
-          ]}>
-          <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>上一章</Text>
-        </Pressable>
-        <Pressable
-          onPress={onNextChapter}
-          disabled={!hasNextChapter}
-          style={[
-            styles.scrollNavBtn,
-            { borderColor: theme.border, opacity: hasNextChapter ? 1 : 0.4 },
-          ]}>
-          <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>下一章</Text>
-        </Pressable>
+      <View style={[styles.scrollPullHintRow, { borderTopColor: theme.border }]}>
+        <Text
+          style={{
+            color: pullState === 'ready_next' ? theme.accent : theme.subText,
+            fontSize: 12,
+            fontWeight: pullState === 'ready_next' ? '700' : '500',
+          }}>
+          {bottomPullHint}
+        </Text>
       </View>
-    </ScrollView>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -795,19 +839,21 @@ const styles = StyleSheet.create({
     marginBottom: 14,
     textAlign: 'justify',
   },
-  scrollNavRow: {
+  scrollPullHintRow: {
     marginTop: 22,
     paddingTop: 18,
     borderTopWidth: StyleSheet.hairlineWidth,
-    flexDirection: 'row',
-    gap: 12,
-  },
-  scrollNavBtn: {
-    flex: 1,
-    height: 42,
-    borderRadius: 12,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  overscrollBannerTop: {
+    position: 'absolute',
+    top: 12,
+    alignSelf: 'center',
+    zIndex: 20,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
   },
 });

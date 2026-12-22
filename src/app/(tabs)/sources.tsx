@@ -860,27 +860,45 @@ export default function SourcesScreen() {
   const typeLabel = (t: BookSourceRecord['bookType']) =>
     t === 'comic' ? '漫画' : t === 'audio' ? '有声' : '文本';
 
+  const dismissModalOrKeyboard = (close: () => void) => {
+    if (Keyboard.isVisible()) {
+      Keyboard.dismiss();
+      return;
+    }
+    close();
+  };
+
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: bg }]} edges={['top']}>
       {/* Header */}
       <View style={styles.header}>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.title, { color: textColor }]}>书源管理</Text>
-          <Text style={[styles.subtitle, { color: subTextColor }]}>
-            {groups.length} 组 · 启用 {totalEnabled} / 共 {sources.length} 条
-          </Text>
+        <View style={styles.headerTopRow}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={[styles.title, { color: textColor }]} numberOfLines={1}>
+              书源管理
+            </Text>
+            <Text style={[styles.subtitle, { color: subTextColor }]} numberOfLines={1}>
+              {groups.length} 组 · 启用 {totalEnabled} / 共 {sources.length} 条
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => setModalVisible(true)}
+            style={({ pressed }) => [styles.addBtn, pressed && { opacity: 0.85 }]}>
+            <Ionicons name="add" size={16} color="#FFFFFF" />
+            <Text style={styles.addBtnText}>导入</Text>
+          </Pressable>
         </View>
         <View style={styles.headerActions}>
           <Pressable
             onPress={() => setSubsModalVisible(true)}
-            style={[styles.chipBtn, { backgroundColor: cardBg }]}>
+            style={[styles.chipBtn, { backgroundColor: cardBg, borderColor: dividerColor }]}>
             {syncingSubscriptionIds.length > 0 ? (
               <ActivityIndicator size="small" color="#7C3AED" />
             ) : (
-              <Ionicons name="sync-outline" size={14} color="#7C3AED" />
+              <Ionicons name="sync-outline" size={15} color="#7C3AED" />
             )}
-            <Text style={[styles.chipBtnText, { color: '#7C3AED' }]}>
-              {subscriptions.length > 0 ? `订阅(${subscriptions.length})` : '订阅'}
+            <Text style={[styles.chipBtnText, { color: '#7C3AED' }]} numberOfLines={1}>
+              {subscriptions.length > 0 ? `订阅 (${subscriptions.length})` : '订阅'}
             </Text>
           </Pressable>
           {sources.length > 0 && (
@@ -888,9 +906,11 @@ export default function SourcesScreen() {
               <Pressable
                 onPress={() => void startConnectivityCheck(sources, '全部书源')}
                 disabled={checking}
-                style={[styles.chipBtn, { backgroundColor: cardBg }]}>
-                <Ionicons name="pulse-outline" size={14} color="#007AFF" />
-                <Text style={styles.chipBtnText}>检测</Text>
+                style={[styles.chipBtn, { backgroundColor: cardBg, borderColor: dividerColor }]}>
+                <Ionicons name="pulse-outline" size={15} color="#007AFF" />
+                <Text style={styles.chipBtnText} numberOfLines={1}>
+                  检测
+                </Text>
               </Pressable>
               <Pressable
                 onPress={() => {
@@ -899,20 +919,22 @@ export default function SourcesScreen() {
                 }}
                 style={[
                   styles.chipBtn,
-                  { backgroundColor: editMode ? '#007AFF' : cardBg },
+                  {
+                    backgroundColor: editMode ? '#007AFF' : cardBg,
+                    borderColor: editMode ? '#007AFF' : dividerColor,
+                  },
                 ]}>
-                <Text style={[styles.chipBtnText, editMode && { color: '#FFFFFF' }]}>
+                <Ionicons
+                  name={editMode ? 'checkmark-done-outline' : 'options-outline'}
+                  size={15}
+                  color={editMode ? '#FFFFFF' : '#007AFF'}
+                />
+                <Text style={[styles.chipBtnText, editMode && { color: '#FFFFFF' }]} numberOfLines={1}>
                   {editMode ? '完成' : '管理'}
                 </Text>
               </Pressable>
             </>
           )}
-          <Pressable
-            onPress={() => setModalVisible(true)}
-            style={({ pressed }) => [styles.addBtn, pressed && { opacity: 0.85 }]}>
-            <Ionicons name="add" size={16} color="#FFFFFF" />
-            <Text style={styles.addBtnText}>导入</Text>
-          </Pressable>
         </View>
       </View>
 
@@ -1218,7 +1240,10 @@ export default function SourcesScreen() {
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalOverlay}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => dismissModalOrKeyboard(() => setModalVisible(false))}
+          />
           <View style={[styles.modalSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, { color: textColor }]}>
@@ -1354,7 +1379,14 @@ export default function SourcesScreen() {
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalOverlay}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() =>
+              dismissModalOrKeyboard(() => {
+                if (!veneraImporting) setVeneraPicker(null);
+              })
+            }
+          />
           <View style={[styles.modalSheet, styles.tallSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
               <View style={{ flex: 1, marginRight: 10 }}>
@@ -1492,7 +1524,10 @@ export default function SourcesScreen() {
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalOverlay}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => dismissModalOrKeyboard(() => setConfigTarget(null))}
+          />
           <View style={[styles.modalSheet, styles.tallSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
               <View style={{ flex: 1, marginRight: 10 }}>
@@ -1689,6 +1724,10 @@ export default function SourcesScreen() {
         animationType="slide"
         onRequestClose={() => setSubsModalVisible(false)}>
         <View style={styles.modalOverlay}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setSubsModalVisible(false)}
+          />
           <View style={[styles.modalSheet, styles.tallSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
               <View style={{ flex: 1, marginRight: 10 }}>
@@ -1923,7 +1962,10 @@ export default function SourcesScreen() {
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalOverlay}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => dismissModalOrKeyboard(() => setDebugTarget(null))}
+          />
           <View style={[styles.modalSheet, { backgroundColor: cardBg }]}>
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, { color: textColor }]} numberOfLines={1}>
@@ -1978,34 +2020,44 @@ const styles = StyleSheet.create({
   header: {
     paddingHorizontal: 16,
     paddingTop: 8,
-    paddingBottom: 12,
+    paddingBottom: 10,
+    gap: 10,
+  },
+  headerTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: 12,
   },
   title: { fontSize: 26, fontWeight: '700', letterSpacing: -0.4 },
   subtitle: { fontSize: 12, marginTop: 2 },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  chipBtn: {
-    height: 34,
-    paddingHorizontal: 10,
-    borderRadius: 17,
+  headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
+    gap: 8,
   },
-  chipBtnText: { color: '#007AFF', fontSize: 12, fontWeight: '600' },
+  chipBtn: {
+    flex: 1,
+    height: 36,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  chipBtnText: { color: '#007AFF', fontSize: 13, fontWeight: '600' },
   addBtn: {
-    height: 34,
-    paddingHorizontal: 11,
-    borderRadius: 17,
+    height: 36,
+    paddingHorizontal: 14,
+    borderRadius: 18,
     backgroundColor: '#007AFF',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
+    gap: 4,
   },
-  addBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '600' },
+  addBtnText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
   checkBanner: {
     marginHorizontal: 16,
     marginBottom: 10,

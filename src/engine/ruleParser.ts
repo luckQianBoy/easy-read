@@ -80,8 +80,14 @@ function applyLegadoRegex(input: string, regexParts: string[]): string {
   const replaceFirst = regexParts.length >= 3;
   if (!pattern) return input;
   try {
-    const flags = replaceFirst ? '' : 'g';
-    return input.replace(new RegExp(pattern, flags), replacement);
+    if (replaceFirst) {
+      // Legado 3.0 `##pattern##replacement###`: extract ONLY the first match and apply replacement
+      // (so `/book/12345.html` with `##.+\D((\d+)\d{3})\D##/files/$2/$1/$1s.jpg###` yields `.jpg`, not `.jpghtml`).
+      const re = new RegExp(pattern);
+      const match = re.exec(input);
+      return match ? match[0].replace(re, replacement) : '';
+    }
+    return input.replace(new RegExp(pattern, 'g'), replacement);
   } catch {
     return input;
   }

@@ -45,7 +45,10 @@ export interface LegadoBookSource {
   bookSourceType?: number;
   header?: string;
   searchUrl?: string;
+  enabledExplore?: boolean;
+  exploreUrl?: string;
   ruleSearch?: LegadoSearchRule;
+  ruleExplore?: LegadoSearchRule;
   ruleBookInfo?: LegadoBookInfoRule;
   ruleToc?: LegadoTocRule;
   ruleContent?: LegadoContentRule;

@@ -333,16 +333,16 @@ export default function ReaderScreen() {
     if (Platform.OS === 'web') return;
     const curBook = bookRef.current;
     const curChap = chaptersRef.current[chapterIndexRef.current];
-    const title = curChap?.title || curBook?.title || '易读听书';
+    const title = curChap?.title || curBook?.title || '闪耀之书听书';
     const artist = curBook?.title
       ? `${curBook.title}${curBook.author ? ` · ${curBook.author}` : ''}`
-      : '易读';
+      : '闪耀之书';
     const metaKey = `${title}|${artist}`;
     if (lockScreenMetaKeyRef.current === metaKey) return;
     const metadata = {
       title,
       artist,
-      albumTitle: '易读',
+      albumTitle: '闪耀之书',
     };
     try {
       if (!lockScreenMetaKeyRef.current) {

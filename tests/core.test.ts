@@ -11,6 +11,14 @@ import {
   mergeOnlineTocWithExistingCache,
 } from '../src/engine/chapterCachePlanner';
 import { buildEdgeTtsWsUrl, generateSecMsGecV2 } from '../src/engine/edgeTtsDrm';
+import { decodeResponseBuffer } from '../src/engine/httpClient';
+import { runSimpleLegadoJs } from '../src/engine/jsRunner';
+import { decodeGbkBytes } from '../src/utils/gbkDecoder';
+import { getSplashPeriod } from '../src/utils/splashTime';
+import {
+  computeVerticalOverscroll,
+  evaluateOverscrollRelease,
+} from '../src/utils/verticalOverscroll';
 import { parseLegadoSourceJson } from '../src/engine/legadoImporter';
 import { purifyChapterContent } from '../src/engine/purifier';
 import {
@@ -255,5 +263,131 @@ describe('Edge TTS DRM v2 token', () => {
     const url = buildEdgeTtsWsUrl('abc123', 1700000000);
     expect(url).toContain('Sec-MS-GEC=2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2');
     expect(url).toContain('Sec-MS-GEC-Version=2-');
+  });
+});
+
+describe('Vertical overscroll chapter transition', () => {
+  it('detects bottom pull, at-bottom upward flick, and top pull while avoiding mid-page misfires', () => {
+    // Mid-chapter scroll must never trigger
+    expect(
+      evaluateOverscrollRelease({
+        metrics: { offsetY: 500, contentHeight: 2000, layoutHeight: 800, velocityY: 2.5 },
+        dragStartedAtBottom: false,
+        dragStartedAtTop: false,
+        armedState: 'idle',
+        hasNextChapter: true,
+        hasPrevChapter: true,
+      })
+    ).toBeNull();
+
+    // Pulling 60px past bottom triggers next chapter
+    const mBottom = { offsetY: 1260, contentHeight: 2000, layoutHeight: 800 };
+    expect(computeVerticalOverscroll(mBottom).bottomOverscroll).toBe(60);
+    expect(
+      evaluateOverscrollRelease({
+        metrics: mBottom,
+        dragStartedAtBottom: false,
+        dragStartedAtTop: false,
+        armedState: 'ready_next',
+        hasNextChapter: true,
+        hasPrevChapter: true,
+      })
+    ).toBe('next');
+
+    // Already at bottom + deliberate upward flick triggers next chapter even with small overscroll (Android/iOS)
+    expect(
+      evaluateOverscrollRelease({
+        metrics: { offsetY: 1200, contentHeight: 2000, layoutHeight: 800, velocityY: 0.9 },
+        dragStartedAtBottom: true,
+        dragStartedAtTop: false,
+        armedState: 'idle',
+        hasNextChapter: true,
+        hasPrevChapter: true,
+      })
+    ).toBe('next');
+
+    // Short chapter (< 1 screen height) still triggers when pulled up past 0
+    expect(
+      evaluateOverscrollRelease({
+        metrics: { offsetY: 58, contentHeight: 400, layoutHeight: 800 },
+        dragStartedAtBottom: true,
+        dragStartedAtTop: true,
+        armedState: 'ready_next',
+        hasNextChapter: true,
+        hasPrevChapter: true,
+      })
+    ).toBe('next');
+
+    // Pulling past top triggers prev chapter when available
+    expect(
+      evaluateOverscrollRelease({
+        metrics: { offsetY: -72, contentHeight: 2000, layoutHeight: 800 },
+        dragStartedAtBottom: false,
+        dragStartedAtTop: true,
+        armedState: 'ready_prev',
+        hasNextChapter: true,
+        hasPrevChapter: true,
+      })
+    ).toBe('prev');
+
+    // Does not trigger when no next/prev chapter exists
+    expect(
+      evaluateOverscrollRelease({
+        metrics: mBottom,
+        dragStartedAtBottom: true,
+        dragStartedAtTop: false,
+        armedState: 'ready_next',
+        hasNextChapter: false,
+        hasPrevChapter: false,
+      })
+    ).toBeNull();
+  });
+});
+
+describe('Splash day/night time-of-day selector', () => {
+  it('picks day from 06:00 to 18:59 and night from 19:00 to 05:59', () => {
+    expect(getSplashPeriod(new Date(2026, 0, 1, 5, 59))).toBe('night');
+    expect(getSplashPeriod(new Date(2026, 0, 1, 6, 0))).toBe('day');
+    expect(getSplashPeriod(new Date(2026, 0, 1, 12, 30))).toBe('day');
+    expect(getSplashPeriod(new Date(2026, 0, 1, 18, 59))).toBe('day');
+    expect(getSplashPeriod(new Date(2026, 0, 1, 19, 0))).toBe('night');
+    expect(getSplashPeriod(new Date(2026, 0, 1, 23, 45))).toBe('night');
+    expect(getSplashPeriod(new Date(2026, 0, 1, 0, 15))).toBe('night');
+  });
+});
+
+describe('Pure-JS GBK decoder & HTTP charset auto-detection', () => {
+  it('decodes GBK Chinese text cleanly via header, HTML meta, and mojibake fallback', () => {
+    // GBK bytes for "求生游戏：诡秘之主"
+    const gbkBytes = new Uint8Array([
+      0xc7, 0xf3, 0xc9, 0xfa, 0xd3, 0xce, 0xcf, 0xb7, 0xa3, 0xba,
+      0xb9, 0xee, 0xc3, 0xd8, 0xd6, 0xae, 0xd6, 0xf7,
+    ]);
+    expect(decodeGbkBytes(gbkBytes)).toBe('求生游戏：诡秘之主');
+
+    // Explicit header charset=gbk
+    expect(decodeResponseBuffer(gbkBytes, 'text/html; charset=gbk')).toBe('求生游戏：诡秘之主');
+
+    // Missing header charset (auto-recovered via UTF-8 replacement-char fallback)
+    expect(decodeResponseBuffer(gbkBytes, 'text/html')).toBe('求生游戏：诡秘之主');
+
+    // Normal UTF-8 stays untouched
+    const utf8Bytes = new TextEncoder().encode('相信的心就是你的魔法');
+    expect(decodeResponseBuffer(utf8Bytes, 'text/html')).toBe('相信的心就是你的魔法');
+  });
+});
+
+describe('Legado JS sandbox isolation', () => {
+  it('prevents undeclared URL = ... assignments from clobbering globalThis.URL', () => {
+    const originalUrlCtor = globalThis.URL;
+    const out = runSimpleLegadoJs(
+      `URL = '/v1/books?page={{page}}&with_top_comment=1&tags=';\nURL`,
+      { result: '', src: '', baseUrl: 'https://example.com', vars: {} }
+    );
+    expect(out).toBe('/v1/books?page={{page}}&with_top_comment=1&tags=');
+    expect(globalThis.URL).toBe(originalUrlCtor);
+    expect(new URL('/reader/online_test', 'https://example.com').pathname).toBe(
+      '/reader/online_test'
+    );
   });
 });

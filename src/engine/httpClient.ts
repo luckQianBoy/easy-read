@@ -1,4 +1,5 @@
 import { DEFAULT_USER_AGENT, runSimpleLegadoJs } from '@/engine/jsRunner';
+import { decodeGbkBytes } from '@/utils/gbkDecoder';
 
 export interface ParsedLegadoRequest {
   url: string;
@@ -167,9 +168,32 @@ function interpolateTemplate(
     pageNum <= 1 ? p1 : pOther
   );
 
-  return result
+  result = result
     .replace(/\{\{\s*key\s*\}\}/g, encodedKey)
     .replace(/\{\{\s*page\s*\}\}/g, pageVal);
+
+  // Evaluate simple arithmetic Legado page expressions such as `{{page-1}}`, `{{(page-1)*20}}`, `{{page+1}}`
+  result = result.replace(/\{\{([^}]+)\}\}/g, (whole, inner: string) => {
+    const expr = inner.trim();
+    if (!/\bpage\b/.test(expr)) return whole;
+    if (!/^[\d\s+\-*/%()page.]+$/.test(expr)) return whole;
+    try {
+      const val = runSimpleLegadoJs(expr.replace(/\bpage\b/g, pageVal), {
+        result: '',
+        src: '',
+        baseUrl: '',
+        vars: {},
+      });
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return String(Math.trunc(val));
+      }
+    } catch {
+      // Leave untouched on eval failure
+    }
+    return whole;
+  });
+
+  return result;
 }
 
 function parseLooseJsonOptions(optionsPart: string): Record<string, unknown> | null {
@@ -278,31 +302,77 @@ function detectCharset(contentType: string, fallbackCharset?: string): string {
   const match = /charset=([a-zA-Z0-9_-]+)/i.exec(contentType);
   if (match?.[1]) return match[1].toLowerCase();
   if (fallbackCharset) return fallbackCharset.toLowerCase();
-  return 'utf-8';
+  return '';
 }
 
-function decodeBuffer(buffer: ArrayBuffer, charset: string): string {
-  const normalized = charset.toLowerCase();
-  if (normalized.includes('gb') && typeof TextDecoder !== 'undefined') {
-    try {
-      return new TextDecoder('gbk').decode(buffer);
-    } catch {
-      // Hermes may not bundle GBK decoder; fall back to UTF-8 below
-    }
+function detectHtmlMetaCharset(bytes: Uint8Array): string {
+  const probeLen = Math.min(bytes.length, 2048);
+  let head = '';
+  for (let i = 0; i < probeLen; i++) {
+    const b = bytes[i];
+    head += b < 0x80 ? String.fromCharCode(b) : ' ';
   }
+  const m1 = /<meta[^>]+charset=["']?\s*([a-zA-Z0-9_-]+)/i.exec(head);
+  if (m1?.[1]) return m1[1].toLowerCase();
+  const m2 = /content=["'][^"']*charset=\s*([a-zA-Z0-9_-]+)/i.exec(head);
+  if (m2?.[1]) return m2[1].toLowerCase();
+  return '';
+}
+
+function countReplacementChars(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 0xfffd) count++;
+  }
+  return count;
+}
+
+function decodeUtf8Buffer(bytes: Uint8Array): string {
   if (typeof TextDecoder !== 'undefined') {
     try {
-      return new TextDecoder('utf-8').decode(buffer);
+      return new TextDecoder('utf-8').decode(bytes);
     } catch {
-      // Fallback
+      // Fallback below
     }
   }
-  const bytes = new Uint8Array(buffer);
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
     out += String.fromCharCode(bytes[i]);
   }
   return out;
+}
+
+/**
+ * Decodes an HTTP response buffer into UTF-16 JS string, reliably supporting GBK/GB2312/GB18030
+ * on React Native Hermes (which lacks ICU GBK TextDecoder) via header, HTML `<meta charset>`,
+ * and automatic UTF-8 `\uFFFD` mojibake fallback detection.
+ */
+export function decodeResponseBuffer(
+  buffer: ArrayBuffer | Uint8Array,
+  contentType = '',
+  fallbackCharset?: string
+): string {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const explicitCharset = detectCharset(contentType, fallbackCharset);
+  const metaCharset = explicitCharset ? '' : detectHtmlMetaCharset(bytes);
+  const effectiveCharset = explicitCharset || metaCharset;
+
+  if (effectiveCharset.includes('gb')) {
+    return decodeGbkBytes(bytes);
+  }
+
+  const utf8Text = decodeUtf8Buffer(bytes);
+  // If no explicit UTF-8 header was declared (or even if mislabeled) and UTF-8 decoding
+  // produced multiple replacement chars ``, try GBK and prefer whichever has fewer ``.
+  const utf8Bad = countReplacementChars(utf8Text);
+  if (utf8Bad >= 3) {
+    const gbkText = decodeGbkBytes(bytes);
+    const gbkBad = countReplacementChars(gbkText);
+    if (gbkBad < utf8Bad) {
+      return gbkText;
+    }
+  }
+  return utf8Text;
 }
 
 export async function executeLegadoRequest(
@@ -333,15 +403,8 @@ export async function executeLegadoRequest(
     });
 
     const contentType = response.headers.get('content-type') ?? '';
-    const charset = detectCharset(contentType, req.charset);
-    let text: string;
-
-    if (charset.includes('gb')) {
-      const buf = await response.arrayBuffer();
-      text = decodeBuffer(buf, charset);
-    } else {
-      text = await response.text();
-    }
+    const buf = await response.arrayBuffer();
+    const text = decodeResponseBuffer(buf, contentType, req.charset);
 
     return {
       url: response.url || req.url,

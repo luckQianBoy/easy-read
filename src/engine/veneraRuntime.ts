@@ -1,3 +1,12 @@
+import type {
+  DiscoverBookItem,
+  DiscoverCapabilities,
+  DiscoverCategoryGroup,
+  DiscoverEntry,
+  DiscoverFeedResult,
+  DiscoverOptionGroup,
+  DiscoverSection,
+} from '@/engine/discoverTypes';
 import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
 import type { SearchBookCandidate, TocEntry } from '@/engine/legadoTypes';
 import { normalizeTocChapters } from '@/engine/tocNormalizer';
@@ -127,6 +136,42 @@ interface RawVeneraInstance {
       page: number
     ) => Promise<{ comics?: RawVeneraComic[]; maxPage?: number }>;
     optionList?: { options?: string[]; default?: string }[];
+  };
+  explore?: {
+    title?: string;
+    type?: string;
+    load?: (page?: number) => Promise<unknown>;
+  }[];
+  category?: {
+    title?: string;
+    parts?: {
+      name?: string;
+      type?: string;
+      categories?: string[];
+      itemType?: string;
+      categoryParams?: string[];
+    }[];
+    enableRankingPage?: boolean;
+  };
+  categoryComics?: {
+    load?: (
+      category: string,
+      param: string | null,
+      options: string[],
+      page: number
+    ) => Promise<{ comics?: RawVeneraComic[]; maxPage?: number }>;
+    optionList?: {
+      options?: string[];
+      notShowWhen?: string[];
+      showWhen?: string[];
+    }[];
+    ranking?: {
+      options?: string[];
+      load?: (
+        option: string,
+        page: number
+      ) => Promise<{ comics?: RawVeneraComic[]; maxPage?: number }>;
+    };
   };
   comic?: {
     loadInfo?: (id: string) => Promise<RawVeneraComicDetails>;
@@ -842,7 +887,7 @@ function createVeneraInstance(
   };
 
   const computeFn = async (fnCode: string, ...args: unknown[]) => {
-    const fn = new Function(`return (${fnCode});`)() as (...a: unknown[]) => unknown;
+    const fn = new Function(`'use strict';\nreturn (${fnCode});`)() as (...a: unknown[]) => unknown;
     return fn(...args);
   };
 
@@ -870,7 +915,7 @@ function createVeneraInstance(
     'getClipboard',
     'compute',
     'appVersion',
-    `${workingEnvelope.code}\nreturn new ${className}();`
+    `'use strict';\n${workingEnvelope.code}\nreturn new ${className}();`
   );
 
   const instance = factory(
@@ -1444,4 +1489,382 @@ export function updateVeneraSourceSettings(
     },
   };
   return JSON.stringify(updated);
+}
+
+const VENERA_RANK_TITLE_RE = /(?:排行|榜单|榜$|榜\b|人气|热门|热销|推荐|收藏|TOP|Top|Rank|Hot)/i;
+
+function parseVeneraOptionChoice(raw: string): { value: string; label: string } {
+  const str = String(raw ?? '').trim();
+  const dashIdx = str.indexOf('-');
+  if (dashIdx > 0 && dashIdx < str.length - 1) {
+    return {
+      value: str.slice(0, dashIdx).trim(),
+      label: str.slice(dashIdx + 1).trim(),
+    };
+  }
+  return { value: str, label: str };
+}
+
+async function normalizeVeneraComicList(
+  record: BookSourceRecord,
+  instance: RawVeneraInstance,
+  rawComics: unknown,
+  latencyMs: number
+): Promise<DiscoverBookItem[]> {
+  if (!Array.isArray(rawComics)) return [];
+  const items: DiscoverBookItem[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of rawComics) {
+    const c = raw as RawVeneraComic;
+    const id = c?.id != null ? String(c.id).trim() : '';
+    const title = typeof c?.title === 'string' ? c.title.trim() : '';
+    if (!id || !title) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    let coverUrl: string | null =
+      typeof c.cover === 'string' && c.cover.trim() ? c.cover.trim() : null;
+    if (coverUrl && typeof instance.comic?.onThumbnailLoad === 'function') {
+      try {
+        const cfg = await instance.comic.onThumbnailLoad(coverUrl);
+        if (cfg?.url) coverUrl = cfg.url;
+      } catch {
+        // Keep original cover URL
+      }
+    }
+
+    const author =
+      (typeof c.subtitle === 'string' && c.subtitle.trim()) ||
+      (typeof c.subTitle === 'string' && c.subTitle.trim()) ||
+      '未知作者';
+    const kind = Array.isArray(c.tags) ? c.tags.slice(0, 3).join(' · ') : '';
+
+    items.push({
+      sourceId: record.id,
+      sourceName: record.name,
+      bookType: 'comic',
+      title,
+      author,
+      bookUrl: encodeVeneraComicUrl(id),
+      coverUrl,
+      intro: typeof c.description === 'string' ? c.description.trim() : '',
+      latestChapter: '',
+      kind,
+      latencyMs,
+    });
+  }
+
+  return items;
+}
+
+export function inspectVeneraDiscoverCapabilities(
+  record: BookSourceRecord
+): DiscoverCapabilities | null {
+  const envelope = parseVeneraSourceEnvelope(record);
+  if (!envelope) return null;
+
+  let instance: RawVeneraInstance;
+  try {
+    const handle = createVeneraInstance(envelope, record.id, { persist: false, skipInit: true });
+    instance = handle.instance;
+  } catch {
+    return null;
+  }
+
+  const featuredEntries: DiscoverEntry[] = [];
+  const rankEntries: DiscoverEntry[] = [];
+  const categoryGroups: DiscoverCategoryGroup[] = [];
+  const categoryOptions: DiscoverOptionGroup[] = [];
+
+  if (Array.isArray(instance.explore)) {
+    instance.explore.forEach((exp, idx) => {
+      if (!exp || typeof exp.load !== 'function') return;
+      const title = (typeof exp.title === 'string' && exp.title.trim()) || `精选 ${idx + 1}`;
+      const entry: DiscoverEntry = {
+        id: `venera:explore:${record.id}:${idx}`,
+        title,
+        kind: 'venera_explore',
+        veneraExploreIndex: idx,
+      };
+      featuredEntries.push(entry);
+      if (VENERA_RANK_TITLE_RE.test(title)) {
+        rankEntries.push(entry);
+      }
+    });
+  }
+
+  if (
+    instance.categoryComics?.ranking &&
+    typeof instance.categoryComics.ranking.load === 'function'
+  ) {
+    const opts = Array.isArray(instance.categoryComics.ranking.options)
+      ? instance.categoryComics.ranking.options
+      : ['default-人气榜'];
+    opts.forEach((rawOpt, idx) => {
+      const choice = parseVeneraOptionChoice(rawOpt);
+      rankEntries.push({
+        id: `venera:ranking:${record.id}:${idx}:${choice.value}`,
+        title: choice.label || `排行 ${idx + 1}`,
+        kind: 'venera_ranking',
+        veneraRankingOption: choice.value,
+      });
+    });
+  }
+
+  if (
+    instance.category &&
+    Array.isArray(instance.category.parts) &&
+    typeof instance.categoryComics?.load === 'function'
+  ) {
+    instance.category.parts.forEach((part, pIdx) => {
+      if (!part || !Array.isArray(part.categories) || part.categories.length === 0) return;
+      // Only include category-browsable parts (skip search-only tags if itemType === 'search')
+      if (part.itemType === 'search') return;
+      const partName = (typeof part.name === 'string' && part.name.trim()) || `分类 ${pIdx + 1}`;
+      const params = Array.isArray(part.categoryParams) ? part.categoryParams : [];
+      const entries: DiscoverEntry[] = part.categories
+        .map((cat, cIdx) => {
+          const catName = String(cat ?? '').trim();
+          if (!catName) return null;
+          const param = params[cIdx] != null ? String(params[cIdx]) : null;
+          return {
+            id: `venera:cat:${record.id}:${pIdx}:${cIdx}:${catName}`,
+            title: catName,
+            kind: 'venera_category' as const,
+            veneraCategory: catName,
+            veneraParam: param,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      if (entries.length > 0) {
+        categoryGroups.push({ title: partName, entries });
+      }
+    });
+  }
+
+  if (Array.isArray(instance.categoryComics?.optionList)) {
+    instance.categoryComics.optionList.forEach((optGroup, gIdx) => {
+      if (!optGroup || !Array.isArray(optGroup.options) || optGroup.options.length === 0) return;
+      const choices = optGroup.options
+        .map(parseVeneraOptionChoice)
+        .filter((c) => c.label.length > 0);
+      if (choices.length > 0) {
+        categoryOptions.push({
+          id: `opt:${gIdx}`,
+          options: choices,
+          defaultValue: choices[0].value,
+        });
+      }
+    });
+  }
+
+  // Fallback for rank tab: if source has explore pages but none matched ranking keywords, surface explore pages
+  const effectiveRanks = rankEntries.length > 0 ? rankEntries : featuredEntries;
+  const hasAny =
+    featuredEntries.length > 0 || effectiveRanks.length > 0 || categoryGroups.length > 0;
+  if (!hasAny) return null;
+
+  const catCount = categoryGroups.reduce((sum, g) => sum + g.entries.length, 0);
+  const summaryParts: string[] = [];
+  if (featuredEntries.length > 0) summaryParts.push(`${featuredEntries.length} 精选`);
+  if (rankEntries.length > 0) summaryParts.push(`${rankEntries.length} 榜单`);
+  if (catCount > 0) summaryParts.push(`${catCount} 分类`);
+
+  return {
+    sourceId: record.id,
+    sourceName: record.name,
+    bookType: 'comic',
+    engine: 'venera',
+    featuredEntries,
+    rankEntries: effectiveRanks,
+    categoryGroups,
+    categoryOptions,
+    summary: summaryParts.join(' · ') || '支持发现浏览',
+    hasAny: true,
+  };
+}
+
+export async function fetchVeneraExplorePage(
+  record: BookSourceRecord,
+  exploreIndex: number,
+  page = 1,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<DiscoverFeedResult> {
+  const envelope = parseVeneraSourceEnvelope(record);
+  if (!envelope) throw new Error('无效的 Venera 漫画源');
+
+  const start = Date.now();
+  const handle = createVeneraInstance(envelope, record.id, {
+    timeoutMs: options.timeoutMs ?? 12_000,
+    signal: options.signal,
+  });
+  const { instance } = handle;
+  const exp = Array.isArray(instance.explore) ? instance.explore[exploreIndex] : null;
+  if (!exp || typeof exp.load !== 'function') {
+    throw new Error(`漫画源「${record.name}」未提供该精选页面`);
+  }
+
+  let rawResult: unknown;
+  try {
+    rawResult = await exp.load(page);
+  } catch (err) {
+    const netErr = handle.getLastNetworkError();
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+    if (netErr && /status\s*(?:code)?:?\s*0\b/i.test(rawMsg)) {
+      throw new Error(`网络请求失败（${netErr}）`);
+    }
+    throw err instanceof Error ? err : new Error(rawMsg || '加载精选失败');
+  }
+
+  const latencyMs = Math.max(1, Date.now() - start);
+  const sections: DiscoverSection[] = [];
+  let flatItems: DiscoverBookItem[] = [];
+  let hasMore = false;
+  let maxPage: number | undefined;
+
+  // Shape 1: multiPageComicList -> { comics: [...], maxPage }
+  if (
+    rawResult &&
+    typeof rawResult === 'object' &&
+    !Array.isArray(rawResult) &&
+    !(rawResult instanceof Map) &&
+    Array.isArray((rawResult as { comics?: unknown }).comics)
+  ) {
+    const obj = rawResult as { comics: unknown[]; maxPage?: number };
+    flatItems = await normalizeVeneraComicList(record, instance, obj.comics, latencyMs);
+    maxPage = typeof obj.maxPage === 'number' && obj.maxPage > 0 ? obj.maxPage : undefined;
+    hasMore = maxPage != null ? page < maxPage : flatItems.length >= 8;
+    return { items: flatItems, hasMore, maxPage, latencyMs };
+  }
+
+  // Shape 2: multiPartPage -> [{ title, comics: [...] }, ...]
+  if (Array.isArray(rawResult)) {
+    for (let i = 0; i < rawResult.length; i++) {
+      const part = rawResult[i] as { title?: string; comics?: unknown[] } | null;
+      if (!part || !Array.isArray(part.comics)) continue;
+      const partItems = await normalizeVeneraComicList(record, instance, part.comics, latencyMs);
+      if (partItems.length > 0) {
+        sections.push({
+          id: `sec:${exploreIndex}:${i}`,
+          title: (typeof part.title === 'string' && part.title.trim()) || `推荐 ${i + 1}`,
+          items: partItems,
+        });
+        flatItems.push(...partItems);
+      }
+    }
+    return { sections, items: flatItems, hasMore: false, latencyMs };
+  }
+
+  // Shape 3: singlePageWithMultiPart -> Map<string, Comic[]> or Record<string, Comic[]>
+  const entries: [string, unknown][] =
+    rawResult instanceof Map
+      ? Array.from(rawResult.entries()).map(([k, v]) => [String(k), v])
+      : rawResult && typeof rawResult === 'object'
+        ? Object.entries(rawResult as Record<string, unknown>)
+        : [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const [secTitle, val] = entries[i];
+    if (!Array.isArray(val)) continue;
+    const partItems = await normalizeVeneraComicList(record, instance, val, latencyMs);
+    if (partItems.length > 0) {
+      sections.push({
+        id: `sec:${exploreIndex}:${i}:${secTitle}`,
+        title: secTitle.trim() || `推荐 ${i + 1}`,
+        items: partItems,
+      });
+      flatItems.push(...partItems);
+    }
+  }
+
+  return { sections: sections.length > 0 ? sections : undefined, items: flatItems, hasMore, latencyMs };
+}
+
+export async function fetchVeneraCategoryComics(
+  record: BookSourceRecord,
+  category: string,
+  param: string | null,
+  filterOptions: string[],
+  page = 1,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<DiscoverFeedResult> {
+  const envelope = parseVeneraSourceEnvelope(record);
+  if (!envelope) throw new Error('无效的 Venera 漫画源');
+
+  const start = Date.now();
+  const handle = createVeneraInstance(envelope, record.id, {
+    timeoutMs: options.timeoutMs ?? 12_000,
+    signal: options.signal,
+  });
+  const { instance } = handle;
+  if (typeof instance.categoryComics?.load !== 'function') {
+    throw new Error(`漫画源「${record.name}」未提供分类浏览接口`);
+  }
+
+  const defaultOpts = Array.isArray(instance.categoryComics.optionList)
+    ? instance.categoryComics.optionList.map((g) => {
+        const first = g?.options?.[0];
+        return first ? parseVeneraOptionChoice(first).value : '';
+      })
+    : [];
+  const effectiveOpts =
+    filterOptions.length > 0 ? filterOptions : defaultOpts;
+
+  let res: { comics?: RawVeneraComic[]; maxPage?: number };
+  try {
+    res = await instance.categoryComics.load(category, param, effectiveOpts, page);
+  } catch (err) {
+    const netErr = handle.getLastNetworkError();
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+    if (netErr && /status\s*(?:code)?:?\s*0\b/i.test(rawMsg)) {
+      throw new Error(`网络请求失败（${netErr}）`);
+    }
+    throw err instanceof Error ? err : new Error(rawMsg || '加载分类失败');
+  }
+
+  const latencyMs = Math.max(1, Date.now() - start);
+  const items = await normalizeVeneraComicList(record, instance, res?.comics, latencyMs);
+  const maxPage = typeof res?.maxPage === 'number' && res.maxPage > 0 ? res.maxPage : undefined;
+  const hasMore = maxPage != null ? page < maxPage : items.length >= 8;
+  return { items, hasMore, maxPage, latencyMs };
+}
+
+export async function fetchVeneraRankingPage(
+  record: BookSourceRecord,
+  rankingOption: string,
+  page = 1,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<DiscoverFeedResult> {
+  const envelope = parseVeneraSourceEnvelope(record);
+  if (!envelope) throw new Error('无效的 Venera 漫画源');
+
+  const start = Date.now();
+  const handle = createVeneraInstance(envelope, record.id, {
+    timeoutMs: options.timeoutMs ?? 12_000,
+    signal: options.signal,
+  });
+  const { instance } = handle;
+  if (typeof instance.categoryComics?.ranking?.load !== 'function') {
+    throw new Error(`漫画源「${record.name}」未提供独立排行榜接口`);
+  }
+
+  let res: { comics?: RawVeneraComic[]; maxPage?: number };
+  try {
+    res = await instance.categoryComics.ranking.load(rankingOption, page);
+  } catch (err) {
+    const netErr = handle.getLastNetworkError();
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+    if (netErr && /status\s*(?:code)?:?\s*0\b/i.test(rawMsg)) {
+      throw new Error(`网络请求失败（${netErr}）`);
+    }
+    throw err instanceof Error ? err : new Error(rawMsg || '加载排行榜失败');
+  }
+
+  const latencyMs = Math.max(1, Date.now() - start);
+  const items = await normalizeVeneraComicList(record, instance, res?.comics, latencyMs);
+  const maxPage = typeof res?.maxPage === 'number' && res.maxPage > 0 ? res.maxPage : undefined;
+  const hasMore = maxPage != null ? page < maxPage : items.length >= 8;
+  return { items, hasMore, maxPage, latencyMs };
 }

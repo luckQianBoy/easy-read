@@ -1,10 +1,11 @@
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useColorScheme } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
+import { LaunchSplashOverlay } from '@/components/LaunchSplashOverlay';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
 import { applyScreenOrientation } from '@/utils/orientation';
@@ -16,12 +17,11 @@ export default function RootLayout() {
   const bootstrapLibrary = useLibraryStore((s) => s.bootstrap);
   const hydrateReader = useReaderStore((s) => s.hydrate);
   const ready = useLibraryStore((s) => s.ready);
+  const [showLaunchSplash, setShowLaunchSplash] = useState(true);
 
   useEffect(() => {
     void applyScreenOrientation('portrait');
-    Promise.all([bootstrapLibrary(), hydrateReader()]).finally(() => {
-      void SplashScreen.hideAsync();
-    });
+    void Promise.all([bootstrapLibrary(), hydrateReader()]);
   }, [bootstrapLibrary, hydrateReader]);
 
   if (!ready) {
@@ -46,6 +46,9 @@ export default function RootLayout() {
           />
         </Stack>
       </ThemeProvider>
+      {showLaunchSplash && (
+        <LaunchSplashOverlay ready={ready} onFinish={() => setShowLaunchSplash(false)} />
+      )}
     </GestureHandlerRootView>
   );
 }

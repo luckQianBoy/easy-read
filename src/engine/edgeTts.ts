@@ -554,7 +554,7 @@ export async function playEdgeSampleAudition(config: {
     {
       voice: config.voice,
       rate: config.rate,
-      text: '微风拂过书页，欢迎使用易读免费情感语音听书，祝你阅读愉快。',
+      text: '微风拂过书页，欢迎使用闪耀之书免费情感语音听书，祝你阅读愉快。',
     },
     'high'
   );

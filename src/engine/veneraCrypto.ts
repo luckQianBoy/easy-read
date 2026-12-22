@@ -3,6 +3,7 @@
  * plus `createUuid`, `randomInt`, and `randomDouble`.
  * Zero native/RN dependencies so it works identically on iOS Hermes, Android, Web, and Vitest.
  */
+import { decodeGbkBytes } from '@/utils/gbkDecoder';
 
 export type BinaryLike = ArrayBuffer | ArrayBufferView | number[] | string;
 
@@ -96,14 +97,7 @@ export function decodeUtf8(value: BinaryLike): string {
 
 export function decodeGbk(value: BinaryLike): string {
   const bytes = toUint8Array(value);
-  if (typeof TextDecoder !== 'undefined') {
-    try {
-      return new TextDecoder('gbk').decode(bytes);
-    } catch {
-      // Fallback to UTF-8 if runtime lacks GBK table
-    }
-  }
-  return decodeUtf8(bytes);
+  return decodeGbkBytes(bytes);
 }
 
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';

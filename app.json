@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "易读",
+    "name": "闪耀之书",
     "slug": "easy-read",
     "version": "1.0.0",
     "orientation": "default",
@@ -10,7 +10,7 @@
     "ios": {
       "bundleIdentifier": "com.thousander.easyread",
       "infoPlist": {
-        "CFBundleDisplayName": "易读",
+        "CFBundleDisplayName": "闪耀之书",
         "UIViewControllerBasedStatusBarAppearance": true,
         "UIBackgroundModes": [
           "audio"
@@ -22,7 +22,7 @@
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#FAF7EE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
@@ -38,9 +38,23 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#1E4B9E",
+          "backgroundColor": "#FAF7EE",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 120
+          "imageWidth": 180,
+          "dark": {
+            "backgroundColor": "#11162B",
+            "image": "./assets/images/splash-icon.png"
+          },
+          "ios": {
+            "enableFullScreenImage_legacy": true,
+            "resizeMode": "cover",
+            "backgroundColor": "#FAF7EE",
+            "image": "./assets/images/splash-light.png",
+            "dark": {
+              "backgroundColor": "#11162B",
+              "image": "./assets/images/splash-dark.png"
+            }
+          }
         }
       ],
       "expo-sqlite",

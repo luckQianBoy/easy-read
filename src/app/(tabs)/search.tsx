@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -97,6 +97,7 @@ function buildOnlineBook(
 
 export default function SearchScreen() {
   const isDark = useColorScheme() === 'dark';
+  const params = useLocalSearchParams<{ q?: string; type?: string; nonce?: string }>();
   const books = useLibraryStore((s) => s.books);
   const sources = useLibraryStore((s) => s.sources);
   const addOnlineBook = useLibraryStore((s) => s.addOnlineBook);
@@ -110,6 +111,7 @@ export default function SearchScreen() {
   const [onlineResults, setOnlineResults] = useState<AggregatedSearchBook[]>([]);
   const [hasSearchedOnline, setHasSearchedOnline] = useState(false);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const handledDeepLinkRef = useRef<string>('');
 
   // Book Detail & Multi-Source Picker modal state
   const [detailBook, setDetailBook] = useState<AggregatedSearchBook | null>(null);
@@ -233,9 +235,10 @@ export default function SearchScreen() {
   const handleOnlineSearch = async (
     forceRefresh = false,
     overrideGroup?: string,
-    overrideType?: 'novel' | 'comic'
+    overrideType?: 'novel' | 'comic',
+    overrideQuery?: string
   ) => {
-    const trimmed = query.trim();
+    const trimmed = (overrideQuery ?? query).trim();
     if (!trimmed) return;
     Keyboard.dismiss();
 
@@ -309,6 +312,23 @@ export default function SearchScreen() {
       void handleOnlineSearch(false, 'ALL', nextType);
     }
   };
+
+  useEffect(() => {
+    const q = typeof params.q === 'string' ? params.q.trim() : '';
+    if (!q) return;
+    const targetType: 'novel' | 'comic' = params.type === 'comic' ? 'comic' : 'novel';
+    const token = `${params.nonce ?? ''}|${targetType}|${q}`;
+    if (handledDeepLinkRef.current === token) return;
+    handledDeepLinkRef.current = token;
+    const timer = setTimeout(() => {
+      setQuery(q);
+      setSearchType(targetType);
+      setSelectedGroup('ALL');
+      void handleOnlineSearch(false, 'ALL', targetType, q);
+    }, 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.q, params.type, params.nonce]);
 
   const openBookDetail = (item: AggregatedSearchBook) => {
     // Stop lingering slow search requests so fetching TOC for this book gets full bandwidth!

@@ -1261,3 +1261,94 @@ export async function saveReaderSettings(settings: ReaderSettings): Promise<void
     ['reader_settings', JSON.stringify(settings)]
   );
 }
+
+// --- Persisted Discover Preferences (last selected novel/comic discover source) ---
+export interface DiscoverPreferences {
+  bookType?: 'novel' | 'comic';
+  novelSourceId: string | null;
+  comicSourceId: string | null;
+}
+
+const DEFAULT_DISCOVER_PREFS: DiscoverPreferences = {
+  novelSourceId: null,
+  comicSourceId: null,
+};
+
+let webDiscoverPrefs: DiscoverPreferences = { ...DEFAULT_DISCOVER_PREFS };
+
+export async function loadDiscoverPreferences(): Promise<DiscoverPreferences> {
+  if (Platform.OS === 'web') {
+    return { ...webDiscoverPrefs };
+  }
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM kv_settings WHERE key = ?;',
+    ['discover_prefs']
+  );
+  if (!row) return { ...DEFAULT_DISCOVER_PREFS };
+  try {
+    const parsed = JSON.parse(row.value) as Partial<DiscoverPreferences>;
+    return {
+      bookType: parsed.bookType === 'comic' || parsed.bookType === 'novel' ? parsed.bookType : undefined,
+      novelSourceId: typeof parsed.novelSourceId === 'string' ? parsed.novelSourceId : null,
+      comicSourceId: typeof parsed.comicSourceId === 'string' ? parsed.comicSourceId : null,
+    };
+  } catch {
+    return { ...DEFAULT_DISCOVER_PREFS };
+  }
+}
+
+export async function saveDiscoverPreferences(prefs: DiscoverPreferences): Promise<void> {
+  if (Platform.OS === 'web') {
+    webDiscoverPrefs = { ...prefs };
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    'INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);',
+    ['discover_prefs', JSON.stringify(prefs)]
+  );
+}
+
+export interface PersistedDiscoverHealthEntry {
+  status: 'ok' | 'fail';
+  itemCount: number;
+  latencyMs: number;
+  checkedAt: number;
+}
+
+let webDiscoverHealth: Record<string, PersistedDiscoverHealthEntry> = {};
+
+export async function loadDiscoverSourceHealthMap(): Promise<
+  Record<string, PersistedDiscoverHealthEntry>
+> {
+  if (Platform.OS === 'web') {
+    return { ...webDiscoverHealth };
+  }
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM kv_settings WHERE key = ?;',
+    ['discover_source_health']
+  );
+  if (!row) return {};
+  try {
+    const parsed = JSON.parse(row.value) as Record<string, PersistedDiscoverHealthEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function saveDiscoverSourceHealthMap(
+  map: Record<string, PersistedDiscoverHealthEntry>
+): Promise<void> {
+  if (Platform.OS === 'web') {
+    webDiscoverHealth = { ...map };
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync(
+    'INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);',
+    ['discover_source_health', JSON.stringify(map)]
+  );
+}

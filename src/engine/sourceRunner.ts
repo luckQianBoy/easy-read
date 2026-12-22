@@ -176,11 +176,25 @@ export async function searchWithSource(
 
     const cleanBookUrl = rawBookUrl.replace(/,\s*\{[\s\S]*\}\s*$/, '').trim();
     const bookUrl = resolveUrl(res.url || raw.bookSourceUrl, cleanBookUrl);
-    let rawCover = evaluateStringRule(itemCtx, raw.ruleSearch.coverUrl);
-    if (!rawCover && itemCtx.kind === 'html' && raw.ruleSearch.coverUrl) {
-      rawCover = evaluateStringRule(itemCtx, 'img@data-original||img@data-src||img@src');
+    const resolvedBase = res.url || raw.bookSourceUrl;
+    const primaryCover = evaluateStringRule(itemCtx, raw.ruleSearch.coverUrl);
+    let coverUrl = primaryCover ? sanitizeCoverUrl(resolvedBase, primaryCover) : null;
+    if (!coverUrl && itemCtx.kind === 'html') {
+      for (const fallbackRule of [
+        'img@data-original',
+        'img@data-src',
+        'img@data-echo',
+        'img@_src',
+        'img@src',
+      ]) {
+        const candidate = evaluateStringRule(itemCtx, fallbackRule);
+        const sanitized = candidate ? sanitizeCoverUrl(resolvedBase, candidate) : null;
+        if (sanitized) {
+          coverUrl = sanitized;
+          break;
+        }
+      }
     }
-    const coverUrl = rawCover ? sanitizeCoverUrl(res.url || raw.bookSourceUrl, rawCover) : null;
     const intro = htmlToReadableText(evaluateStringRule(itemCtx, raw.ruleSearch.intro));
     const latestChapter = evaluateStringRule(itemCtx, raw.ruleSearch.lastChapter);
     const kind = evaluateStringRule(itemCtx, raw.ruleSearch.kind);

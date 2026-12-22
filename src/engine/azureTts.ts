@@ -254,7 +254,7 @@ export async function playAzureSampleAudition(config: {
   await ensureTtsAudioMode();
   const uri = await synthesizeAzureSentenceToFile({
     ...config,
-    text: '微风拂过书页，欢迎使用易读情感语音听书，祝你阅读愉快。',
+    text: '微风拂过书页，欢迎使用闪耀之书情感语音听书，祝你阅读愉快。',
   });
   if (token !== azureAuditionGen) return;
 
