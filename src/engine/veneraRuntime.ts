@@ -11,6 +11,10 @@ import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
 import type { SearchBookCandidate, TocEntry } from '@/engine/legadoTypes';
 import { normalizeTocChapters } from '@/engine/tocNormalizer';
 import {
+  attachJmScrambleTag,
+  extractJmScrambleRowsFromModifyScript,
+} from '@/utils/jmScramble';
+import {
   createUuid,
   decodeUtf8,
   randomDouble,
@@ -108,6 +112,7 @@ interface RawVeneraComicDetails {
 interface RawVeneraImageLoadConfig {
   url?: string;
   headers?: Record<string, string>;
+  modifyImage?: string | null;
 }
 
 interface RawVeneraInstance {
@@ -1313,6 +1318,12 @@ export async function fetchVeneraChapterImages(
         }
         if (i === 0 && cfg?.headers && typeof cfg.headers === 'object') {
           sharedHeaders = sanitizeHeadersForFetch(cfg.headers);
+        }
+        if (typeof cfg?.modifyImage === 'string') {
+          const rows = extractJmScrambleRowsFromModifyScript(cfg.modifyImage);
+          if (rows > 1) {
+            finalUrl = attachJmScrambleTag(finalUrl, rows);
+          }
         }
       } catch {
         // Keep original image URL if hook fails

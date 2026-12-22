@@ -299,7 +299,7 @@ const styles = StyleSheet.create({
   },
   trackHitArea: {
     flex: 1,
-    height: 30,
+    height: 36,
     justifyContent: 'center',
   },
   trackBg: {

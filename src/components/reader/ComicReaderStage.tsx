@@ -29,6 +29,10 @@ import { mergeHeadersCaseInsensitive } from '@/engine/httpClient';
 import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
 import { useVerticalChapterOverscroll } from '@/hooks/useVerticalChapterOverscroll';
 import type { ComicReadMode } from '@/types/models';
+import {
+  descrambleComicImageToCache,
+  parseJmScrambleTag,
+} from '@/utils/comicImageDescrambler';
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 3.8;
@@ -97,10 +101,48 @@ function ComicPanelItem({
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
+  const { rows: scrambleRows } = parseJmScrambleTag(uri);
+  const needsDescramble = scrambleRows > 1;
+  const [descrambleState, setDescrambleState] = useState<{
+    key: string;
+    resolvedUri: string | null;
+    error: boolean;
+  }>({ key: '', resolvedUri: null, error: false });
+
+  const descrambleKey = `${uri}::${retryCount}`;
+
+  useEffect(() => {
+    if (!needsDescramble) return;
+    let cancelled = false;
+    void descrambleComicImageToCache(uri, headers)
+      .then((localUri) => {
+        if (!cancelled) {
+          setDescrambleState({ key: descrambleKey, resolvedUri: localUri, error: false });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDescrambleState({ key: descrambleKey, resolvedUri: null, error: true });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsDescramble, uri, headers, descrambleKey]);
+
+  const effectiveDescramble =
+    descrambleState.key === descrambleKey ? descrambleState : { key: '', resolvedUri: null, error: false };
+  const isFailed = failed || (needsDescramble && effectiveDescramble.error);
+  const resolvedSource = needsDescramble
+    ? effectiveDescramble.resolvedUri
+      ? { uri: effectiveDescramble.resolvedUri }
+      : null
+    : { uri, headers };
+
   const imgHeight = isHorizontal ? height : Math.max(160, Math.round(width * ratio));
   const showTopBanner = !isHorizontal && index === 0;
 
-  if (failed) {
+  if (isFailed) {
     return (
       <View style={{ width }}>
         {showTopBanner && (
@@ -154,26 +196,28 @@ function ComicPanelItem({
             <Text style={styles.placeholderText}>第 {index + 1} 页</Text>
           </View>
         )}
-        <Image
-          key={`${uri}::${retryCount}`}
-          source={{ uri, headers }}
-          style={{ width, height: imgHeight }}
-          contentFit="contain"
-          cachePolicy="memory-disk"
-          transition={120}
-          onLoad={(e) => {
-            const { width: w, height: h } = e.source;
-            if (!isHorizontal && w > 0 && h > 0) {
-              const nextRatio = Math.min(4.5, Math.max(0.35, h / w));
-              panelAspectRatioCache.set(uri, nextRatio);
-              if (Math.abs(nextRatio - ratio) > 0.015) {
-                setRatio(nextRatio);
+        {resolvedSource && (
+          <Image
+            key={`${uri}::${retryCount}::${resolvedSource.uri}`}
+            source={resolvedSource}
+            style={{ width, height: imgHeight }}
+            contentFit="contain"
+            cachePolicy="memory-disk"
+            transition={120}
+            onLoad={(e) => {
+              const { width: w, height: h } = e.source;
+              if (!isHorizontal && w > 0 && h > 0) {
+                const nextRatio = Math.min(4.5, Math.max(0.35, h / w));
+                panelAspectRatioCache.set(uri, nextRatio);
+                if (Math.abs(nextRatio - ratio) > 0.015) {
+                  setRatio(nextRatio);
+                }
               }
-            }
-            setLoaded(true);
-          }}
-          onError={() => setFailed(true)}
-        />
+              setLoaded(true);
+            }}
+            onError={() => setFailed(true)}
+          />
+        )}
       </View>
     </View>
   );

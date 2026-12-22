@@ -19,10 +19,12 @@ export interface EdgeSynthRequest {
 }
 
 const EDGE_CACHE_DIR = 'easyread_edge_tts';
-const MAX_CACHED_CLIPS = 60;
-const EDGE_CONNECT_TIMEOUT_MS = 3_500;
-const EDGE_TURN_TIMEOUT_MS = 6_500;
-const EDGE_MAX_ATTEMPTS = 3;
+const MAX_CACHED_CLIPS = 80;
+const EDGE_CONNECT_TIMEOUT_MS = 5_500;
+const EDGE_TURN_TIMEOUT_MS = 9_000;
+const EDGE_MAX_ATTEMPTS = 4;
+const EDGE_IDLE_WS_MAX_MS = 20_000;
+const EDGE_CLOCK_SYNC_TTL_MS = 5 * 60_000;
 
 const clipCache = new Map<string, string>();
 const inFlightSynth = new Map<string, Promise<string>>();
@@ -110,29 +112,51 @@ function evictOldClipsIfNeeded() {
   }
 }
 
-async function syncEdgeClockFromServer(): Promise<boolean> {
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3_000);
-    try {
-      const res = await fetch(
-        `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=${EDGE_TRUSTED_CLIENT_TOKEN}`,
-        {
-          method: 'HEAD',
-          credentials: 'omit',
-          headers: {
-            'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${EDGE_CHROMIUM_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${EDGE_CHROMIUM_MAJOR_VERSION}.0.0.0`,
-          },
-          signal: controller.signal,
-        }
-      );
-      return adjustEdgeClockSkewFromServerDate(res.headers.get('date'));
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch {
-    return false;
+let lastClockSyncAt = 0;
+let clockSyncInFlight: Promise<boolean> | null = null;
+
+async function syncEdgeClockFromServer(force = false): Promise<boolean> {
+  if (!force && lastClockSyncAt > 0 && Date.now() - lastClockSyncAt < EDGE_CLOCK_SYNC_TTL_MS) {
+    return true;
   }
+  if (clockSyncInFlight) return clockSyncInFlight;
+  clockSyncInFlight = (async () => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3_500);
+      try {
+        const res = await fetch(
+          `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=${EDGE_TRUSTED_CLIENT_TOKEN}`,
+          {
+            method: 'HEAD',
+            credentials: 'omit',
+            headers: {
+              'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${EDGE_CHROMIUM_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${EDGE_CHROMIUM_MAJOR_VERSION}.0.0.0`,
+            },
+            signal: controller.signal,
+          }
+        );
+        lastClockSyncAt = Date.now();
+        return adjustEdgeClockSkewFromServerDate(res.headers.get('date'));
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return false;
+    } finally {
+      clockSyncInFlight = null;
+    }
+  })();
+  return clockSyncInFlight;
+}
+
+/**
+ * Proactively warms up DNS/TLS, proxy tunnel, and Sec-MS-GEC server clock skew before
+ * the user taps "Start Listening" so the very first sentence plays smoothly in the chosen voice.
+ */
+export function warmEdgeTtsSession(): void {
+  if (Platform.OS === 'web') return;
+  void syncEdgeClockFromServer(false);
 }
 
 // --- Persistent WebSocket + Priority Queue (active sentence jumps ahead of background prefetch) ---
@@ -154,6 +178,7 @@ interface QueuedJob {
 
 let sharedWs: WebSocket | null = null;
 let sharedWsReady = false;
+let lastWsActivityAt = 0;
 let activeTurn: ActiveTurn | null = null;
 const pendingJobs: QueuedJob[] = [];
 let drainingQueue = false;
@@ -186,7 +211,12 @@ function teardownSharedWs(reason?: string) {
 }
 
 function openSharedWs(): Promise<WebSocket> {
-  if (sharedWs && sharedWsReady && sharedWs.readyState === WebSocket.OPEN) {
+  if (
+    sharedWs &&
+    sharedWsReady &&
+    sharedWs.readyState === WebSocket.OPEN &&
+    Date.now() - lastWsActivityAt <= EDGE_IDLE_WS_MAX_MS
+  ) {
     return Promise.resolve(sharedWs);
   }
   teardownSharedWs();
@@ -250,11 +280,13 @@ function openSharedWs(): Promise<WebSocket> {
       clearTimeout(openTimer);
       openSettled = true;
       sharedWsReady = true;
+      lastWsActivityAt = Date.now();
       resolve(ws);
     };
 
     ws.onmessage = (ev) => {
       if (sharedWs !== ws) return;
+      lastWsActivityAt = Date.now();
       const turn = activeTurn;
       if (!turn) return;
 
@@ -346,17 +378,20 @@ async function fetchEdgeMp3Bytes(
   }
 
   let lastErr: Error = new Error('无法连接微软 Edge 语音服务');
+  const retryDelaysMs = [250, 650, 1100];
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       return await runSingleTurn(req);
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('Edge 语音合成失败');
       teardownSharedWs();
-      if (attempt === 1 && /403/i.test(lastErr.message)) {
-        await syncEdgeClockFromServer();
+      // On iOS, 403 clock-skew / cold TLS resets surface as `code 1006` / `OSStatus` without "403".
+      // Always warm HTTPS + sync server clock on first failure before retrying!
+      if (attempt === 1) {
+        await syncEdgeClockFromServer(true);
       }
       if (attempt < maxAttempts) {
-        await sleep(150 * attempt);
+        await sleep(retryDelaysMs[attempt - 1] ?? 1000);
       }
     }
   }

@@ -59,32 +59,23 @@ export const BUILTIN_SUBSCRIPTION_PRESETS: BuiltinSubscriptionPreset[] = [
   {
     id: 'sub_builtin_venera_cn',
     name: 'Venera 中文直连漫画源',
-    description: '64 源高频修复 · 拷贝/包子/动漫屋/漫画人/瓜子/飞翔等国内直连',
+    description: '64 源全量同步 · 拷贝/包子/动漫屋/漫画人/瓜子/飞翔等国内直连',
     url: VENERA_CN_INDEX_URL,
     kind: 'venera_index',
     bookType: 'comic',
     groupName: 'Venera 中文漫画源（直连修复）',
-    defaultSelectedKeys: [
-      'copy_manga',
-      'baozi',
-      'dm5',
-      'manhuaren',
-      'ikmmh_v2',
-      'guazimanhua',
-      'ffppt',
-      'Komiic',
-    ],
+    defaultSelectedKeys: [],
     defaultIntervalHours: 24,
   },
   {
     id: 'sub_builtin_venera_official',
     name: 'Venera 官方漫画源',
-    description: '33 源官方库 · 含哔咔 Picacg / 禁漫 / 漫蛙（部分需代理或登录）',
+    description: '33 源全量同步 · 含哔咔 Picacg / 禁漫天堂 JM / 漫蛙（部分需代理或登录）',
     url: VENERA_OFFICIAL_INDEX_URL,
     kind: 'venera_index',
     bookType: 'comic',
     groupName: 'Venera 官方漫画源',
-    defaultSelectedKeys: ['picacg', 'copy_manga', 'baozi', 'manhuaren', 'manwaba', 'zaimanhua'],
+    defaultSelectedKeys: [],
     defaultIntervalHours: 72,
   },
 ];
@@ -222,10 +213,16 @@ export async function fetchSubscriptionUpdate(
   // 1. Venera repository `index.json`
   const indexEntries = parseVeneraIndexJson(text, resolvedUrl);
   if (indexEntries && (sub.kind === 'venera_index' || indexEntries.length > 0)) {
+    // Seamlessly upgrade legacy built-in partial presets to full sync so users get all sources (including jm & picacg)
+    const isLegacyPartialBuiltin =
+      (sub.id === 'sub_builtin_venera_cn' && sub.selectedKeys.length === 8) ||
+      (sub.id === 'sub_builtin_venera_official' && sub.selectedKeys.length === 6);
+    const effectiveKeys = isLegacyPartialBuiltin ? [] : sub.selectedKeys;
+
     const targetEntries =
-      sub.selectedKeys.length > 0
-        ? indexEntries.filter((e) => sub.selectedKeys.includes(e.key))
-        : indexEntries.slice(0, 10);
+      effectiveKeys.length > 0
+        ? indexEntries.filter((e) => effectiveKeys.includes(e.key))
+        : indexEntries;
 
     if (targetEntries.length === 0) {
       throw new Error('订阅清单中未匹配到已选漫画源');
@@ -259,7 +256,7 @@ export async function fetchSubscriptionUpdate(
       }
     };
 
-    const workerCount = Math.min(4, targetEntries.length);
+    const workerCount = Math.min(6, targetEntries.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
     if (fetchedRecords.length === 0) {

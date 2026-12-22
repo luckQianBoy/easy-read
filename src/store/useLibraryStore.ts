@@ -29,6 +29,7 @@ import {
   upsertSourceSubscription,
 } from '@/db/database';
 import { cancelBookCacheTask } from '@/engine/chapterCacheManager';
+import { reconcileSubscriptionsWithSources } from '@/engine/sourceCleaner';
 import {
   fetchSubscriptionUpdate,
   isSubscriptionDue,
@@ -91,6 +92,10 @@ interface LibraryStore {
     updates: { id: string; enabled: boolean; latencyMs?: number | null }[]
   ) => Promise<void>;
   updateSourceRawJson: (id: string, rawJson: string) => Promise<void>;
+  consolidateBookSources: (
+    toUpsert: BookSourceRecord[],
+    toRemoveIds: string[]
+  ) => Promise<void>;
   saveSubscription: (sub: SourceSubscription) => Promise<void>;
   removeSubscription: (id: string) => Promise<void>;
   syncSubscription: (
@@ -120,13 +125,22 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     registerVeneraPersistCallback((sourceId, rawJson) => {
       void get().updateSourceRawJson(sourceId, rawJson);
     });
-    const [books, history, sources, subscriptions, rules] = await Promise.all([
+    const [books, history, sources, loadedSubscriptions, rules] = await Promise.all([
       listBooks(),
       listReadingHistory(),
       listBookSources(),
       listSourceSubscriptions(),
       listReplaceRules(),
     ]);
+    // Clean up any previously orphaned subscriptions whose source groups were already deleted
+    const bootPlan = reconcileSubscriptionsWithSources(sources, loadedSubscriptions);
+    if (bootPlan.toDeleteIds.length > 0 || bootPlan.toUpdate.length > 0) {
+      await Promise.all([
+        ...bootPlan.toDeleteIds.map((subId) => deleteSourceSubscription(subId)),
+        ...bootPlan.toUpdate.map((sub) => upsertSourceSubscription(sub)),
+      ]);
+    }
+    const subscriptions = bootPlan.keptSubscriptions;
     set({ books, history, sources, subscriptions, rules, ready: true, loading: false });
     // Silently refresh any overdue auto-update subscriptions in the background
     if (subscriptions.some((sub) => isSubscriptionDue(sub))) {
@@ -264,15 +278,43 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   },
 
   removeSource: async (id) => {
+    const prevSources = get().sources;
+    const removed = prevSources.find((item) => item.id === id);
     await deleteBookSource(id);
-    set((s) => ({ sources: s.sources.filter((item) => item.id !== id) }));
+    const nextSources = prevSources.filter((item) => item.id !== id);
+    const affectedGroups = removed
+      ? new Set([removed.groupName?.trim() || '默认分组'])
+      : undefined;
+    const plan = reconcileSubscriptionsWithSources(nextSources, get().subscriptions, affectedGroups);
+    if (plan.toDeleteIds.length > 0 || plan.toUpdate.length > 0) {
+      await Promise.all([
+        ...plan.toDeleteIds.map((subId) => deleteSourceSubscription(subId)),
+        ...plan.toUpdate.map((sub) => upsertSourceSubscription(sub)),
+      ]);
+    }
+    set({ sources: nextSources, subscriptions: plan.keptSubscriptions });
   },
 
   removeSourcesBatch: async (ids) => {
     if (ids.length === 0) return;
-    await batchDeleteBookSources(ids);
+    const prevSources = get().sources;
     const idSet = new Set(ids);
-    set((s) => ({ sources: s.sources.filter((item) => !idSet.has(item.id)) }));
+    const affectedGroups = new Set<string>();
+    for (const item of prevSources) {
+      if (idSet.has(item.id)) {
+        affectedGroups.add(item.groupName?.trim() || '默认分组');
+      }
+    }
+    await batchDeleteBookSources(ids);
+    const nextSources = prevSources.filter((item) => !idSet.has(item.id));
+    const plan = reconcileSubscriptionsWithSources(nextSources, get().subscriptions, affectedGroups);
+    if (plan.toDeleteIds.length > 0 || plan.toUpdate.length > 0) {
+      await Promise.all([
+        ...plan.toDeleteIds.map((subId) => deleteSourceSubscription(subId)),
+        ...plan.toUpdate.map((sub) => upsertSourceSubscription(sub)),
+      ]);
+    }
+    set({ sources: nextSources, subscriptions: plan.keptSubscriptions });
   },
 
   updateSourcesStatusBatch: async (updates) => {
@@ -300,6 +342,22 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
         item.id === id ? { ...item, rawJson, updatedAt: now } : item
       ),
     }));
+  },
+
+  consolidateBookSources: async (toUpsert, toRemoveIds) => {
+    const prevGroups = new Set(
+      get().sources.map((item) => item.groupName?.trim() || '默认分组')
+    );
+    await applySubscriptionBookSourceDiff(toUpsert, toRemoveIds);
+    const sources = await listBookSources();
+    const plan = reconcileSubscriptionsWithSources(sources, get().subscriptions, prevGroups);
+    if (plan.toDeleteIds.length > 0 || plan.toUpdate.length > 0) {
+      await Promise.all([
+        ...plan.toDeleteIds.map((subId) => deleteSourceSubscription(subId)),
+        ...plan.toUpdate.map((sub) => upsertSourceSubscription(sub)),
+      ]);
+    }
+    set({ sources, subscriptions: plan.keptSubscriptions });
   },
 
   saveSubscription: async (sub) => {
@@ -333,6 +391,12 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
       await applySubscriptionBookSourceDiff(result.toUpsert, result.toRemoveIds);
       const updatedSub: SourceSubscription = {
         ...target,
+        // Persist upgraded full-sync selection for legacy built-in Venera presets
+        selectedKeys:
+          (target.id === 'sub_builtin_venera_cn' && target.selectedKeys.length === 8) ||
+          (target.id === 'sub_builtin_venera_official' && target.selectedKeys.length === 6)
+            ? []
+            : target.selectedKeys,
         lastSyncedAt: Date.now(),
         lastSourceCount: result.syncedCount,
         lastError:

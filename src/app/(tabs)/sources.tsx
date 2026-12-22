@@ -30,6 +30,10 @@ import {
   checkBookSources,
   type CheckSourcesProgress,
 } from '@/engine/sourceChecker';
+import {
+  type ConsolidationGroupMode,
+  planSourceConsolidation,
+} from '@/engine/sourceCleaner';
 import { debugBookSource } from '@/engine/sourceRunner';
 import {
   BUILTIN_SUBSCRIPTION_PRESETS,
@@ -71,6 +75,7 @@ const RECOMMENDED_VENERA_KEYS = new Set([
   'ffppt',
   'Komiic',
   'picacg',
+  'jm',
   'manwaba',
   'zaimanhua',
 ]);
@@ -97,6 +102,7 @@ export default function SourcesScreen() {
   const removeSourcesBatch = useLibraryStore((s) => s.removeSourcesBatch);
   const updateSourcesStatusBatch = useLibraryStore((s) => s.updateSourcesStatusBatch);
   const updateSourceRawJson = useLibraryStore((s) => s.updateSourceRawJson);
+  const consolidateBookSources = useLibraryStore((s) => s.consolidateBookSources);
   const saveSubscription = useLibraryStore((s) => s.saveSubscription);
   const removeSubscription = useLibraryStore((s) => s.removeSubscription);
   const syncSubscription = useLibraryStore((s) => s.syncSubscription);
@@ -752,9 +758,14 @@ export default function SourcesScreen() {
 
   // --- Batch & Group Deletion ---
   const handleDeleteGroup = (group: SourceGroup) => {
+    const linkedSubs = subscriptions.filter(
+      (sub) => (sub.groupName?.trim() || '默认分组') === group.name
+    );
     Alert.alert(
       `删除分组「${group.name}」`,
-      `将同时删除该分组下的全部 ${group.items.length} 条书源，确定删除吗？`,
+      `将同时删除该分组下的全部 ${group.items.length} 条书源${
+        linkedSubs.length > 0 ? `，并自动取消关联的 ${linkedSubs.length} 个订阅` : ''
+      }，确定删除吗？`,
       [
         { text: '取消', style: 'cancel' },
         {
@@ -807,6 +818,79 @@ export default function SourcesScreen() {
   const handleBatchEnableSelected = async (enable: boolean) => {
     if (selectedIdList.length === 0) return;
     await updateSourcesStatusBatch(selectedIdList.map((id) => ({ id, enabled: enable })));
+  };
+
+  const runSourceConsolidation = async (mode: ConsolidationGroupMode) => {
+    const plan = planSourceConsolidation(sources, {
+      mode,
+      removeDead: true,
+      removeDisabled: true,
+    });
+    if (plan.finalCount === 0) {
+      Alert.alert('提示', '精简后没有可保留的有效书源，请先启用部分书源或重新检测。');
+      return;
+    }
+    await consolidateBookSources(plan.toUpsert, plan.toRemoveIds);
+    setSelectedIds({});
+    setEditMode(false);
+    setExpandedGroups(
+      mode === 'single_group'
+        ? { 精选书源: true }
+        : { 精选小说源: true, 精选漫画源: true }
+    );
+    const removedTotal =
+      plan.deadRemovedCount + plan.disabledRemovedCount + plan.duplicateRemovedCount;
+    Alert.alert(
+      '精简完成',
+      `已保留 ${plan.finalCount} 条有效书源${
+        removedTotal > 0
+          ? `（清理失效 ${plan.deadRemovedCount} 条、已停用 ${plan.disabledRemovedCount} 条、重复 ${plan.duplicateRemovedCount} 条）`
+          : ''
+      }，并已合并整理分组。`
+    );
+  };
+
+  const handleOpenConsolidateMenu = () => {
+    const previewSingle = planSourceConsolidation(sources, {
+      mode: 'single_group',
+      removeDead: true,
+      removeDisabled: true,
+    });
+    const untestedCount = sources.filter((s) => s.enabled && s.latencyMs == null).length;
+    const summary =
+      `当前共 ${sources.length} 条（${groups.length} 组）：\n` +
+      `• 已测不通：${previewSingle.deadRemovedCount} 条\n` +
+      `• 已停用：${previewSingle.disabledRemovedCount} 条\n` +
+      `• 重复域名/源：${previewSingle.duplicateRemovedCount} 条\n` +
+      `• 精简后保留：${previewSingle.finalCount} 条` +
+      (untestedCount > 0
+        ? `\n\n提示：还有 ${untestedCount} 条未检测过，建议先点「先全量检测」自动淘汰死源再精简，效果更好。`
+        : '');
+
+    Alert.alert('一键精简并合并书源', summary, [
+      { text: '取消', style: 'cancel' },
+      ...(untestedCount > 0 && !checking
+        ? [
+            {
+              text: '先全量检测',
+              onPress: () => void startConnectivityCheck(sources, '全部书源'),
+            },
+          ]
+        : []),
+      {
+        text: '全部合成 1 组',
+        onPress: () => void runSourceConsolidation('single_group'),
+      },
+      {
+        text: '按小说/漫画合 2 组',
+        onPress: () => void runSourceConsolidation('by_type'),
+      },
+    ]);
+  };
+
+  const handleSwitchSubscriptionToFullAndSync = async (sub: SourceSubscription) => {
+    await saveSubscription({ ...sub, selectedKeys: [] });
+    await handleSyncOneSubscription({ ...sub, selectedKeys: [] });
   };
 
   // --- Single Source Debug ---
@@ -910,6 +994,15 @@ export default function SourcesScreen() {
                 <Ionicons name="pulse-outline" size={15} color="#007AFF" />
                 <Text style={styles.chipBtnText} numberOfLines={1}>
                   检测
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={handleOpenConsolidateMenu}
+                disabled={checking}
+                style={[styles.chipBtn, { backgroundColor: cardBg, borderColor: dividerColor }]}>
+                <Ionicons name="sparkles-outline" size={15} color="#34C759" />
+                <Text style={[styles.chipBtnText, { color: '#34C759' }]} numberOfLines={1}>
+                  精简
                 </Text>
               </Pressable>
               <Pressable
@@ -1804,8 +1897,13 @@ export default function SourcesScreen() {
                         />
                       </View>
                       <Text style={{ fontSize: 11, color: subTextColor, marginBottom: 6 }} numberOfLines={1}>
-                        {formatRelativeSyncTime(sub.lastSyncedAt)} · {sub.lastSourceCount} 条 · 分组「
-                        {sub.groupName}」
+                        {formatRelativeSyncTime(sub.lastSyncedAt)} · {sub.lastSourceCount} 条
+                        {sub.kind === 'venera_index'
+                          ? sub.selectedKeys.length > 0
+                            ? `（部分 ${sub.selectedKeys.length} 个）`
+                            : '（全量）'
+                          : ''}{' '}
+                        · 分组「{sub.groupName}」
                       </Text>
                       {sub.lastError && (
                         <Text style={{ fontSize: 11, color: '#FF3B30', marginBottom: 6 }}>
@@ -1853,6 +1951,19 @@ export default function SourcesScreen() {
                             </Text>
                           )}
                         </Pressable>
+                        {sub.kind === 'venera_index' && sub.selectedKeys.length > 0 && (
+                          <Pressable
+                            onPress={() => void handleSwitchSubscriptionToFullAndSync(sub)}
+                            disabled={isSyncing}
+                            style={[
+                              styles.secondaryBtn,
+                              { height: 34, borderColor: '#7C3AED', paddingHorizontal: 10 },
+                            ]}>
+                            <Text style={{ color: '#7C3AED', fontSize: 12, fontWeight: '600' }}>
+                              切全量同步
+                            </Text>
+                          </Pressable>
+                        )}
                         <Pressable
                           onPress={() => handleDeleteSubscription(sub)}
                           disabled={isSyncing}

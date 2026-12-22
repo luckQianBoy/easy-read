@@ -14,7 +14,7 @@ export interface AzureSynthRequest {
 }
 
 const TTS_CACHE_DIR = 'easyread_tts_audio';
-const MAX_CACHED_CLIPS = 28;
+const MAX_CACHED_CLIPS = 48;
 const SYNTH_TIMEOUT_MS = 12_000;
 
 const clipCache = new Map<string, string>();

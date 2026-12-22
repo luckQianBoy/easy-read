@@ -30,6 +30,16 @@ import { parseLegadoSourceJson } from '../src/engine/legadoImporter';
 import { purifyChapterContent } from '../src/engine/purifier';
 import { htmlToReadableText } from '../src/engine/ruleParser';
 import {
+  planSourceConsolidation,
+  reconcileSubscriptionsWithSources,
+} from '../src/engine/sourceCleaner';
+import {
+  attachJmScrambleTag,
+  computeJmDescrambleStrips,
+  extractJmScrambleRowsFromModifyScript,
+  parseJmScrambleTag,
+} from '../src/utils/jmScramble';
+import {
   buildChapterTtsSegments,
   buildPageTtsSegments,
   findFirstSegmentIndexForPage,
@@ -527,5 +537,144 @@ describe('Lock Screen & Dynamic Island live lyrics helper', () => {
     expect(findSegmentIndexAtChapterTime(timeline1x, 0)).toBe(0);
     expect(findSegmentIndexAtChapterTime(timeline1x, timeline1x.segStarts[2] + 0.5)).toBe(2);
     expect(findSegmentIndexAtChapterTime(timeline1x, timeline1x.totalSeconds - 0.1)).toBe(3);
+  });
+});
+
+describe('JMComic image descrambler & source consolidation', () => {
+  it('parses jm.js modifyImage slice counts and computes exact reversed strip coordinates', () => {
+    const script = `let modifyImage = (image) => { const num = 10; return image; }`;
+    expect(extractJmScrambleRowsFromModifyScript(script)).toBe(10);
+
+    const tagged = attachJmScrambleTag('https://cdn.example.com/12345/00001.webp', 10);
+    expect(parseJmScrambleTag(tagged)).toEqual({
+      cleanUrl: 'https://cdn.example.com/12345/00001.webp',
+      rows: 10,
+    });
+
+    const strips = computeJmDescrambleStrips(1003, 10);
+    expect(strips).toHaveLength(10);
+    // Last strip (absorbing remainder 3) moves to dstY = 0
+    expect(strips[0]).toEqual({ srcY: 900, dstY: 0, stripHeight: 103 });
+    expect(strips[9]).toEqual({ srcY: 0, dstY: 903, stripHeight: 100 });
+    expect(strips.reduce((sum, s) => sum + s.stripHeight, 0)).toBe(1003);
+  });
+
+  it('removes dead/disabled sources, deduplicates by domain/key keeping fastest, and merges groups', () => {
+    const base = {
+      ruleSummary: 'CSS',
+      rawJson: '{}',
+      updatedAt: 1000,
+    };
+    const plan = planSourceConsolidation(
+      [
+        {
+          ...base,
+          id: 'dead_1',
+          name: '死源',
+          url: 'https://dead.example.com',
+          groupName: 'A',
+          bookType: 'novel',
+          enabled: true,
+          latencyMs: -1,
+        },
+        {
+          ...base,
+          id: 'dup_slow',
+          name: '快站旧版',
+          url: 'http://www.book.example.com/',
+          groupName: 'A',
+          bookType: 'novel',
+          enabled: true,
+          latencyMs: 900,
+        },
+        {
+          ...base,
+          id: 'dup_fast',
+          name: '快站新版',
+          url: 'https://book.example.com',
+          groupName: 'B',
+          bookType: 'novel',
+          enabled: true,
+          latencyMs: 180,
+        },
+        {
+          ...base,
+          id: 'comic_1',
+          name: '禁漫天堂',
+          url: 'https://cdn.jsdelivr.net/gh/venera-app/venera-configs@main/jm.js',
+          groupName: 'Venera',
+          bookType: 'comic',
+          enabled: true,
+          latencyMs: 320,
+        },
+      ],
+      { mode: 'single_group' }
+    );
+
+    expect(plan.deadRemovedCount).toBe(1);
+    expect(plan.duplicateRemovedCount).toBe(1);
+    expect(plan.finalCount).toBe(2);
+    expect(plan.toUpsert.map((s) => s.id).sort()).toEqual(['comic_1', 'dup_fast']);
+    expect(plan.toUpsert.every((s) => s.groupName === '精选书源')).toBe(true);
+  });
+
+  it('auto-cancels orphaned subscriptions and updates remaining counts when sources are deleted', () => {
+    const remainingSources = [
+      {
+        id: 's1',
+        name: '源1',
+        url: 'https://a.example.com',
+        groupName: '分组A',
+        bookType: 'novel' as const,
+        enabled: true,
+        latencyMs: 120,
+        ruleSummary: 'CSS',
+        rawJson: '{}',
+        updatedAt: 1000,
+      },
+    ];
+    const subs = [
+      {
+        id: 'sub_a',
+        name: '订阅A',
+        url: 'https://a.example.com/a.json',
+        kind: 'legado' as const,
+        bookType: 'novel' as const,
+        groupName: '分组A',
+        selectedKeys: [],
+        intervalHours: 24,
+        autoUpdate: true,
+        enabled: true,
+        lastSyncedAt: 1000,
+        lastSourceCount: 5,
+        lastError: null,
+        createdAt: 1000,
+      },
+      {
+        id: 'sub_b',
+        name: '订阅B',
+        url: 'https://b.example.com/b.json',
+        kind: 'venera_index' as const,
+        bookType: 'comic' as const,
+        groupName: '分组B',
+        selectedKeys: [],
+        intervalHours: 24,
+        autoUpdate: true,
+        enabled: true,
+        lastSyncedAt: 1000,
+        lastSourceCount: 6,
+        lastError: null,
+        createdAt: 1000,
+      },
+    ];
+    const rec = reconcileSubscriptionsWithSources(
+      remainingSources,
+      subs,
+      new Set(['分组A', '分组B'])
+    );
+    expect(rec.toDeleteIds).toEqual(['sub_b']);
+    expect(rec.toUpdate).toHaveLength(1);
+    expect(rec.toUpdate[0].lastSourceCount).toBe(1);
+    expect(rec.keptSubscriptions).toHaveLength(1);
   });
 });
