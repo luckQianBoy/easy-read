@@ -33,28 +33,20 @@ export interface BuiltinSubscriptionPreset {
   defaultIntervalHours: number;
 }
 
+export const VENERA_CN_GROUP_NAME = 'Venera 中文漫画源（直连修复）';
+export const VENERA_OFFICIAL_GROUP_NAME = 'Venera 官方漫画源';
+
 export const BUILTIN_SUBSCRIPTION_PRESETS: BuiltinSubscriptionPreset[] = [
-  {
-    id: 'sub_builtin_tickmao_full',
-    name: 'Tickmao 精选小说源',
-    description: '约 387 条 · 周期自动实测校验并淘汰死源，日用首选',
-    url: NOVEL_TICKMAO_FULL_URL,
-    kind: 'legado',
-    bookType: 'novel',
-    groupName: 'Tickmao 精选小说源',
-    defaultSelectedKeys: [],
-    defaultIntervalHours: 24,
-  },
   {
     id: 'sub_builtin_tickmao_ext',
     name: 'Tickmao 扩充小说源',
-    description: '约 991 条 · 站点覆盖更全，适合冷门小说补全',
+    description: '约 1044 条 · 最全小说源（已包含精选校验源），可搭配检测/精简按需筛选',
     url: NOVEL_TICKMAO_EXTENDED_URL,
     kind: 'legado',
     bookType: 'novel',
     groupName: 'Tickmao 扩充小说源',
     defaultSelectedKeys: [],
-    defaultIntervalHours: 72,
+    defaultIntervalHours: 24,
   },
   {
     id: 'sub_builtin_venera_cn',
@@ -63,18 +55,18 @@ export const BUILTIN_SUBSCRIPTION_PRESETS: BuiltinSubscriptionPreset[] = [
     url: VENERA_CN_INDEX_URL,
     kind: 'venera_index',
     bookType: 'comic',
-    groupName: 'Venera 中文漫画源（直连修复）',
+    groupName: VENERA_CN_GROUP_NAME,
     defaultSelectedKeys: [],
     defaultIntervalHours: 24,
   },
   {
     id: 'sub_builtin_venera_official',
     name: 'Venera 官方漫画源',
-    description: '33 源全量同步 · 含哔咔 Picacg / 禁漫天堂 JM / 漫蛙（部分需代理或登录）',
+    description: '33 源全量同步 · 含哔咔 Picacg / 禁漫天堂 JM / 漫蛙（与中文直连重复的源自动保留直连版）',
     url: VENERA_OFFICIAL_INDEX_URL,
     kind: 'venera_index',
     bookType: 'comic',
-    groupName: 'Venera 官方漫画源',
+    groupName: VENERA_OFFICIAL_GROUP_NAME,
     defaultSelectedKeys: [],
     defaultIntervalHours: 72,
   },
@@ -142,12 +134,17 @@ export function formatRelativeSyncTime(ts: number, now = Date.now()): string {
  * - Preserves user's manual disable toggle unless the upstream rule actually changed
  *   after a previous unreachable failure (`latencyMs === -1`).
  * - Removes stale sources in the same group that upstream has retired/deleted.
+ * - Optionally protects sources already owned by higher-priority groups (e.g. keeping
+ *   CN-direct repaired Venera comic sources intact when syncing the official repo).
  */
 export function mergeRefreshedGroupSources(
   existingAllSources: BookSourceRecord[],
   incomingRecords: BookSourceRecord[],
-  groupName: string
-): { toUpsert: BookSourceRecord[]; toRemoveIds: string[] } {
+  groupName: string,
+  options?: {
+    skipIfOwnedByGroups?: ReadonlySet<string>;
+  }
+): { toUpsert: BookSourceRecord[]; toRemoveIds: string[]; skippedDuplicateCount: number } {
   const existingById = new Map<string, BookSourceRecord>();
   const existingInGroup: BookSourceRecord[] = [];
   for (const s of existingAllSources) {
@@ -159,6 +156,7 @@ export function mergeRefreshedGroupSources(
 
   const incomingIds = new Set<string>();
   const toUpsert: BookSourceRecord[] = [];
+  let skippedDuplicateCount = 0;
 
   for (const rec of incomingRecords) {
     incomingIds.add(rec.id);
@@ -167,6 +165,17 @@ export function mergeRefreshedGroupSources(
       toUpsert.push(rec);
       continue;
     }
+
+    const prevGroup = prev.groupName?.trim() || '默认分组';
+    if (
+      prevGroup !== groupName &&
+      options?.skipIfOwnedByGroups &&
+      options.skipIfOwnedByGroups.has(prevGroup)
+    ) {
+      skippedDuplicateCount += 1;
+      continue;
+    }
+
     const ruleChanged = prev.rawJson !== rec.rawJson;
     // Re-enable previously auto-disabled dead source if upstream shipped an updated rule
     const nextEnabled = ruleChanged && prev.latencyMs === -1 ? true : prev.enabled;
@@ -182,14 +191,26 @@ export function mergeRefreshedGroupSources(
     .filter((s) => !incomingIds.has(s.id))
     .map((s) => s.id);
 
-  return { toUpsert, toRemoveIds };
+  return { toUpsert, toRemoveIds, skippedDuplicateCount };
 }
 
 export interface SubscriptionSyncResult {
   toUpsert: BookSourceRecord[];
   toRemoveIds: string[];
   syncedCount: number;
+  skippedDuplicateCount: number;
   failedNames: string[];
+}
+
+function resolveProtectedOwnerGroups(sub: SourceSubscription): ReadonlySet<string> | undefined {
+  const isOfficialVenera =
+    sub.id === 'sub_builtin_venera_official' ||
+    sub.groupName.trim() === VENERA_OFFICIAL_GROUP_NAME ||
+    sub.url.trim().toLowerCase() === VENERA_OFFICIAL_INDEX_URL.toLowerCase();
+  if (isOfficialVenera) {
+    return new Set([VENERA_CN_GROUP_NAME]);
+  }
+  return undefined;
 }
 
 /**
@@ -198,10 +219,12 @@ export interface SubscriptionSyncResult {
  */
 export async function fetchSubscriptionUpdate(
   sub: SourceSubscription,
-  existingAllSources: BookSourceRecord[]
+  existingAllSources: BookSourceRecord[],
+  getLatestSources?: () => BookSourceRecord[]
 ): Promise<SubscriptionSyncResult> {
   const { urls } = buildVeneraFetchCandidates(sub.url);
   const { text, resolvedUrl } = await fetchTextWithMirrors(urls, 14_000);
+  const protectedGroups = resolveProtectedOwnerGroups(sub);
 
   // Build map of existing Venera envelopes by key so login tokens & settings are always preserved!
   const existingVeneraByKey = new Map<string, BookSourceRecord>();
@@ -264,11 +287,15 @@ export async function fetchSubscriptionUpdate(
     }
 
     // For partial failures on Venera repos, only remove sources if all succeeded so we don't drop a good source on transient blip
-    const merged = mergeRefreshedGroupSources(existingAllSources, fetchedRecords, sub.groupName);
+    const latestSources = getLatestSources ? getLatestSources() : existingAllSources;
+    const merged = mergeRefreshedGroupSources(latestSources, fetchedRecords, sub.groupName, {
+      skipIfOwnedByGroups: protectedGroups,
+    });
     return {
       toUpsert: merged.toUpsert,
       toRemoveIds: failedNames.length === 0 ? merged.toRemoveIds : [],
-      syncedCount: fetchedRecords.length,
+      syncedCount: merged.toUpsert.length,
+      skippedDuplicateCount: merged.skippedDuplicateCount,
       failedNames,
     };
   }
@@ -285,6 +312,7 @@ export async function fetchSubscriptionUpdate(
       toUpsert: [rec],
       toRemoveIds: [],
       syncedCount: 1,
+      skippedDuplicateCount: 0,
       failedNames: [],
     };
   }
@@ -295,11 +323,15 @@ export async function fetchSubscriptionUpdate(
     throw new Error('订阅链接未返回有效的 Legado 3.0 书源 JSON');
   }
 
-  const merged = mergeRefreshedGroupSources(existingAllSources, parsed, sub.groupName);
+  const latestSources = getLatestSources ? getLatestSources() : existingAllSources;
+  const merged = mergeRefreshedGroupSources(latestSources, parsed, sub.groupName, {
+    skipIfOwnedByGroups: protectedGroups,
+  });
   return {
     toUpsert: merged.toUpsert,
     toRemoveIds: merged.toRemoveIds,
-    syncedCount: parsed.length,
+    syncedCount: merged.toUpsert.length,
+    skippedDuplicateCount: merged.skippedDuplicateCount,
     failedNames: [],
   };
 }

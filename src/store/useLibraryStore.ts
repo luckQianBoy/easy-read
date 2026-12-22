@@ -100,7 +100,13 @@ interface LibraryStore {
   removeSubscription: (id: string) => Promise<void>;
   syncSubscription: (
     id: string
-  ) => Promise<{ ok: boolean; count: number; failedNames: string[]; error?: string }>;
+  ) => Promise<{
+    ok: boolean;
+    count: number;
+    skippedDuplicateCount: number;
+    failedNames: string[];
+    error?: string;
+  }>;
   syncDueSubscriptions: (
     forceAll?: boolean
   ) => Promise<{ updatedCount: number; failedCount: number }>;
@@ -262,8 +268,18 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
 
   importBookSources: async (incoming) => {
     await upsertBookSourcesBatch(incoming);
-    const sources = await listBookSources();
-    set({ sources });
+    const [sources, loadedSubscriptions] = await Promise.all([
+      listBookSources(),
+      listSourceSubscriptions(),
+    ]);
+    const plan = reconcileSubscriptionsWithSources(sources, loadedSubscriptions);
+    if (plan.toDeleteIds.length > 0 || plan.toUpdate.length > 0) {
+      await Promise.all([
+        ...plan.toDeleteIds.map((subId) => deleteSourceSubscription(subId)),
+        ...plan.toUpdate.map((sub) => upsertSourceSubscription(sub)),
+      ]);
+    }
+    set({ sources, subscriptions: plan.keptSubscriptions });
     return incoming.length;
   },
 
@@ -376,10 +392,22 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   syncSubscription: async (id) => {
     const target = get().subscriptions.find((s) => s.id === id);
     if (!target) {
-      return { ok: false, count: 0, failedNames: [], error: '订阅不存在' };
+      return {
+        ok: false,
+        count: 0,
+        skippedDuplicateCount: 0,
+        failedNames: [],
+        error: '订阅不存在',
+      };
     }
     if (get().syncingSubscriptionIds.includes(id)) {
-      return { ok: false, count: 0, failedNames: [], error: '正在同步中' };
+      return {
+        ok: false,
+        count: 0,
+        skippedDuplicateCount: 0,
+        failedNames: [],
+        error: '正在同步中',
+      };
     }
 
     set((s) => ({
@@ -387,7 +415,7 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     }));
 
     try {
-      const result = await fetchSubscriptionUpdate(target, get().sources);
+      const result = await fetchSubscriptionUpdate(target, get().sources, () => get().sources);
       await applySubscriptionBookSourceDiff(result.toUpsert, result.toRemoveIds);
       const updatedSub: SourceSubscription = {
         ...target,
@@ -405,14 +433,27 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
             : null,
       };
       await upsertSourceSubscription(updatedSub);
-      const [sources, subscriptions] = await Promise.all([
+      const [sources, loadedSubscriptions] = await Promise.all([
         listBookSources(),
         listSourceSubscriptions(),
       ]);
+      // Reconcile every subscription's real local group count & auto-clean any group completely absorbed by another feed
+      const plan = reconcileSubscriptionsWithSources(sources, loadedSubscriptions);
+      if (plan.toDeleteIds.length > 0 || plan.toUpdate.length > 0) {
+        await Promise.all([
+          ...plan.toDeleteIds.map((subId) => deleteSourceSubscription(subId)),
+          ...plan.toUpdate.map((sub) => upsertSourceSubscription(sub)),
+        ]);
+      }
+      const subscriptions = plan.keptSubscriptions;
+      const realGroupCount = sources.filter(
+        (s) => (s.groupName?.trim() || '默认分组') === (target.groupName?.trim() || '默认分组')
+      ).length;
       set({ sources, subscriptions });
       return {
         ok: true,
-        count: result.syncedCount,
+        count: realGroupCount || result.syncedCount,
+        skippedDuplicateCount: result.skippedDuplicateCount,
         failedNames: result.failedNames,
       };
     } catch (err) {
@@ -424,7 +465,13 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
       await upsertSourceSubscription(failedSub);
       const subscriptions = await listSourceSubscriptions();
       set({ subscriptions });
-      return { ok: false, count: 0, failedNames: [], error: errMsg };
+      return {
+        ok: false,
+        count: 0,
+        skippedDuplicateCount: 0,
+        failedNames: [],
+        error: errMsg,
+      };
     } finally {
       set((s) => ({
         syncingSubscriptionIds: s.syncingSubscriptionIds.filter((sid) => sid !== id),
@@ -439,21 +486,30 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     if (targets.length === 0) {
       return { updatedCount: 0, failedCount: 0 };
     }
+    // Always sync CN-direct Venera ahead of Official Venera so official repo skips overlapping CN-direct sources cleanly
+    const deferredOfficial = targets.filter((sub) => sub.id === 'sub_builtin_venera_official');
+    const primaryTargets = targets.filter((sub) => sub.id !== 'sub_builtin_venera_official');
+
     let updatedCount = 0;
     let failedCount = 0;
-    let cursor = 0;
 
-    const worker = async () => {
-      while (cursor < targets.length) {
-        const sub = targets[cursor++];
-        const res = await get().syncSubscription(sub.id);
-        if (res.ok) updatedCount += 1;
-        else failedCount += 1;
-      }
+    const runBatch = async (batch: SourceSubscription[]) => {
+      if (batch.length === 0) return;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < batch.length) {
+          const sub = batch[cursor++];
+          const res = await get().syncSubscription(sub.id);
+          if (res.ok) updatedCount += 1;
+          else failedCount += 1;
+        }
+      };
+      const workers = Array.from({ length: Math.min(2, batch.length) }, () => worker());
+      await Promise.all(workers);
     };
 
-    const workers = Array.from({ length: Math.min(2, targets.length) }, () => worker());
-    await Promise.all(workers);
+    await runBatch(primaryTargets);
+    await runBatch(deferredOfficial);
     return { updatedCount, failedCount };
   },
 

@@ -255,10 +255,11 @@ describe('Venera URL normalization, index parser, and ComicSource execution', ()
 });
 
 describe('Source subscriptions & group refresh merge', () => {
-  it('provides 2 built-in novel and 2 built-in comic periodic subscriptions', () => {
+  it('provides 1 built-in novel (extended full) and 2 built-in comic periodic subscriptions', () => {
     const novels = BUILTIN_SUBSCRIPTION_PRESETS.filter((p) => p.bookType === 'novel');
     const comics = BUILTIN_SUBSCRIPTION_PRESETS.filter((p) => p.bookType === 'comic');
-    expect(novels).toHaveLength(2);
+    expect(novels).toHaveLength(1);
+    expect(novels[0].id).toBe('sub_builtin_tickmao_ext');
     expect(comics).toHaveLength(2);
   });
 
@@ -349,6 +350,7 @@ describe('Source subscriptions & group refresh merge', () => {
 
     const diff = mergeRefreshedGroupSources(existing, incoming, 'G1');
     expect(diff.toRemoveIds).toEqual(['s_old']);
+    expect(diff.skippedDuplicateCount).toBe(0);
     const s1 = diff.toUpsert.find((x) => x.id === 's1');
     const s2 = diff.toUpsert.find((x) => x.id === 's2');
     const sNew = diff.toUpsert.find((x) => x.id === 's_new');
@@ -357,5 +359,51 @@ describe('Source subscriptions & group refresh merge', () => {
     expect(s2?.enabled).toBe(false); // user manually disabled a working source -> preserved!
     expect(s2?.latencyMs).toBe(120);
     expect(sNew?.enabled).toBe(true);
+  });
+
+  it('skips overwriting sources owned by protected higher-priority groups (e.g. CN-direct Venera)', () => {
+    const existing = [
+      {
+        id: 'venera_copy_manga',
+        name: '拷贝漫画（直连修复）',
+        url: 'https://cn.example/copy_manga.js',
+        groupName: 'Venera 中文漫画源（直连修复）',
+        bookType: 'comic' as const,
+        enabled: true,
+        latencyMs: 90,
+        ruleSummary: 'Venera JS · v1.4.3',
+        rawJson: '{"ver":"cn"}',
+        updatedAt: 10,
+      },
+    ];
+    const incomingOfficial = [
+      {
+        ...existing[0],
+        name: '拷贝漫画（官方）',
+        url: 'https://official.example/copy_manga.js',
+        groupName: 'Venera 官方漫画源',
+        rawJson: '{"ver":"official"}',
+        updatedAt: 20,
+      },
+      {
+        id: 'venera_jm',
+        name: '禁漫天堂',
+        url: 'https://official.example/jm.js',
+        groupName: 'Venera 官方漫画源',
+        bookType: 'comic' as const,
+        enabled: true,
+        latencyMs: null,
+        ruleSummary: 'Venera JS · v1.4.0',
+        rawJson: '{"ver":"jm"}',
+        updatedAt: 20,
+      },
+    ];
+
+    const diff = mergeRefreshedGroupSources(existing, incomingOfficial, 'Venera 官方漫画源', {
+      skipIfOwnedByGroups: new Set(['Venera 中文漫画源（直连修复）']),
+    });
+    expect(diff.skippedDuplicateCount).toBe(1);
+    expect(diff.toUpsert.map((x) => x.id)).toEqual(['venera_jm']);
+    expect(diff.toRemoveIds).toEqual([]);
   });
 });

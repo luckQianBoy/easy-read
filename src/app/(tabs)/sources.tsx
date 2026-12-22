@@ -41,7 +41,6 @@ import {
   createSubscriptionFromPreset,
   formatRelativeSyncTime,
   NOVEL_TICKMAO_EXTENDED_URL,
-  NOVEL_TICKMAO_FULL_URL,
   stableSubscriptionId,
   SUBSCRIPTION_INTERVAL_OPTIONS,
 } from '@/engine/sourceSubscription';
@@ -188,6 +187,14 @@ export default function SourcesScreen() {
     }
     return Array.from(map.values()).sort((a, b) => b.latestUpdatedAt - a.latestUpdatedAt);
   }, [sources]);
+
+  const groupCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const g of groups) {
+      map.set(g.name, g.items.length);
+    }
+    return map;
+  }, [groups]);
 
   const totalEnabled = useMemo(
     () => sources.reduce((acc, s) => acc + (s.enabled ? 1 : 0), 0),
@@ -409,9 +416,13 @@ export default function SourcesScreen() {
     const res = await syncSubscription(sub.id);
     if (res.ok) {
       setExpandedGroups((prev) => ({ ...prev, [sub.groupName]: true }));
+      const skipNote =
+        res.skippedDuplicateCount > 0
+          ? `（另有 ${res.skippedDuplicateCount} 条与中文直连重复，已保留直连修复版）`
+          : '';
       Alert.alert(
         '订阅并同步成功',
-        `已订阅「${sub.name}」并同步 ${res.count} 条书源，后续将按周期自动更新。`
+        `已订阅「${sub.name}」并同步 ${res.count} 条书源${skipNote}，后续将按周期自动更新。`
       );
     } else {
       Alert.alert('订阅已保存，但本次同步失败', res.error || '请检查网络后点击「立即更新」重试。');
@@ -421,7 +432,11 @@ export default function SourcesScreen() {
   const handleSyncOneSubscription = async (sub: SourceSubscription) => {
     const res = await syncSubscription(sub.id);
     if (res.ok) {
-      Alert.alert('订阅已更新', `「${sub.name}」已同步最新 ${res.count} 条书源。`);
+      const skipNote =
+        res.skippedDuplicateCount > 0
+          ? `（另有 ${res.skippedDuplicateCount} 条已保留「中文直连修复」版本，未覆盖）`
+          : '';
+      Alert.alert('订阅已更新', `「${sub.name}」已同步最新 ${res.count} 条书源${skipNote}。`);
     } else {
       Alert.alert('更新失败', res.error || '无法拉取订阅链接，请稍后再试。');
     }
@@ -1356,25 +1371,13 @@ export default function SourcesScreen() {
               <Pressable
                 onPress={() => {
                   Keyboard.dismiss();
-                  setInputText(NOVEL_TICKMAO_FULL_URL);
-                  setImportGroupInput('Tickmao 精选小说源');
-                }}
-                style={[styles.veneraQuickBtn, { backgroundColor: inputBg }]}>
-                <Ionicons name="book-outline" size={14} color="#007AFF" />
-                <Text style={[styles.veneraQuickBtnText, { color: '#007AFF' }]} numberOfLines={1}>
-                  小说推荐 1：Tickmao 精选校验源（387条 · 定期淘汰死源）
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  Keyboard.dismiss();
                   setInputText(NOVEL_TICKMAO_EXTENDED_URL);
                   setImportGroupInput('Tickmao 扩充小说源');
                 }}
                 style={[styles.veneraQuickBtn, { backgroundColor: inputBg }]}>
-                <Ionicons name="library-outline" size={14} color="#0284C7" />
-                <Text style={[styles.veneraQuickBtnText, { color: '#0284C7' }]} numberOfLines={1}>
-                  小说推荐 2：Tickmao 扩充小说源（991条 · 冷门补全）
+                <Ionicons name="library-outline" size={14} color="#007AFF" />
+                <Text style={[styles.veneraQuickBtnText, { color: '#007AFF' }]} numberOfLines={1}>
+                  小说推荐：Tickmao 扩充小说源（约 1044 条 · 最全定期校验）
                 </Text>
               </Pressable>
               <Pressable
@@ -1858,6 +1861,10 @@ export default function SourcesScreen() {
               ) : (
                 subscriptions.map((sub) => {
                   const isSyncing = syncingSubscriptionIds.includes(sub.id);
+                  const liveGroupCount =
+                    groupCountMap.get(sub.groupName?.trim() || '默认分组') ?? 0;
+                  const displayCount =
+                    sub.lastSyncedAt > 0 ? liveGroupCount : sub.lastSourceCount;
                   return (
                     <View
                       key={sub.id}
@@ -1897,7 +1904,7 @@ export default function SourcesScreen() {
                         />
                       </View>
                       <Text style={{ fontSize: 11, color: subTextColor, marginBottom: 6 }} numberOfLines={1}>
-                        {formatRelativeSyncTime(sub.lastSyncedAt)} · {sub.lastSourceCount} 条
+                        {formatRelativeSyncTime(sub.lastSyncedAt)} · 本组 {displayCount} 条
                         {sub.kind === 'venera_index'
                           ? sub.selectedKeys.length > 0
                             ? `（部分 ${sub.selectedKeys.length} 个）`
@@ -1981,9 +1988,9 @@ export default function SourcesScreen() {
                 })
               )}
 
-              {/* Built-in Recommended Periodic Subscriptions (2 Novel + 2 Comic) */}
+              {/* Built-in Recommended Periodic Subscriptions (1 Novel + 2 Comic) */}
               <Text style={[styles.subSectionLabel, { color: subTextColor, marginTop: 6 }]}>
-                内置推荐定期更新源（2 小说 + 2 漫画）
+                内置推荐定期更新源（1 小说 + 2 漫画）
               </Text>
               {BUILTIN_SUBSCRIPTION_PRESETS.map((preset) => {
                 const alreadySub = subscriptions.find(

@@ -844,7 +844,7 @@ export default function DiscoverScreen() {
     if (!switched) {
       Alert.alert(
         '未找到更多可用发现源',
-        '建议先在「书源」页点「检测」筛掉失效源，或启用「Tickmao 精选小说源」/「Venera 中文直连漫画源」。'
+        '建议先在「书源」页点「检测」筛掉失效源，或启用「Tickmao 扩充小说源」/「Venera 中文直连漫画源」。'
       );
     }
   };
