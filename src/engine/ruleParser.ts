@@ -49,13 +49,39 @@ export function createEvalContext(
 
 /**
  * Converts HTML chapter content into clean paragraph-separated plain text.
+ * - Preserves intentional `<br>` / `<p>` / `<div>` paragraph breaks while collapsing
+ *   accidental HTML source-code line wraps inside `<p>` tags (which otherwise split a
+ *   Chinese word across two paragraphs).
+ * - Recovers paragraph breaks when plain text or a single `<div>` uses repeated
+ *   full-width spaces (`\u3000\u3000`) or 4+ ASCII spaces instead of newlines.
  */
 export function htmlToReadableText(html: string): string {
-  return html
+  if (!html) return '';
+
+  let text = html
     .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '');
+
+  const brCount = (text.match(/<br\s*\/?>/gi) ?? []).length;
+  const pCount = (text.match(/<\/?p(?:\s[^>]*)?>/gi) ?? []).length;
+  const blockCloseCount = (text.match(/<\/(?:div|li|h[1-6]|tr)>/gi) ?? []).length;
+  const hasStructuredHtmlBreaks = brCount >= 1 || pCount >= 2 || blockCloseCount >= 2;
+
+  if (hasStructuredHtmlBreaks) {
+    // In structured HTML, raw source newlines inside a `<p>` are soft wraps, not paragraphs.
+    // Join CJK characters directly across raw source wraps so words never gain stray spaces.
+    text = text
+      .replace(
+        /([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])[ \t]*\r?\n[ \t]*([\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])/g,
+        '$1$2'
+      )
+      .replace(/\r?\n+/g, ' ');
+  }
+
+  text = text
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(?:p|div|li|h[1-6]|tr)>/gi, '\n\n')
+    .replace(/<(?:p|div|li|h[1-6]|tr)(?:\s[^>]*)?>/gi, '\n\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&emsp;/gi, '\u3000')
@@ -67,6 +93,12 @@ export function htmlToReadableText(html: string): string {
     .replace(/&amp;/gi, '&')
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\r\n?/g, '\n');
+
+  // Recover paragraph boundaries for space-indented walls of text (e.g. `……。\u3000\u3000下一段`)
+  text = text.replace(/(\S)(?:\u3000{2,}| {4,})(?=\S)/g, '$1\n\n');
+
+  return text
     .split(/\n+/)
     .map((line) => line.replace(/^[\s\u3000]+|[\s\u3000]+$/g, ''))
     .filter(Boolean)

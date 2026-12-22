@@ -111,7 +111,7 @@ export function escapeSsmlXml(text: string): string {
 }
 
 export function formatProsodyRate(rate: number): string {
-  const clamped = Math.max(0.5, Math.min(2.0, rate));
+  const clamped = Math.max(0.5, Math.min(2.5, rate));
   const pct = Math.round((clamped - 1.0) * 100);
   return `${pct >= 0 ? '+' : ''}${pct}%`;
 }

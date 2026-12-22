@@ -51,7 +51,7 @@ function hashString(input: string): string {
 }
 
 function makeClipKey(req: EdgeSynthRequest): string {
-  return hashString(`${req.voice}|${req.rate.toFixed(1)}|${req.text}`);
+  return hashString(`${req.voice}|${req.rate.toFixed(2)}|${req.text}`);
 }
 
 export function toEdgeFullVoiceName(shortVoiceId: string): string {

@@ -105,7 +105,7 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   },
 
   setTtsRate: (ttsRate) => {
-    const clamped = Math.min(2.0, Math.max(0.6, Number(ttsRate.toFixed(1))));
+    const clamped = Math.min(2.5, Math.max(0.6, Number((Math.round(ttsRate / 0.05) * 0.05).toFixed(2))));
     set({ ttsRate: clamped });
     void saveReaderSettings(extractSettings(get()));
   },

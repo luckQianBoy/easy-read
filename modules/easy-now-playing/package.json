@@ -1,0 +1,7 @@
+{
+  "name": "easy-now-playing",
+  "version": "1.0.0",
+  "description": "Native iOS Lock Screen & Dynamic Island whole-chapter Now Playing controller for EasyRead",
+  "main": "index.ts",
+  "private": true
+}

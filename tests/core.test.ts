@@ -14,6 +14,13 @@ import { buildEdgeTtsWsUrl, generateSecMsGecV2 } from '../src/engine/edgeTtsDrm'
 import { decodeResponseBuffer } from '../src/engine/httpClient';
 import { runSimpleLegadoJs } from '../src/engine/jsRunner';
 import { decodeGbkBytes } from '../src/utils/gbkDecoder';
+import {
+  buildChapterTtsTimeline,
+  computeChapterElapsedSeconds,
+  findSegmentIndexAtChapterTime,
+  pickLockScreenLyricAtProgress,
+  splitLockScreenLyricLines,
+} from '../src/utils/lockScreenLyrics';
 import { getSplashPeriod } from '../src/utils/splashTime';
 import {
   computeVerticalOverscroll,
@@ -21,10 +28,16 @@ import {
 } from '../src/utils/verticalOverscroll';
 import { parseLegadoSourceJson } from '../src/engine/legadoImporter';
 import { purifyChapterContent } from '../src/engine/purifier';
+import { htmlToReadableText } from '../src/engine/ruleParser';
 import {
+  buildChapterTtsSegments,
   buildPageTtsSegments,
+  findFirstSegmentIndexForPage,
+  findFirstSegmentIndexForParagraph,
+  findPageIndexForSegment,
   getPageSpeechText,
   paginateChapter,
+  resolveHighlightForPage,
 } from '../src/parsers/paginator';
 import {
   extractBookTitleFromFilename,
@@ -180,6 +193,94 @@ describe('Paginator', () => {
       expect(slice).toBe(seg.text);
     }
   });
+
+  it('keeps cross-page sentences intact in chapter-level TTS and resolves exact page/scroll highlights', () => {
+    const content = [
+      '像菩萨低眉又像精怪撩拨。',
+      '她鬼使神差，仰头便吻了上去。',
+      '因此，严格来算，两次接吻都是戚林漪主动的。',
+      '此刻两人第二次缠吻在一起，节奏比前一次更和缓，但也显得更加缱绻，戚林漪耳边全是低沉平稳的呼吸声。',
+    ].join('\n\n');
+
+    // Reproduce the exact screenshot line wrap ("...戚林漪主" at bottom of page 0, "动的。" at top of page 1)
+    const pages = paginateChapter('第十二章 缠吻', content, {
+      width: 340,
+      height: 212,
+      fontSize: 20,
+      lineHeight: 1.8,
+      horizontalPadding: 20,
+      measuredParagraphs: [
+        ['\u3000\u3000像菩萨低眉又像精怪撩拨。'],
+        ['\u3000\u3000她鬼使神差，仰头便吻了上去。'],
+        ['\u3000\u3000因此，严格来算，两次接吻都是戚林漪主', '动的。'],
+        [
+          '\u3000\u3000此刻两人第二次缠吻在一起，节奏比前一',
+          '次更和缓，但也显得更加缱绻，戚林漪耳边全',
+          '是低沉平稳的呼吸声。',
+        ],
+      ],
+    });
+
+    const splitBlock = pages.flatMap((p) => p.blocks).find((b) => b.paraIndex === 2 && b.isSplitEnd);
+    expect(splitBlock).toBeDefined();
+
+    const segments = buildChapterTtsSegments('第十二章 缠吻', content);
+    const targetSeg = segments.find((s) => s.paraIndex === 2);
+    expect(targetSeg).toBeDefined();
+    // Never splits "主动的" across page boundary!
+    expect(targetSeg!.text).toBe('因此，严格来算，两次接吻都是戚林漪主动的。');
+    expect(targetSeg!.paraStartOffset).toBe(0);
+    expect(targetSeg!.paraEndOffset).toBe('因此，严格来算，两次接吻都是戚林漪主动的。'.length);
+
+    // Every page holding a piece of paragraph 2 gets exact non-overlapping highlight bounds
+    const matchingPages = pages.filter((p) => p.blocks.some((b) => b.paraIndex === 2));
+    expect(matchingPages.length).toBeGreaterThanOrEqual(2);
+    const reconstructed = matchingPages
+      .map((p) => {
+        const hl = resolveHighlightForPage(targetSeg!, p);
+        expect(hl).not.toBeNull();
+        expect(hl!.paraIndex).toBe(2);
+        return p.blocks[hl!.blockIndex].text.slice(hl!.startOffset, hl!.endOffset);
+      })
+      .join('');
+    expect(reconstructed).toBe('因此，严格来算，两次接吻都是戚林漪主动的。');
+
+    // Page/paragraph jump helpers map deterministically
+    const pageForTarget = findPageIndexForSegment(pages, targetSeg!);
+    expect(pageForTarget).toBeGreaterThanOrEqual(0);
+    expect(findFirstSegmentIndexForParagraph(segments, 2)).toBe(segments.indexOf(targetSeg!));
+    const segIdxPage1 = findFirstSegmentIndexForPage(pages, segments, 1);
+    expect(segIdxPage1).toBeGreaterThan(0);
+  });
+
+  it('groups long multi-sentence paragraphs into smooth semantic TTS chunks without tiny orphan tails', () => {
+    const longPara =
+      '“你真的打算今夜动身？”林澈握紧剑柄，目光穿过重重雨幕望向城楼。“再不走就来不及了。”苏晚将密信收入袖中，声音却出奇地平静。雨点打在青石板上发出细密声响，远处隐约传来更夫的梆子声，三更已过，整座长安城仿佛都沉入了一场深不见底的梦境。他沉默片刻，终究还是点了点头。';
+    const segments = buildChapterTtsSegments('', longPara);
+    expect(segments.length).toBe(2);
+    expect(segments.every((s) => s.text.length >= 25 && s.text.length <= 118)).toBe(true);
+    expect(segments.map((s) => s.text).join('')).toBe(longPara);
+    for (const seg of segments) {
+      expect(longPara.slice(seg.paraStartOffset, seg.paraEndOffset)).toBe(seg.text);
+    }
+  });
+
+  it('repairs HTML source line-wraps inside <p> tags and recovers space-indented paragraphs', () => {
+    const wrappedHtml =
+      '<p>因此，严格来算，两次接吻都是戚林漪主\n动的。</p><p>此刻两人第二次缠吻在一起。</p>';
+    expect(htmlToReadableText(wrappedHtml)).toBe(
+      '因此，严格来算，两次接吻都是戚林漪主动的。\n\n此刻两人第二次缠吻在一起。'
+    );
+
+    const biqugeHtml = '<div id="content">第一段结束。<br/>\n<br/>第二段开始。</div>';
+    expect(htmlToReadableText(biqugeHtml)).toBe('第一段结束。\n\n第二段开始。');
+
+    const singleDivNewlines = '<div id="content">\n第一段\n第二段\n第三段\n</div>';
+    expect(htmlToReadableText(singleDivNewlines)).toBe('第一段\n\n第二段\n\n第三段');
+
+    const spaceGlued = '第一段话结束。\u3000\u3000第二段话开始。    第三段话结尾。';
+    expect(htmlToReadableText(spaceGlued)).toBe('第一段话结束。\n\n第二段话开始。\n\n第三段话结尾。');
+  });
 });
 
 describe('Chapter cache ordering', () => {
@@ -249,6 +350,8 @@ describe('Azure TTS SSML builder', () => {
   it('falls back to supported style and sanitizes region endpoint', () => {
     expect(resolveSupportedStyle('zh-CN-liaoning-XiaobeiNeural', 'narration-relaxed')).toBe('general');
     expect(formatProsodyRate(0.8)).toBe('-20%');
+    expect(formatProsodyRate(2.5)).toBe('+150%');
+    expect(formatProsodyRate(1.15)).toBe('+15%');
     expect(buildAzureTtsEndpoint(' EastAsia ')).toBe(
       'https://eastasia.tts.speech.microsoft.com/cognitiveservices/v1'
     );
@@ -389,5 +492,40 @@ describe('Legado JS sandbox isolation', () => {
     expect(new URL('/reader/online_test', 'https://example.com').pathname).toBe(
       '/reader/online_test'
     );
+  });
+});
+
+describe('Lock Screen & Dynamic Island live lyrics helper', () => {
+  it('splits multi-sentence TTS segments into readable lines and tracks audio progress by char weight', () => {
+    const shortSeg = '因此，严格来算，两次接吻都是戚林漪主动的。';
+    expect(splitLockScreenLyricLines(shortSeg)).toEqual([shortSeg]);
+
+    const multiSeg =
+      '“退后！”白衣剑修眸色骤冷，指尖在剑脊轻轻一弹。刹那间，清越剑鸣响彻云海，三千道青色剑气自虚空倒垂而下！';
+    const lines = splitLockScreenLyricLines(multiSeg);
+    expect(lines.length).toBeGreaterThanOrEqual(2);
+    expect(lines.join('')).toBe(multiSeg);
+    expect(pickLockScreenLyricAtProgress(lines, 0)).toBe(lines[0]);
+    expect(pickLockScreenLyricAtProgress(lines, 0.99)).toBe(lines[lines.length - 1]);
+  });
+
+  it('builds a monotonic whole-chapter timeline and maps Lock Screen seek positions back to segments', () => {
+    const segs = [
+      { text: '第一章 序幕' },
+      { text: '像菩萨低眉又像精怪撩拨。' },
+      { text: '因此，严格来算，两次接吻都是戚林漪主动的。' },
+      { text: '此刻两人第二次缠吻在一起，节奏比前一次更和缓，但也显得更加缱绻，戚林漪耳边全是低沉平稳的呼吸声。' },
+    ];
+    const timeline1x = buildChapterTtsTimeline(segs, 1.0);
+    const timeline2x = buildChapterTtsTimeline(segs, 2.0);
+    expect(timeline1x.segStarts).toHaveLength(4);
+    expect(timeline1x.totalSeconds).toBeGreaterThan(timeline2x.totalSeconds);
+    expect(computeChapterElapsedSeconds(timeline1x, 0, 0)).toBe(0);
+    expect(computeChapterElapsedSeconds(timeline1x, 3, 1)).toBeCloseTo(timeline1x.totalSeconds, 1);
+
+    // Seeking to start, middle, and end maps cleanly to exact segments
+    expect(findSegmentIndexAtChapterTime(timeline1x, 0)).toBe(0);
+    expect(findSegmentIndexAtChapterTime(timeline1x, timeline1x.segStarts[2] + 0.5)).toBe(2);
+    expect(findSegmentIndexAtChapterTime(timeline1x, timeline1x.totalSeconds - 0.1)).toBe(3);
   });
 });

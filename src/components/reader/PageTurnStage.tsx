@@ -51,6 +51,7 @@ export interface PageTurnStageProps {
   onNextChapter: () => void;
   onPrevChapter: () => void;
   onToggleHud: () => void;
+  onVisibleParagraphChange?: (paraIndex: number) => void;
 }
 
 function getPaperBackColor(theme: ReaderThemeConfig): string {
@@ -176,10 +177,12 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     onPrevChapter,
     onNextChapter,
     onToggleHud,
+    onVisibleParagraphChange,
   } = props;
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const paraYRef = useRef<Record<number, number>>({});
+  const lastReportedParaRef = useRef(-1);
   const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
 
   const { pullState, onScrollBeginDrag, onScroll, onScrollEndDrag } =
@@ -194,8 +197,10 @@ function VerticalScrollStage(props: PageTurnStageProps) {
 
   useEffect(() => {
     paraYRef.current = {};
+    lastReportedParaRef.current = 0;
+    onVisibleParagraphChange?.(0);
     scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [chapterResetKey]);
+  }, [chapterResetKey, onVisibleParagraphChange]);
 
   const paragraphs = fullText
     .split(/\n+/)
@@ -204,7 +209,20 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   const linePx = Math.round(fontSize * lineHeight);
 
   const activeMatch = (() => {
-    if (!ttsHighlight || ttsHighlight.isTitle || !ttsHighlight.text) return null;
+    if (!ttsHighlight || ttsHighlight.isTitle) return null;
+    if (
+      typeof ttsHighlight.paraIndex === 'number' &&
+      ttsHighlight.paraIndex >= 0 &&
+      ttsHighlight.paraIndex < paragraphs.length
+    ) {
+      const para = paragraphs[ttsHighlight.paraIndex];
+      const start = Math.max(0, Math.min(ttsHighlight.paraStartOffset ?? 0, para.length));
+      const end = Math.max(start, Math.min(ttsHighlight.paraEndOffset ?? para.length, para.length));
+      if (end > start) {
+        return { paraIdx: ttsHighlight.paraIndex, start, end };
+      }
+    }
+    if (!ttsHighlight.text) return null;
     for (let i = 0; i < paragraphs.length; i++) {
       const idx = paragraphs[i].indexOf(ttsHighlight.text);
       if (idx >= 0) {
@@ -277,7 +295,26 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         alwaysBounceVertical
         scrollEventThrottle={16}
         onScrollBeginDrag={onScrollBeginDrag}
-        onScroll={onScroll}
+        onScroll={(e) => {
+          onScroll(e);
+          if (!onVisibleParagraphChange || paragraphs.length === 0) return;
+          const offsetY = Math.max(0, e.nativeEvent.contentOffset.y);
+          let bestIdx = 0;
+          for (let i = 0; i < paragraphs.length; i++) {
+            const y = paraYRef.current[i];
+            if (typeof y === 'number') {
+              if (y >= offsetY - 12) {
+                bestIdx = i;
+                break;
+              }
+              bestIdx = i;
+            }
+          }
+          if (bestIdx !== lastReportedParaRef.current) {
+            lastReportedParaRef.current = bestIdx;
+            onVisibleParagraphChange(bestIdx);
+          }
+        }}
         onScrollEndDrag={onScrollEndDrag}
         showsVerticalScrollIndicator={false}>
       <Pressable onPress={onToggleHud}>

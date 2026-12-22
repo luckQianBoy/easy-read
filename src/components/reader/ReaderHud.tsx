@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { TtsSpeedSlider } from '@/components/reader/TtsSpeedSlider';
 import {
   PAGE_TURN_MODES,
   READER_THEME_LIST,
@@ -95,7 +96,7 @@ export interface ReaderHudProps {
   onSelectComicReadMode: (mode: ComicReadMode) => void;
   onToggleTtsPlayPause: () => void;
   onStopTts: () => void;
-  onCycleTtsRate: () => void;
+  onChangeTtsRate: (nextRate: number) => void;
   onSelectTtsEngine: (engine: TtsEngineId) => void;
   onSelectSystemVoice: (voiceId: string) => void;
   onSelectEdgeVoice: (voiceId: string) => void;
@@ -164,7 +165,7 @@ export function ReaderHud(props: ReaderHudProps) {
     onSelectComicReadMode,
     onToggleTtsPlayPause,
     onStopTts,
-    onCycleTtsRate,
+    onChangeTtsRate,
     onSelectTtsEngine,
     onSelectSystemVoice,
     onSelectEdgeVoice,
@@ -839,13 +840,6 @@ export function ReaderHud(props: ReaderHudProps) {
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
                 <Pressable
-                  onPress={onCycleTtsRate}
-                  style={[styles.ttsRateBtn, { borderColor: theme.border }]}>
-                  <Text style={{ color: theme.text, fontSize: 12, fontWeight: '600' }}>
-                    {ttsRate.toFixed(1)}x
-                  </Text>
-                </Pressable>
-                <Pressable
                   onPress={onToggleTtsPlayPause}
                   style={[styles.ttsPlayBtn, { backgroundColor: theme.accent }]}>
                   <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
@@ -865,6 +859,13 @@ export function ReaderHud(props: ReaderHudProps) {
                 )}
               </View>
             </View>
+
+            {/* Scheme A: Tactile Speed Slider + Steppers + Quick Preset Pills */}
+            <TtsSpeedSlider
+              rate={ttsRate}
+              theme={theme}
+              onCommitRate={onChangeTtsRate}
+            />
 
             {/* Engine Switcher Row */}
             <View style={styles.ttsEngineRow}>

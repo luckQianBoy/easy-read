@@ -37,7 +37,7 @@ function hashString(input: string): string {
 
 function makeClipKey(req: AzureSynthRequest): string {
   return hashString(
-    `${req.region.trim().toLowerCase()}|${req.voice}|${req.style}|${req.rate.toFixed(1)}|${req.text}`
+    `${req.region.trim().toLowerCase()}|${req.voice}|${req.style}|${req.rate.toFixed(2)}|${req.text}`
   );
 }
 
