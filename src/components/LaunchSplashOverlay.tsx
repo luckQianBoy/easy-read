@@ -19,6 +19,7 @@ const NIGHT_SPLASH_IMAGE = require('../../assets/images/splash-dark.png');
 
 const MIN_DISPLAY_MS = 2400;
 const FADE_OUT_MS = 450;
+const NATIVE_SPLASH_FALLBACK_MS = 1500;
 
 const SCRIM_OPACITIES = [0.04, 0.14, 0.28, 0.46, 0.64, 0.8];
 
@@ -94,8 +95,8 @@ export function LaunchSplashOverlay({ ready, onFinish }: LaunchSplashOverlayProp
       )
     );
 
-    // Failsafe so the native splash is always hidden even if onLoad fires slowly.
-    const nativeFallback = setTimeout(hideNativeSplashOnce, 350);
+    // Release the native splash even if the image view never reports a display event.
+    const nativeFallback = setTimeout(hideNativeSplashOnce, NATIVE_SPLASH_FALLBACK_MS);
     return () => clearTimeout(nativeFallback);
   }, [hideNativeSplashOnce, imageScale, textOpacity, textTranslateY]);
 
@@ -141,7 +142,8 @@ export function LaunchSplashOverlay({ ready, onFinish }: LaunchSplashOverlayProp
             contentFit="cover"
             transition={0}
             style={StyleSheet.absoluteFill}
-            onLoad={hideNativeSplashOnce}
+            onDisplay={hideNativeSplashOnce}
+            onError={hideNativeSplashOnce}
           />
         </Animated.View>
 
