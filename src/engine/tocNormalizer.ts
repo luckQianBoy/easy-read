@@ -1,5 +1,3 @@
-import type { TocEntry } from '@/engine/legadoTypes';
-
 const CN_DIGIT_MAP: Record<string, number> = {
   零: 0,
   〇: 0,
@@ -21,6 +19,8 @@ const CN_UNIT_MAP: Record<string, number> = {
   千: 1000,
   万: 10000,
 };
+
+const VOLUME_MARKER = /第\s*([0-9零〇一二两三四五六七八九十百千万]+)\s*卷/;
 
 function parseChineseInt(raw: string): number | null {
   const s = raw.trim();
@@ -71,11 +71,12 @@ function parseChineseInt(raw: string): number | null {
  * e.g. `178 第 178 章`, `第1章 起点`, `第一百零二回`, `Chapter 12`, `003. 标题`.
  */
 export function extractChapterOrderNumber(title: string): number | null {
-  const clean = title.trim();
+  const clean = title.normalize('NFKC').trim();
   if (!clean) return null;
 
   // Prefer explicit `第X章/回/话/节/集` marker
-  const explicitMatch = /第\s*([0-9零〇一二两三四五六七八九十百千万]+)\s*[章回话节集卷篇]/i.exec(clean);
+  const explicitMatch = /第\s*([0-9零〇一二两三四五六七八九十百千万]+)\s*[章回话話节節集]/.exec(clean)
+    ?? /第\s*([0-9零〇一二两三四五六七八九十百千万]+)\s*[卷篇]/.exec(clean);
   if (explicitMatch) {
     const n = parseChineseInt(explicitMatch[1]);
     if (n != null && n >= 0) return n;
@@ -97,7 +98,7 @@ export function extractChapterOrderNumber(title: string): number | null {
 }
 
 function normalizeTitleForDedup(title: string): string {
-  return title.replace(/[\s\u3000·:：\-_.,，。！？!?'"]+/g, '').toLowerCase();
+  return title.normalize('NFKC').replace(/[\s\u3000·:：\-_.,，。！？!?'"]+/g, '').toLowerCase();
 }
 
 /**
@@ -110,7 +111,10 @@ function normalizeTitleForDedup(title: string): string {
  *    to the end in ascending order.
  * 4. Reverses an entire TOC when it is unambiguously listed newest-first (`187, 186, ..., 1`).
  */
-export function normalizeTocChapters(rawList: TocEntry[]): TocEntry[] {
+export function normalizeTocChapters<T extends { title: string; url: string | null }>(
+  rawList: T[],
+  latestChapter?: string
+): T[] {
   if (rawList.length <= 1) return [...rawList];
 
   // Step 1: Keep-last URL deduplication (skip if many chapters share one fallback base URL)
@@ -134,10 +138,10 @@ export function normalizeTocChapters(rawList: TocEntry[]): TocEntry[] {
     return lastIndexByUrl.get(u) === idx;
   });
 
-  if (list.length <= 2) return list;
+  if (list.length <= 1) return list;
 
   // Step 2: Drop top-preview duplicates whose normalized title reappears in the main body tail
-  const topWindow = Math.min(25, Math.floor(list.length / 2));
+  const topWindow = list.length > 2 ? Math.min(25, Math.floor(list.length / 2)) : 0;
   const tailStart = Math.max(topWindow, list.length - 40);
   const tailTitles = new Set<string>();
   for (let i = tailStart; i < list.length; i++) {
@@ -156,8 +160,6 @@ export function normalizeTocChapters(rawList: TocEntry[]): TocEntry[] {
   if (topCut > 0) {
     list = list.slice(topCut);
   }
-
-  if (list.length <= 3) return list;
 
   // Step 3: Detect an un-duplicated high-number descending "最新章节" prefix before Chapter 1..N
   // Example: [178, 177, 176, 1, 2, 3, ..., 175] -> [1, 2, 3, ..., 175, 176, 177, 178]
@@ -204,25 +206,36 @@ export function normalizeTocChapters(rawList: TocEntry[]): TocEntry[] {
     .map((c) => extractChapterOrderNumber(c.title))
     .filter((n): n is number => n != null);
 
-  if (finalNums.length >= 4) {
-    const firstNum = finalNums[0];
-    const lastNum = finalNums[finalNums.length - 1];
-    let ascPairs = 0;
-    let descPairs = 0;
-    for (let i = 1; i < finalNums.length; i++) {
-      if (finalNums[i] > finalNums[i - 1]) ascPairs++;
-      else if (finalNums[i] < finalNums[i - 1]) descPairs++;
-    }
-    if (
-      firstNum > lastNum &&
-      firstNum >= 5 &&
-      lastNum <= 5 &&
-      descPairs >= 3 &&
-      descPairs >= ascPairs * 3
-    ) {
-      list = [...list].reverse();
-    }
+  let ascPairs = 0;
+  let descPairs = 0;
+  for (let i = 1; i < finalNums.length; i++) {
+    if (finalNums[i] > finalNums[i - 1]) ascPairs++;
+    else if (finalNums[i] < finalNums[i - 1]) descPairs++;
   }
 
+  const latestTitle = latestChapter?.replace(/^\s*最新(?:章节|更新)\s*[:：]\s*/, '') ?? '';
+  const latestKey = normalizeTitleForDedup(latestTitle);
+  if (
+    latestKey && ascPairs === 0 &&
+    normalizeTitleForDedup(list[0].title) === latestKey &&
+    !list.slice(1).some(({ title }) => normalizeTitleForDedup(title) === latestKey)
+  ) {
+    return list.reverse();
+  }
+
+  const firstNum = finalNums[0];
+  const lastNum = finalNums[finalNums.length - 1];
+  const regularlyDescending = ascPairs === 0 && descPairs > 0 &&
+    (finalNums.length === list.length || descPairs >= 3);
+  const descendingWithExceptions = firstNum > lastNum && firstNum >= 5 && lastNum <= 5 &&
+    descPairs >= 3 && descPairs >= ascPairs * 3;
+  if (regularlyDescending || descendingWithExceptions) {
+    // A drop across explicitly labeled volumes can be a restart of chapter numbering.
+    const volumes = new Set(list.flatMap(({ title }) => {
+      const volume = VOLUME_MARKER.exec(title.normalize('NFKC'));
+      return volume ? [parseChineseInt(volume[1])] : [];
+    }));
+    if (volumes.size <= 1) return list.reverse();
+  }
   return list;
 }

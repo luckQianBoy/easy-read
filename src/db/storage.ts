@@ -60,6 +60,19 @@ export async function readChapterContent(
   }
 }
 
+export function deleteChapterContent(localPath: string): void {
+  if (Platform.OS === 'web') {
+    memoryChapters.delete(localPath);
+    return;
+  }
+  try {
+    const file = new File(localPath);
+    if (file.exists) file.delete();
+  } catch {
+    // The book's cache cleanup can remove the file later.
+  }
+}
+
 export async function deleteBookChapterFiles(bookId: string): Promise<void> {
   if (Platform.OS === 'web') {
     for (const key of memoryChapters.keys()) {

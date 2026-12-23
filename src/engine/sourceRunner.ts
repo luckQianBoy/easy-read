@@ -394,7 +394,8 @@ export interface BookInfoAndTocResult {
 export async function fetchBookInfoAndToc(
   record: BookSourceRecord,
   bookUrl: string,
-  fetcher: RequestFetcher = executeLegadoRequest
+  fetcher: RequestFetcher = executeLegadoRequest,
+  latestChapterHint?: string
 ): Promise<BookInfoAndTocResult> {
   if (isVeneraSourceRecord(record)) {
     return fetchVeneraBookInfoAndToc(record, bookUrl);
@@ -462,7 +463,10 @@ export async function fetchBookInfoAndToc(
       const url = cleanHref ? resolveUrl(targetCtx.baseUrl, cleanHref) : targetCtx.baseUrl;
       rawEntries.push({ title: title.trim(), url });
     }
-    return normalizeTocChapters(rawEntries);
+    return normalizeTocChapters(
+      rawEntries,
+      record.bookType === 'novel' ? latestChapter || latestChapterHint : undefined
+    );
   };
 
   let chapters: TocEntry[] = [];
@@ -724,7 +728,7 @@ export async function debugBookSource(
     const first = searchRes.items[0];
     push('info', `测试第一本书：《${first.title}》(${first.author})`);
 
-    const tocRes = await fetchBookInfoAndToc(record, first.bookUrl, fetcher);
+    const tocRes = await fetchBookInfoAndToc(record, first.bookUrl, fetcher, first.latestChapter);
     push(
       tocRes.chapters.length > 0 ? 'ok' : 'warn',
       `目录解析完成，共 ${tocRes.chapters.length} 章`

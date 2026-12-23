@@ -8,6 +8,7 @@ import {
   saveChapterContent,
 } from '@/db/storage';
 import { mergeOnlineTocWithExistingCache } from '@/engine/chapterCachePlanner';
+import { remapReadingPosition } from '@/engine/chapterMatcher';
 import type { TocEntry } from '@/engine/legadoTypes';
 import { findAppendedChapters, remapUnreadChapters } from '@/engine/shelfUpdates';
 import type {
@@ -791,15 +792,15 @@ export async function insertOnlineBookWithToc(
     const unreadChapterIndexes = existingBook && existingBook.sourceId === book.sourceId
       ? remapUnreadChapters(existingBook.unreadChapterIndexes ?? [], existingChapters, preparedChapters)
       : [];
-    const clampedChapterIndex = existingBook
-      ? Math.min(existingBook.currentChapterIndex, Math.max(0, preparedChapters.length - 1))
-      : book.currentChapterIndex;
+    const position = existingBook
+      ? remapReadingPosition(existingBook, existingChapters, preparedChapters, book.latestChapterTitle)
+      : { chapterIndex: book.currentChapterIndex, pageIndex: book.currentPageIndex };
     webState.books.set(book.id, {
       ...book,
       inShelf: Boolean(existingBook?.inShelf || book.inShelf),
       totalChapters: preparedChapters.length,
-      currentChapterIndex: clampedChapterIndex,
-      currentPageIndex: existingBook ? existingBook.currentPageIndex : book.currentPageIndex,
+      currentChapterIndex: position.chapterIndex,
+      currentPageIndex: position.pageIndex,
       unreadChapterIndexes,
       unreadCount: unreadChapterIndexes.length,
       lastOpenedAt: existingBook?.lastOpenedAt ?? book.lastOpenedAt,
@@ -816,7 +817,7 @@ export async function insertOnlineBookWithToc(
       [book.id]
     );
     const existingChapterRows = await db.getAllAsync<ChapterRow>(
-      'SELECT * FROM chapters WHERE book_id = ?;',
+      'SELECT * FROM chapters WHERE book_id = ? ORDER BY chapter_index;',
       [book.id]
     );
     const existingChapters = existingChapterRows.map(mapChapter);
@@ -826,12 +827,9 @@ export async function insertOnlineBookWithToc(
       : [];
 
     const preservedInShelf = existingBookRow ? existingBookRow.in_shelf !== 0 || book.inShelf : book.inShelf;
-    const preservedChapterIdx = existingBookRow
-      ? Math.min(existingBookRow.current_chapter_index, Math.max(0, preparedChapters.length - 1))
-      : book.currentChapterIndex;
-    const preservedPageIdx = existingBookRow
-      ? existingBookRow.current_page_index
-      : book.currentPageIndex;
+    const position = existingBookRow
+      ? remapReadingPosition(mapBook(existingBookRow), existingChapters, preparedChapters, book.latestChapterTitle)
+      : { chapterIndex: book.currentChapterIndex, pageIndex: book.currentPageIndex };
     const preservedLastOpenedAt = existingBookRow?.last_opened_at ?? book.lastOpenedAt ?? 0;
     const preservedCreatedAt = existingBookRow?.created_at ?? book.createdAt;
 
@@ -856,8 +854,8 @@ export async function insertOnlineBookWithToc(
         book.coverColor,
         book.intro,
         preparedChapters.length,
-        preservedChapterIdx,
-        preservedPageIdx,
+        position.chapterIndex,
+        position.pageIndex,
         book.latestChapterTitle,
         unreadChapterIndexes.length,
         JSON.stringify(unreadChapterIndexes),
@@ -968,31 +966,30 @@ export async function clearAllOnlineBooksCache(): Promise<number> {
 }
 
 export async function markChapterCached(
-  bookId: string,
-  chapterIndex: number,
+  chapter: Chapter,
+  sourceId: string,
   localPath: string,
   wordCount: number
-): Promise<void> {
+): Promise<boolean> {
+  const { bookId, chapterIndex, title, url } = chapter;
   if (Platform.OS === 'web') {
     const list = webState.chapters.get(bookId);
-    if (list && list[chapterIndex]) {
-      list[chapterIndex] = {
-        ...list[chapterIndex],
-        localPath,
-        wordCount,
-        isCached: true,
-      };
-    }
-    return;
+    const current = list?.[chapterIndex];
+    if (!list || !current || current.url !== url || current.title !== title ||
+      webState.books.get(bookId)?.sourceId !== sourceId) return false;
+    list[chapterIndex] = { ...current, localPath, wordCount, isCached: true };
+    return true;
   }
 
   const db = await getDb();
-  await db.runAsync(
+  const result = await db.runAsync(
     `UPDATE chapters
      SET local_path = ?, word_count = ?, is_cached = 1
-     WHERE book_id = ? AND chapter_index = ?;`,
-    [localPath, wordCount, bookId, chapterIndex]
+     WHERE book_id = ? AND chapter_index = ? AND url IS ? AND title = ?
+       AND EXISTS (SELECT 1 FROM books WHERE id = ? AND source_id = ?);`,
+    [localPath, wordCount, bookId, chapterIndex, url, title, bookId, sourceId]
   );
+  return result.changes > 0;
 }
 
 export async function switchBookSourceAndToc(

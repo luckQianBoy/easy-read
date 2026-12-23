@@ -358,7 +358,7 @@ export default function SearchScreen() {
     setSubmittingAction(openImmediately ? 'read' : 'shelf');
 
     try {
-      const tocRes = await fetchBookInfoAndToc(sourceRecord, candidate.bookUrl);
+      const tocRes = await fetchBookInfoAndToc(sourceRecord, candidate.bookUrl, undefined, candidate.latestChapter);
       if (tocRes.chapters.length === 0) {
         throw new Error('未能解析出章节目录');
       }

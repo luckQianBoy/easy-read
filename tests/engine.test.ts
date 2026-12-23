@@ -198,6 +198,28 @@ describe('Source runner end-to-end (HTML + JSON + pagination + debug)', () => {
     const logs = await debugBookSource(sourceA, '诡秘', mockFetcher);
     expect(logs.some((l) => l.level === 'ok' && l.message.includes('正文解析成功'))).toBe(true);
   });
+
+  it('opens a novel from its first chapter when the source returns its catalog newest first', async () => {
+    const [source] = parseLegadoSourceJson(htmlSourceJson);
+    const bookUrl = 'https://a.example.com/book/2';
+    const fetcher: RequestFetcher = async ({ url }) => ({
+      url,
+      status: 200,
+      text: `
+        <ul id="chapters">
+          <li><a href="/book/2/end">尾声 归途</a></li>
+          <li><a href="/book/2/middle">赴约</a></li>
+          <li><a href="/book/2/start">楔子 初遇</a></li>
+        </ul>`,
+      latencyMs: 12,
+      contentType: 'text/html',
+    });
+
+    const toc = await fetchBookInfoAndToc(source, bookUrl, fetcher, '尾声 归途');
+    expect(toc.chapters.map(({ title }) => title)).toEqual(['楔子 初遇', '赴约', '尾声 归途']);
+    expect(toc.chapters[0].url).toBe('https://a.example.com/book/2/start');
+    expect(toc.latestChapter).toBe('尾声 归途');
+  });
 });
 
 describe('Chapter matcher for source switching', () => {
@@ -709,5 +731,15 @@ describe('Chapter matcher for source switching', () => {
       { title: '番外1 后记', url: 'https://n.test/ex1' },
     ];
     expect(normalizeTocChapters(normalMultiVol)).toEqual(normalMultiVol);
+  });
+
+  it('corrects short descending catalogs and leaves chapter numbering resets between volumes alone', () => {
+    const shortCatalog = ['第２章 相逢', '第１章 启程'].map((title, index) => ({ title, url: `/short/${index}` }));
+    const volumeCatalog = ['第一卷 第三章', '第二卷 第一章'].map((title, index) => ({ title, url: `/volume/${index}` }));
+    const partialCatalog = [22, 21, 20, 19].map((number) => ({ title: `第${number}章`, url: `/partial/${number}` }));
+
+    expect(normalizeTocChapters(shortCatalog)).toEqual([...shortCatalog].reverse());
+    expect(normalizeTocChapters(volumeCatalog)).toEqual(volumeCatalog);
+    expect(normalizeTocChapters(partialCatalog)).toEqual([...partialCatalog].reverse());
   });
 });

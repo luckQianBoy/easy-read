@@ -1,5 +1,5 @@
 import { markChapterCached } from '@/db/database';
-import { readChapterContent, saveChapterContent } from '@/db/storage';
+import { deleteChapterContent, readChapterContent, saveChapterContent } from '@/db/storage';
 import {
   type BookCacheMode,
   buildCacheOrder,
@@ -23,6 +23,9 @@ export interface BookCacheProgress {
 export interface ChapterCachedEvent {
   bookId: string;
   chapterIndex: number;
+  title: string;
+  url: string;
+  sourceId: string;
   localPath: string;
   wordCount: number;
 }
@@ -36,11 +39,12 @@ interface ActiveTaskState {
   progress: BookCacheProgress;
 }
 
-const inFlightFetches = new Map<string, Promise<{ content: string; localPath: string }>>();
+const inFlightFetches = new Map<string, Promise<string>>();
 const activeTasks = new Map<string, ActiveTaskState>();
 const progressListeners = new Map<string, Set<ProgressListener>>();
 const chapterCachedListeners = new Map<string, Set<ChapterCachedListener>>();
 let nextTaskId = 1;
+let cacheWriteSequence = 0;
 
 function emitProgress(progress: BookCacheProgress) {
   const listeners = progressListeners.get(progress.bookId);
@@ -74,51 +78,44 @@ export async function ensureChapterCached(
   sourceRecord: BookSourceRecord | null,
   options: { retryOnce?: boolean } = {}
 ): Promise<string> {
-  const existing = await readChapterContent(bookId, chapter.chapterIndex, chapter.localPath);
-  if (existing) {
-    if (!chapter.isCached) {
-      const fallbackPath = chapter.localPath ?? '';
-      await markChapterCached(bookId, chapter.chapterIndex, fallbackPath, existing.length);
-      emitChapterCached({
-        bookId,
-        chapterIndex: chapter.chapterIndex,
-        localPath: fallbackPath,
-        wordCount: existing.length,
-      });
-    }
-    return existing;
+  if (chapter.localPath) {
+    const existing = await readChapterContent(bookId, chapter.chapterIndex, chapter.localPath);
+    if (existing) return existing;
   }
 
-  if (!chapter.url || !sourceRecord) {
-    return '';
-  }
+  const { url, title, chapterIndex } = chapter;
+  if (!url || !sourceRecord) return '';
+  const sourceId = sourceRecord.id;
 
-  const flightKey = `${bookId}:${sourceRecord.id}:${chapter.chapterIndex}`;
+  const flightKey = JSON.stringify([bookId, sourceId, chapterIndex, url, title]);
   const pending = inFlightFetches.get(flightKey);
-  if (pending) {
-    const res = await pending;
-    return res.content;
-  }
+  if (pending) return pending;
 
-  const runFetch = async (): Promise<{ content: string; localPath: string }> => {
+  const runFetch = async (): Promise<string> => {
     let fetched = '';
     try {
-      fetched = await fetchChapterContent(sourceRecord, chapter.url!);
+      fetched = await fetchChapterContent(sourceRecord, url);
     } catch (err) {
       if (!options.retryOnce) throw err;
       await sleep(350);
-      fetched = await fetchChapterContent(sourceRecord, chapter.url!);
+      fetched = await fetchChapterContent(sourceRecord, url);
     }
 
-    const localPath = await saveChapterContent(bookId, chapter.chapterIndex, fetched);
-    await markChapterCached(bookId, chapter.chapterIndex, localPath, fetched.length);
-    emitChapterCached({
-      bookId,
-      chapterIndex: chapter.chapterIndex,
-      localPath,
-      wordCount: fetched.length,
-    });
-    return { content: fetched, localPath };
+    const revision = `${Date.now()}-${cacheWriteSequence++}`;
+    const localPath = await saveChapterContent(bookId, chapterIndex, fetched, revision);
+    let saved: boolean;
+    try {
+      saved = await markChapterCached(chapter, sourceId, localPath, fetched.length);
+    } catch (error) {
+      deleteChapterContent(localPath);
+      throw error;
+    }
+    if (saved) {
+      emitChapterCached({ bookId, chapterIndex, title, url, sourceId, localPath, wordCount: fetched.length });
+    } else {
+      deleteChapterContent(localPath);
+    }
+    return fetched;
   };
 
   const promise = runFetch().finally(() => {
@@ -126,8 +123,7 @@ export async function ensureChapterCached(
   });
   inFlightFetches.set(flightKey, promise);
 
-  const res = await promise;
-  return res.content;
+  return promise;
 }
 
 export function getBookCacheTask(bookId: string): BookCacheProgress | null {

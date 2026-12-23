@@ -2,19 +2,26 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   appendShelfBookChapters,
+  getBookById,
   getChaptersByBookId,
   insertOnlineBookWithToc,
   listBooks,
   listReadingHistory,
+  markChapterCached,
   recordBookOpened,
   updateBookProgress,
 } from '@/db/database';
+import { saveChapterContent } from '@/db/storage';
+import { ensureChapterCached } from '@/engine/chapterCacheManager';
+import { findSourceSwitchChapterIndex } from '@/engine/chapterMatcher';
 import { findAppendedChapters } from '@/engine/shelfUpdates';
-import type { Book } from '@/types/models';
+import { fetchChapterContent } from '@/engine/sourceRunner';
+import type { Book, BookSourceRecord } from '@/types/models';
 
 vi.mock('react-native', () => ({ Platform: { OS: 'web' } }));
 vi.mock('expo-sqlite', () => ({}));
-vi.mock('@/db/storage', () => ({}));
+vi.mock('expo-file-system', () => ({}));
+vi.mock('@/engine/sourceRunner', () => ({ fetchChapterContent: vi.fn() }));
 
 function entry(number: number) {
   return { title: `第 ${number} 章`, url: `https://example.com/chapter/${number}` };
@@ -94,5 +101,43 @@ describe('shelf chapter updates', () => {
     expect((await listReadingHistory())[0].currentChapterIndex).toBe(3);
     await expect(updateBookProgress(older.id, 2, 0, true)).resolves.toMatchObject({ unreadCount: 0 });
     expect((await listBooks()).map(({ id }) => id)).toEqual([newer.id, older.id]);
+  });
+});
+
+describe('reopening a novel after correcting its online catalog order', () => {
+  it('opens at the beginning and does not load the old last chapter cache from index zero', async () => {
+    const novel = { ...book('corrected-catalog', 1), currentChapterIndex: 0, currentPageIndex: 3 };
+    const toc = [entry(1), entry(2)];
+    await insertOnlineBookWithToc(novel, [...toc].reverse());
+    const previous = await getChaptersByBookId(novel.id);
+    const lastPath = await saveChapterContent(novel.id, 0, '最后一章正文');
+    await markChapterCached(previous[0], 'source', lastPath, 6);
+
+    const source: BookSourceRecord = {
+      id: 'source', name: '示例书源', url: 'https://example.com', groupName: '', bookType: 'novel',
+      enabled: true, latencyMs: null, ruleSummary: '', rawJson: '{}', updatedAt: 0,
+    };
+    vi.mocked(fetchChapterContent).mockResolvedValueOnce('第一章正文');
+    await insertOnlineBookWithToc(novel, toc);
+
+    const [first, last] = await getChaptersByBookId(novel.id);
+    await expect(getBookById(novel.id)).resolves.toMatchObject({ currentChapterIndex: 0, currentPageIndex: 0 });
+    await expect(markChapterCached(previous[0], 'source', lastPath, 6)).resolves.toBe(false);
+    await expect(ensureChapterCached(novel.id, first, source)).resolves.toBe('第一章正文');
+    await expect(ensureChapterCached(novel.id, last, source)).resolves.toBe('最后一章正文');
+
+    expect(findSourceSwitchChapterIndex(previous, 0, toc, novel.latestChapterTitle)).toBe(0);
+  });
+
+  it('keeps the chapter and page of a novel the reader had already progressed in', async () => {
+    const novel = { ...book('catalog-progress', 1), currentChapterIndex: 1 };
+    const toc = [entry(1), entry(2), entry(3), entry(4)];
+    await insertOnlineBookWithToc(novel, [...toc].reverse());
+    await insertOnlineBookWithToc(novel, toc);
+    await expect(getBookById(novel.id)).resolves.toMatchObject({ currentChapterIndex: 2, currentPageIndex: 6 });
+
+    const chapters = await getChaptersByBookId(novel.id);
+    expect(findSourceSwitchChapterIndex(chapters, 2, toc.slice(0, 2), novel.latestChapterTitle)).toBe(0);
+    expect(findSourceSwitchChapterIndex(chapters, 2, toc.slice(1, 3), novel.latestChapterTitle)).toBe(1);
   });
 });

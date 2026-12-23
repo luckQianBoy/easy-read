@@ -46,7 +46,7 @@ import {
   startBookCacheTask,
   subscribeBookCache,
 } from '@/engine/chapterCacheManager';
-import { findMatchingChapterIndex } from '@/engine/chapterMatcher';
+import { findSourceSwitchChapterIndex } from '@/engine/chapterMatcher';
 import {
   clearEdgePlaybackQueue,
   prefetchEdgeSentences,
@@ -645,6 +645,7 @@ export default function ReaderScreen() {
         getChaptersByBookId(id),
       ]);
       if (!active) return;
+      bookRef.current = loadedBook;
       setBook(loadedBook);
       chaptersRef.current = loadedChapters;
       setChapters(loadedChapters);
@@ -657,7 +658,9 @@ export default function ReaderScreen() {
           Math.max(0, loadedBook.currentChapterIndex),
           Math.max(0, loadedChapters.length - 1)
         );
-        setChapterIndex(selectedChapter?.chapterIndex ?? clampedChapter);
+        const initialChapter = selectedChapter?.chapterIndex ?? clampedChapter;
+        chapterIndexRef.current = initialChapter;
+        setChapterIndex(initialChapter);
         setPageIndex(selectedChapter ? 0 : Math.max(0, loadedBook.currentPageIndex));
         void markBookOpened(loadedBook.id, preserveShelfPosition);
       }
@@ -695,7 +698,9 @@ export default function ReaderScreen() {
       onChapterCached: (ev) => {
         setChapters((prev) => {
           const target = prev[ev.chapterIndex];
-          if (!target || (target.isCached && target.localPath === ev.localPath)) {
+          if (bookRef.current?.sourceId !== ev.sourceId || !target ||
+            target.url !== ev.url || target.title !== ev.title ||
+            (target.isCached && target.localPath === ev.localPath)) {
             return prev;
           }
           const next = [...prev];
@@ -813,7 +818,8 @@ export default function ReaderScreen() {
   const chapterCount = chapters.length;
   useEffect(() => {
     let active = true;
-    const isCurrentChapter = () => active && chapterIndexRef.current === chapterIndex;
+    const isCurrentChapter = () =>
+      active && chapterIndexRef.current === chapterIndex && bookRef.current === book;
     async function loadChapterWindow() {
       if (!book || !bookId || chapterCount === 0) return;
       const allChapters = chaptersRef.current;
@@ -823,7 +829,9 @@ export default function ReaderScreen() {
       if (!curCh) return;
 
       setChapterError(null);
-      const curCached = await readChapterContent(book.id, curCh.chapterIndex, curCh.localPath);
+      const curCached = book.origin !== 'online' || curCh.localPath
+        ? await readChapterContent(book.id, curCh.chapterIndex, curCh.localPath)
+        : '';
       if (!isCurrentChapter()) return;
 
       if (curCached) {
@@ -865,7 +873,7 @@ export default function ReaderScreen() {
 
       // Load previous (disk only) + immediate next chapter (for instant zero-delay page turn)
       const [prevText, nextText] = await Promise.all([
-        prevCh
+        prevCh && (book.origin !== 'online' || prevCh.localPath)
           ? readChapterContent(book.id, prevCh.chapterIndex, prevCh.localPath)
           : Promise.resolve(''),
         nextCh
@@ -1010,33 +1018,42 @@ export default function ReaderScreen() {
       setSwitchingSourceId(candidate.sourceId);
       stopTts();
       try {
-        const tocRes = await fetchBookInfoAndToc(targetSource, candidate.bookUrl);
+        const tocRes = await fetchBookInfoAndToc(targetSource, candidate.bookUrl, undefined, candidate.latestChapter);
         if (tocRes.chapters.length === 0) {
           Alert.alert('换源失败', `书源「${targetSource.name}」未解析出有效目录`);
           return;
         }
-        const curTitle = chapters[chapterIndex]?.title ?? '';
-        const matchedIdx = findMatchingChapterIndex(tocRes.chapters, curTitle, chapterIndex);
+        const matchedIdx = findSourceSwitchChapterIndex(
+          chapters,
+          chapterIndex,
+          tocRes.chapters,
+          book.bookType === 'novel' ? candidate.latestChapter || book.latestChapterTitle : undefined
+        );
+        const latestChapterTitle = tocRes.latestChapter || tocRes.chapters.at(-1)?.title || '';
         const newChapters = await switchBookSource(book.id, {
           sourceId: targetSource.id,
           sourceName: targetSource.name,
           bookUrl: candidate.bookUrl,
-          latestChapterTitle:
-            tocRes.latestChapter || tocRes.chapters[tocRes.chapters.length - 1]?.title || '',
+          latestChapterTitle,
           tocEntries: tocRes.chapters,
           matchedChapterIndex: matchedIdx,
         });
 
-        setBook({
+        const nextBook: Book = {
           ...book,
           origin: 'online',
           sourceId: targetSource.id,
           sourceName: targetSource.name,
           bookUrl: candidate.bookUrl,
           totalChapters: newChapters.length,
+          latestChapterTitle,
           currentChapterIndex: matchedIdx,
           currentPageIndex: 0,
-        });
+        };
+        bookRef.current = nextBook;
+        chapterIndexRef.current = matchedIdx;
+        rawContentRef.current = '';
+        setBook(nextBook);
         chaptersRef.current = newChapters;
         setChapters(newChapters);
         setCacheProgress(null);

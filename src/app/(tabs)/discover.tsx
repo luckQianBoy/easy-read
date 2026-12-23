@@ -1057,7 +1057,7 @@ export default function DiscoverScreen() {
       ? { listKey: scrollListKey, width: screenWidth, offset: mainScrollOffsetRef.current }
       : null;
     try {
-      const tocRes = await fetchBookInfoAndToc(sourceRecord, item.bookUrl);
+      const tocRes = await fetchBookInfoAndToc(sourceRecord, item.bookUrl, undefined, item.latestChapter);
       if (tocRes.chapters.length === 0) {
         throw new Error('未能解析出章节目录');
       }
