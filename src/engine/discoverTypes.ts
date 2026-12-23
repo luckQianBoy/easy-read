@@ -6,7 +6,7 @@ export type DiscoverBookItem = SearchBookCandidate;
 export interface DiscoverEntry {
   id: string;
   title: string;
-  kind: 'legado_url' | 'venera_explore' | 'venera_category' | 'venera_ranking';
+  kind: 'legado_url' | 'legado_ranking_link' | 'venera_explore' | 'venera_category' | 'venera_ranking';
   /** Legado explore URL template (supports `{{page}}`, `<p1,pN>`, JSON options) */
   url?: string;
   /** Venera explore[] index */
@@ -59,6 +59,8 @@ export interface DiscoverFeedResult {
   sections?: DiscoverSection[];
   items: DiscoverBookItem[];
   hasMore: boolean;
+  nextPageUrl?: string;
+  rankingEntry?: DiscoverEntry;
   maxPage?: number;
   latencyMs: number;
 }

@@ -6,6 +6,7 @@ import type {
 import {
   fetchLegadoExplorePage,
   inspectLegadoDiscoverCapabilities,
+  isExplicitDiscoverRankTitle,
 } from '@/engine/legadoExplore';
 import {
   fetchVeneraCategoryComics,
@@ -111,6 +112,43 @@ export function getDiscoverCapabilities(record: BookSourceRecord): DiscoverCapab
   return caps;
 }
 
+export function getDiscoverRankChannels(capabilities: DiscoverCapabilities, fallbackRanking?: DiscoverEntry) {
+  const entries = [
+    ...capabilities.rankEntries.filter((entry) => entry.kind === 'venera_ranking'),
+    ...capabilities.featuredEntries,
+    ...capabilities.rankEntries,
+  ];
+  const rankings: { entry: DiscoverEntry; isRanked: boolean }[] = [];
+  const recommendations: typeof rankings = [];
+
+  for (const entry of entries) {
+    const isRanked = entry.kind === 'venera_ranking' || isExplicitDiscoverRankTitle(entry.title);
+    (isRanked ? rankings : recommendations).push({ entry, isRanked });
+  }
+
+  if (entries.length === 0) {
+    const entry = capabilities.categoryGroups.find((group) => group.entries.length > 0)?.entries[0];
+    if (entry) recommendations.push({ entry, isRanked: false });
+  }
+
+  const seen = new Set<string>();
+  const channels = [...rankings, ...recommendations].filter(({ entry }) => {
+    const target = entry.kind === 'legado_url'
+      ? entry.url
+      : entry.kind === 'venera_ranking'
+        ? entry.veneraRankingOption
+        : undefined;
+    const key = target == null ? entry.id : `${entry.kind}:${target}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (rankings.length === 0 && fallbackRanking && !channels.some(({ entry }) => entry.url === fallbackRanking.url)) {
+    channels.splice(1, 0, { entry: fallbackRanking, isRanked: true });
+  }
+  return channels;
+}
+
 export function scoreDiscoverSource(item: DiscoverableSourceItem): number {
   const { source, capabilities } = item;
   let score = 0;
@@ -177,9 +215,10 @@ export function buildFeedCacheKey(
   sourceId: string,
   entry: DiscoverEntry,
   page: number,
-  filterOptions: string[]
+  filterOptions: string[],
+  nextPageUrl?: string
 ): string {
-  return `${sourceId}|${entry.id}|p${page}|o:${filterOptions.join(',')}`;
+  return JSON.stringify([sourceId, entry.id, page, filterOptions, nextPageUrl]);
 }
 
 export function clearDiscoverFeedCache(): void {
@@ -192,9 +231,10 @@ export async function loadDiscoverFeed(
   entry: DiscoverEntry,
   page = 1,
   filterOptions: string[] = [],
-  options: { forceRefresh?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}
+  options: { forceRefresh?: boolean; timeoutMs?: number; signal?: AbortSignal; nextPageUrl?: string } = {}
 ): Promise<DiscoverFeedResult> {
-  const cacheKey = buildFeedCacheKey(record.id, entry, page, filterOptions);
+  const cacheKey = buildFeedCacheKey(record.id, entry, page, filterOptions, options.nextPageUrl);
+  const tracksSourceHealth = page === 1 && entry.kind !== 'legado_ranking_link';
   if (!options.forceRefresh) {
     const hit = FEED_CACHE.get(cacheKey);
     if (hit && Date.now() - hit.cachedAt < FEED_CACHE_TTL_MS) {
@@ -233,10 +273,11 @@ export async function loadDiscoverFeed(
       result = await fetchLegadoExplorePage(record, entry.url, page, undefined, {
         timeoutMs: options.timeoutMs,
         signal: options.signal,
+        nextPageUrl: options.nextPageUrl,
       });
     }
 
-    if (page === 1) {
+    if (tracksSourceHealth) {
       if (result.items.length > 0) {
         markDiscoverSourceHealth(record.id, {
           status: 'ok',
@@ -256,7 +297,7 @@ export async function loadDiscoverFeed(
     FEED_CACHE.set(cacheKey, { cachedAt: Date.now(), data: result });
     return result;
   } catch (err) {
-    if (!options.signal?.aborted && page === 1) {
+    if (!options.signal?.aborted && tracksSourceHealth) {
       markDiscoverSourceHealth(record.id, {
         status: 'fail',
         itemCount: 0,
@@ -403,10 +444,7 @@ export async function raceFastestDiscoverSource(
     };
 
     for (const item of batch) {
-      const entry =
-        item.capabilities.featuredEntries[0] ??
-        item.capabilities.rankEntries[0] ??
-        item.capabilities.categoryGroups[0]?.entries[0];
+      const entry = getDiscoverRankChannels(item.capabilities)[0]?.entry;
       if (!entry) {
         finishIfAllDone();
         continue;

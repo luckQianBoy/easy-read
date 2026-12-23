@@ -35,6 +35,7 @@ import {
   type DiscoverableSourceItem,
   exportDiscoverSourceHealth,
   gatherBlindboxCandidates,
+  getDiscoverRankChannels,
   getDiscoverSourceHealth,
   hydrateDiscoverSourceHealth,
   listDiscoverableSources,
@@ -56,7 +57,7 @@ import { fetchBookInfoAndToc } from '@/engine/sourceRunner';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import type { Book, BookSourceRecord } from '@/types/models';
 
-type SubTabId = 'featured' | 'rank' | 'category' | 'blindbox';
+type SubTabId = 'rank' | 'category' | 'blindbox';
 
 const MEDAL_COLORS = ['#EAB308', '#94A3B8', '#D97706'];
 const GRID_GAP = 10;
@@ -153,7 +154,7 @@ export default function DiscoverScreen() {
   const [bookType, setBookType] = useState<'novel' | 'comic'>(() =>
     comicDiscoverSources.length > 0 && novelDiscoverSources.length === 0 ? 'comic' : 'novel'
   );
-  const [subTab, setSubTab] = useState<SubTabId>('featured');
+  const [subTab, setSubTab] = useState<SubTabId>('rank');
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [selectedSourceIdByType, setSelectedSourceIdByType] = useState<{
     novel: string | null;
@@ -210,8 +211,8 @@ export default function DiscoverScreen() {
     };
   }, [libraryReady]);
 
-  const [featuredEntryIdx, setFeaturedEntryIdx] = useState(0);
-  const [rankEntryIdx, setRankEntryIdx] = useState(0);
+  const [selectedRankEntryId, setSelectedRankEntryId] = useState<string | null>(null);
+  const [discoveredRankings, setDiscoveredRankings] = useState<Record<string, DiscoverEntry>>({});
   const [selectedGenreId, setSelectedGenreId] = useState<string | null>(null);
   const [genreCandidateIdx, setGenreCandidateIdx] = useState(0);
   const [selectedFilterValues, setSelectedFilterValues] = useState<string[]>([]);
@@ -226,6 +227,7 @@ export default function DiscoverScreen() {
     items: DiscoverBookItem[];
     page: number;
     hasMore: boolean;
+    nextPageUrl?: string;
   }>({
     requestKey: '',
     loading: false,
@@ -276,6 +278,16 @@ export default function DiscoverScreen() {
 
   const activeCaps = activeSourceItem?.capabilities ?? null;
   const activeSource = activeSourceItem?.source ?? null;
+  const discoveredRanking = activeSource
+    ? discoveredRankings[`${activeSource.id}:${activeSource.updatedAt}`]
+    : undefined;
+  const rankChannels = useMemo(
+    () => (activeCaps ? getDiscoverRankChannels(activeCaps, discoveredRanking) : []),
+    [activeCaps, discoveredRanking]
+  );
+  const activeRankChannel =
+    rankChannels.find(({ entry }) => entry.id === selectedRankEntryId) ?? rankChannels[0];
+  const showRankNumbers = subTab === 'rank' && activeRankChannel?.isRanked === true;
 
   const unifiedGenres = useMemo(
     () => buildUnifiedGenreSummaries(activePool, bookType).filter((g) => g.matchCount > 0),
@@ -323,24 +335,10 @@ export default function DiscoverScreen() {
       if (activeGenreCandidate) return activeGenreCandidate.entry;
       return allCategoryEntries[0] ?? null;
     }
-    if (!activeCaps) return null;
-    if (subTab === 'featured') {
-      return (
-        activeCaps.featuredEntries[featuredEntryIdx] ??
-        activeCaps.featuredEntries[0] ??
-        activeCaps.rankEntries[0] ??
-        allCategoryEntries[0] ??
-        null
-      );
-    }
     if (subTab === 'rank') {
-      return (
-        activeCaps.rankEntries[rankEntryIdx] ??
-        activeCaps.rankEntries[0] ??
-        activeCaps.featuredEntries[0] ??
-        null
-      );
+      return activeRankChannel?.entry ?? null;
     }
+    if (!activeCaps) return null;
     // Blindbox draws from featured/rank pool
     return (
       activeCaps.featuredEntries[0] ??
@@ -351,8 +349,7 @@ export default function DiscoverScreen() {
   }, [
     activeCaps,
     subTab,
-    featuredEntryIdx,
-    rankEntryIdx,
+    activeRankChannel,
     activeGenreCandidate,
     allCategoryEntries,
   ]);
@@ -361,6 +358,12 @@ export default function DiscoverScreen() {
   const currentRequestKey = effectiveSource && activeEntry
     ? `${effectiveSource.id}|${activeEntry.id}|${filterKey}`
     : '';
+
+  const rememberDiscoveredRanking = useCallback((source: BookSourceRecord, entry?: DiscoverEntry) => {
+    if (!entry) return;
+    const key = `${source.id}:${source.updatedAt}`;
+    setDiscoveredRankings((prev) => prev[key]?.id === entry.id ? prev : { ...prev, [key]: entry });
+  }, []);
 
   const activePoolRef = useRef<DiscoverableSourceItem[]>(activePool);
   useEffect(() => {
@@ -405,8 +408,7 @@ export default function DiscoverScreen() {
         `当前源无响应，已自动切换至「${nextCandidate.source.name}」（第 ${autoTriesRef.current[currentType]}/6 次尝试）`
       );
       setSelectedSourceIdByType((prev) => ({ ...prev, [currentType]: nextCandidate.source.id }));
-      setFeaturedEntryIdx(0);
-      setRankEntryIdx(0);
+      setSelectedRankEntryId(null);
       setGenreCandidateIdx(0);
       setSelectedFilterValues([]);
       return true;
@@ -423,7 +425,8 @@ export default function DiscoverScreen() {
       reqKey: string,
       mode: 'initial' | 'more' | 'refresh',
       currentType: 'novel' | 'comic',
-      currentSubTab: SubTabId
+      currentSubTab: SubTabId,
+      nextPageUrl?: string
     ) => {
       if (mode !== 'more') {
         abortRef.current?.abort();
@@ -438,8 +441,8 @@ export default function DiscoverScreen() {
         loading: mode === 'initial',
         loadingMore: mode === 'more',
         refreshing: mode === 'refresh',
-        error: mode === 'more' ? null : null,
-        ...(mode === 'initial' ? { sections: [], items: [], page: 1, hasMore: false } : {}),
+        error: null,
+        ...(mode === 'initial' ? { sections: [], items: [], page: 1, hasMore: false, nextPageUrl: undefined } : {}),
       }));
 
       try {
@@ -452,12 +455,16 @@ export default function DiscoverScreen() {
             forceRefresh: mode === 'refresh',
             timeoutMs: mode === 'initial' && !pinnedByUserRef.current[currentType] ? 7000 : 12_000,
             signal: controller.signal,
+            nextPageUrl,
           }
         );
 
         if (controller.signal.aborted) return;
 
-        if (page === 1) {
+        if (page === 1 && currentSubTab !== 'blindbox' && entry.kind !== 'legado_ranking_link') {
+          rememberDiscoveredRanking(source, res.rankingEntry);
+        }
+        if (page === 1 && entry.kind !== 'legado_ranking_link') {
           schedulePersistHealth();
           if (res.items.length === 0 && mode === 'initial') {
             if (tryAutoFailover(source.id, currentType, currentSubTab)) {
@@ -504,11 +511,12 @@ export default function DiscoverScreen() {
             items: mergedItems,
             page,
             hasMore: res.hasMore && gotNewItems,
+            nextPageUrl: gotNewItems ? res.nextPageUrl : undefined,
           };
         });
       } catch (err) {
         if (controller.signal.aborted) return;
-        if (page === 1) {
+        if (page === 1 && entry.kind !== 'legado_ranking_link') {
           schedulePersistHealth();
           if (mode === 'initial' && tryAutoFailover(source.id, currentType, currentSubTab)) {
             return;
@@ -527,12 +535,12 @@ export default function DiscoverScreen() {
               }
         );
       } finally {
-        if (mode === 'more') {
+        if (mode === 'more' && abortRef.current === controller) {
           loadingMoreGuardRef.current = '';
         }
       }
     },
-    [schedulePersistHealth, tryAutoFailover]
+    [rememberDiscoveredRanking, schedulePersistHealth, tryAutoFailover]
   );
 
   useEffect(() => {
@@ -541,7 +549,8 @@ export default function DiscoverScreen() {
     // On first unpinned visit when the top source hasn't been verified fast yet,
     // race the top 6 candidates in parallel so the fastest domestic direct-connect source wins immediately!
     const shouldRaceFastest =
-      subTab !== 'category' &&
+      subTab === 'rank' &&
+      activeEntry.kind !== 'legado_ranking_link' &&
       !pinnedByUserRef.current[bookType] &&
       !racedTypeRef.current[bookType] &&
       getDiscoverSourceHealth(effectiveSource.id)?.status !== 'ok' &&
@@ -576,6 +585,7 @@ export default function DiscoverScreen() {
           if (controller.signal.aborted) return;
           setAutoSwitchHint(null);
           if (winner) {
+            rememberDiscoveredRanking(winner.source, winner.result.rankingEntry);
             const nextIds = { ...selectedSourceRef.current, [bookType]: winner.source.id };
             selectedSourceRef.current = nextIds;
             pinnedByUserRef.current = { ...pinnedByUserRef.current, [bookType]: true };
@@ -596,6 +606,7 @@ export default function DiscoverScreen() {
               items: winner.result.items,
               page: 1,
               hasMore: winner.result.hasMore,
+              nextPageUrl: winner.result.nextPageUrl,
             });
           } else {
             // Fall back to regular fetch so error card renders cleanly
@@ -644,6 +655,7 @@ export default function DiscoverScreen() {
     subTab,
     activeFilterValues,
     bookType,
+    rememberDiscoveredRanking,
     runFetch,
     schedulePersistHealth,
   ]);
@@ -793,9 +805,8 @@ export default function DiscoverScreen() {
   const handleSwitchBookType = (nextType: 'novel' | 'comic') => {
     if (nextType === bookType) return;
     setBookType(nextType);
-    setSubTab('featured');
-    setFeaturedEntryIdx(0);
-    setRankEntryIdx(0);
+    setSubTab('rank');
+    setSelectedRankEntryId(null);
     setSelectedGenreId(null);
     setGenreCandidateIdx(0);
     setSelectedFilterValues([]);
@@ -816,8 +827,7 @@ export default function DiscoverScreen() {
     const nextIds = { ...selectedSourceRef.current, [bookType]: sourceId };
     selectedSourceRef.current = nextIds;
     setSelectedSourceIdByType(nextIds);
-    setFeaturedEntryIdx(0);
-    setRankEntryIdx(0);
+    setSelectedRankEntryId(null);
     setGenreCandidateIdx(0);
     setSelectedFilterValues([]);
     setBlindboxItem(null);
@@ -860,10 +870,7 @@ export default function DiscoverScreen() {
 
       await Promise.all(
         batch.map(async ({ source, capabilities }) => {
-          const entry =
-            capabilities.featuredEntries[0] ??
-            capabilities.rankEntries[0] ??
-            capabilities.categoryGroups[0]?.entries[0];
+          const entry = getDiscoverRankChannels(capabilities)[0]?.entry;
           if (!entry) return;
           try {
             await loadDiscoverFeed(source, entry, 1, [], { forceRefresh: true, timeoutMs: 5500 });
@@ -898,8 +905,10 @@ export default function DiscoverScreen() {
       !effectiveSource ||
       !activeEntry ||
       !currentRequestKey ||
+      feedState.requestKey !== currentRequestKey ||
       feedState.loading ||
       feedState.loadingMore ||
+      feedState.refreshing ||
       !feedState.hasMore
     ) {
       return;
@@ -917,7 +926,8 @@ export default function DiscoverScreen() {
       currentRequestKey,
       'more',
       bookType,
-      subTab
+      subTab,
+      feedState.nextPageUrl
     );
   };
 
@@ -1110,7 +1120,10 @@ export default function DiscoverScreen() {
       );
     }
 
-    if (feedState.loading && feedState.items.length === 0) {
+    if (
+      (currentRequestKey && feedState.requestKey !== currentRequestKey) ||
+      (feedState.loading && feedState.items.length === 0)
+    ) {
       return (
         <View style={styles.loadingWrap}>
           <ActivityIndicator size="large" color="#007AFF" />
@@ -1225,8 +1238,7 @@ export default function DiscoverScreen() {
       );
     }
 
-    // Featured Tab with multi-section Venera explore
-    if (subTab === 'featured' && feedState.sections.length > 0) {
+    if (subTab === 'rank' && !showRankNumbers && feedState.sections.length > 0) {
       return (
         <View style={{ gap: 18 }}>
           {feedState.sections.map((section) => (
@@ -1293,7 +1305,7 @@ export default function DiscoverScreen() {
 
     return (
       <View style={{ gap: 12 }}>
-        {subTab === 'rank' ? (
+        {showRankNumbers ? (
           <View style={{ gap: 10 }}>
             {feedState.items.map((item, idx) => renderRichListCard(item, idx, idx + 1))}
           </View>
@@ -1326,6 +1338,10 @@ export default function DiscoverScreen() {
               已经翻到底啦 (=^-ω-^=)
             </Text>
           </View>
+        ) : feedState.nextPageUrl || activeEntry?.kind === 'legado_url' ? (
+          <Pressable accessibilityRole="button" onPress={handleLoadMore} style={styles.footerStatusRow}>
+            <Text style={[styles.footerStatusText, { color: '#007AFF' }]}>加载更多</Text>
+          </Pressable>
         ) : null}
       </View>
     );
@@ -1391,11 +1407,9 @@ export default function DiscoverScreen() {
           </Pressable>
         </View>
 
-        {/* Sub-Tabs: 精选 / 排行 / 分类 / 书荒盲盒 */}
         <View style={styles.subTabRow}>
           {(
             [
-              { id: 'featured', label: '✦ 精选' },
               { id: 'rank', label: '排行' },
               { id: 'category', label: '分类' },
               { id: 'blindbox', label: '书荒盲盒' },
@@ -1445,45 +1459,17 @@ export default function DiscoverScreen() {
             tintColor="#007AFF"
           />
         }>
-        {/* Featured sub-channels strip */}
-        {subTab === 'featured' && activeCaps && activeCaps.featuredEntries.length > 1 && (
+        {subTab === 'rank' && rankChannels.length > 0 && (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.channelStrip}>
-            {activeCaps.featuredEntries.map((entry, idx) => {
-              const active = idx === featuredEntryIdx;
+            {rankChannels.map(({ entry }) => {
+              const active = entry.id === activeRankChannel?.entry.id;
               return (
                 <Pressable
                   key={entry.id}
-                  onPress={() => setFeaturedEntryIdx(idx)}
-                  style={[
-                    styles.channelPill,
-                    active
-                      ? { backgroundColor: '#007AFF', borderColor: '#007AFF' }
-                      : { backgroundColor: cardBg, borderColor: dividerColor },
-                  ]}>
-                  <Text style={[styles.channelPillText, { color: active ? '#FFFFFF' : textColor }]}>
-                    {entry.title}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        )}
-
-        {/* Rank sub-channels strip */}
-        {subTab === 'rank' && activeCaps && activeCaps.rankEntries.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.channelStrip}>
-            {activeCaps.rankEntries.map((entry, idx) => {
-              const active = idx === rankEntryIdx;
-              return (
-                <Pressable
-                  key={entry.id}
-                  onPress={() => setRankEntryIdx(idx)}
+                  onPress={() => setSelectedRankEntryId(entry.id)}
                   style={[
                     styles.channelPill,
                     active

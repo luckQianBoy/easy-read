@@ -1,3 +1,7 @@
+import { selectAll } from 'css-select';
+import type { AnyNode, Element } from 'domhandler';
+import { textContent } from 'domutils';
+
 import { matchTitleToUnifiedGenre } from '@/engine/discoverTaxonomy';
 import type {
   DiscoverBookItem,
@@ -27,11 +31,21 @@ const RANK_TITLE_RE =
 
 const FEATURED_TITLE_RE = /(?:精选|推荐|热门|人气|首页|最新|更新|本周|编辑|强推|必读|热推)/i;
 
+const PAGE_TEMPLATE_RE = /\{\{[^}]*\bpage\b[^}]*\}\}|<[^<>]*,[^<>]*>/i;
+const EXPLICIT_RANK_TITLE_RE = /排行|榜[单單]|榜(?:$|[\s（(·：:])|\b(?:rank(?:ing)?|leaderboard|top)(?=\b|\d)/i;
+const NEXT_PAGE_LABEL_RE = /^(?:下一?[页頁]|next\s+page)(?:\s*[›»→>]+)?$/i;
+const ENABLED_LINK_SELECTOR = '[href]:not([aria-disabled="true" i], [disabled])';
+const NAV_LINK_SELECTOR = ':is(nav, header, [role="navigation"], .nav, .navbar, .menu, #nav, #menu)';
+
 const PLACEHOLDER_COVER_RE =
   /(?:^|[/_-])(?:no[-_]?cover|no[-_]?pic|no[-_]?img|default[-_]?cover|blank|spacer|loading)\.(?:jpg|jpeg|png|gif|webp)(?:\?|$)/i;
 
 export function isRankExploreTitle(title: string): boolean {
   return RANK_TITLE_RE.test(title.trim());
+}
+
+export function isExplicitDiscoverRankTitle(title: string): boolean {
+  return EXPLICIT_RANK_TITLE_RE.test(title.trim());
 }
 
 export interface RawExploreItem {
@@ -185,10 +199,7 @@ function isLikelyBookTitleNoise(title: string, url: string): boolean {
   const clean = title.trim();
   if (!clean) return true;
   // Direct single-book link with no pagination placeholder
-  if (
-    SINGLE_BOOK_URL_RE.test(url) &&
-    !/\{\{[^}]*\bpage\b[^}]*\}\}|<[^<>]*,[^<>]*>/i.test(url)
-  ) {
+  if (SINGLE_BOOK_URL_RE.test(url) && !PAGE_TEMPLATE_RE.test(url)) {
     return true;
   }
   // Book titles enclosed in 《...》 stuffed into exploreUrl
@@ -305,12 +316,55 @@ function sanitizeCoverUrl(baseUrl: string, rawCover: string): string | null {
   return resolved;
 }
 
+function resolveDiscoverLink(baseUrl: string, href: string): string | undefined {
+  try {
+    const base = new URL(baseUrl);
+    const url = new URL(href, base);
+    if (
+      !/^https?:$/.test(url.protocol) ||
+      url.origin !== base.origin ||
+      url.username ||
+      url.password ||
+      (url.pathname === base.pathname && url.search === base.search)
+    ) {
+      return undefined;
+    }
+    url.hash = '';
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function findDiscoverNextPage(root: AnyNode, baseUrl: string): string | undefined {
+  for (const link of selectAll<AnyNode, Element>(`:is(link, a)[rel~="next" i]${ENABLED_LINK_SELECTOR}`, root)) {
+    const url = resolveDiscoverLink(baseUrl, link.attribs.href);
+    if (url) return url;
+  }
+
+  for (const link of selectAll<AnyNode, Element>(`a${ENABLED_LINK_SELECTOR}`, root)) {
+    const labels = [link.attribs['aria-label'], link.attribs.title, textContent(link)];
+    if (!labels.some((label) => label && NEXT_PAGE_LABEL_RE.test(label.trim()))) continue;
+    const url = resolveDiscoverLink(baseUrl, link.attribs.href);
+    if (url) return url;
+  }
+}
+
+function findDiscoverRanking(root: AnyNode, baseUrl: string, sourceId: string): DiscoverEntry | undefined {
+  for (const link of selectAll<AnyNode, Element>(`${NAV_LINK_SELECTOR} a${ENABLED_LINK_SELECTOR}`, root)) {
+    const title = textContent(link).trim() || link.attribs['aria-label']?.trim() || '';
+    if (!isExplicitDiscoverRankTitle(title) || title.length > 24) continue;
+    const url = resolveDiscoverLink(baseUrl, link.attribs.href);
+    if (url) return { id: `legado:ranking:${sourceId}:${url}`, title, kind: 'legado_ranking_link', url };
+  }
+}
+
 export async function fetchLegadoExplorePage(
   record: BookSourceRecord,
   entryUrl: string,
   page = 1,
   fetcher: RequestFetcher = executeLegadoRequest,
-  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+  options: { timeoutMs?: number; signal?: AbortSignal; nextPageUrl?: string } = {}
 ): Promise<DiscoverFeedResult> {
   const raw = parseRawLegadoSourceSafe(record);
   if (!raw) {
@@ -321,16 +375,23 @@ export async function fetchLegadoExplorePage(
     throw new Error(`书源「${record.name}」缺少发现列表解析规则`);
   }
 
+  const supportsPagination = PAGE_TEMPLATE_RE.test(entryUrl);
   const req = buildLegadoRequest(raw.bookSourceUrl, entryUrl, raw.header, {
     key: '',
     page,
   });
+  const nextUrl = page > 1 && !supportsPagination && req.method === 'GET' ? options.nextPageUrl : undefined;
+  if (nextUrl) req.url = nextUrl;
   const res = await fetcher(req, options.timeoutMs ?? 8000, options.signal);
+  if (page > 1 && (supportsPagination || nextUrl) && (res.status === 404 || res.status === 410)) {
+    return { items: [], hasMore: false, latencyMs: res.latencyMs };
+  }
   if (res.status < 200 || res.status >= 400 || !res.text) {
     throw new Error(`书源请求失败（HTTP ${res.status || '超时'}）`);
   }
 
-  const ctx = createEvalContext(res.text, res.url || raw.bookSourceUrl);
+  const pageUrl = res.url || req.url;
+  const ctx = createEvalContext(res.text, pageUrl);
   const nodes = evaluateListRule(ctx, rule.bookList);
   const items: DiscoverBookItem[] = [];
   const seen = new Set<string>();
@@ -341,15 +402,14 @@ export async function fetchLegadoExplorePage(
     if (!title || !rawBookUrl) continue;
 
     const cleanBookUrl = rawBookUrl.replace(/,\s*\{[\s\S]*\}\s*$/, '').trim();
-    const bookUrl = resolveUrl(res.url || raw.bookSourceUrl, cleanBookUrl);
+    const bookUrl = resolveUrl(pageUrl, cleanBookUrl);
     const dedupKey = `${title.trim()}::${bookUrl}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
     const author = cleanAuthor(evaluateStringRule(itemCtx, rule.author));
-    const resolvedBase = res.url || raw.bookSourceUrl;
     const primaryCover = evaluateStringRule(itemCtx, rule.coverUrl);
-    let coverUrl = primaryCover ? sanitizeCoverUrl(resolvedBase, primaryCover) : null;
+    let coverUrl = primaryCover ? sanitizeCoverUrl(pageUrl, primaryCover) : null;
     if (!coverUrl && itemCtx.kind === 'html') {
       for (const fallbackRule of [
         'img@data-original',
@@ -359,7 +419,7 @@ export async function fetchLegadoExplorePage(
         'img@src',
       ]) {
         const candidate = evaluateStringRule(itemCtx, fallbackRule);
-        const sanitized = candidate ? sanitizeCoverUrl(resolvedBase, candidate) : null;
+        const sanitized = candidate ? sanitizeCoverUrl(pageUrl, candidate) : null;
         if (sanitized) {
           coverUrl = sanitized;
           break;
@@ -385,10 +445,13 @@ export async function fetchLegadoExplorePage(
     });
   }
 
-  const supportsPagination = /\{\{[^}]*\bpage\b[^}]*\}\}|<[^<>]*,[^<>]*>/i.test(entryUrl);
+  const html = ctx.kind === 'html' && req.method === 'GET' && items.length > 0 ? ctx.htmlNode : undefined;
+  const nextPageUrl = html && !supportsPagination ? findDiscoverNextPage(html, pageUrl) : undefined;
   return {
     items,
-    hasMore: supportsPagination && items.length >= 6,
+    hasMore: items.length > 0 && (supportsPagination || Boolean(nextPageUrl)),
+    nextPageUrl,
+    rankingEntry: html && page === 1 ? findDiscoverRanking(html, pageUrl, record.id) : undefined,
     latencyMs: res.latencyMs,
   };
 }

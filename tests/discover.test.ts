@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   clearDiscoverFeedCache,
+  getDiscoverRankChannels,
   listDiscoverableSources,
   loadDiscoverFeed,
   markDiscoverSourceHealth,
+  raceFastestDiscoverSource,
 } from '../src/engine/discoverService';
 import {
   buildUnifiedGenreSummaries,
@@ -175,6 +177,121 @@ describe('Legado exploreUrl parser & discover engine', () => {
     ]);
   });
 
+  it('merges channels by URL and only numbers explicitly ranked feeds', () => {
+    const source = makeLegadoSource({
+      exploreUrl: [
+        '编辑推荐::/featured/{{page}}',
+        '热门推荐::/hot/{{page}}',
+        '人气榜::/hot/{{page}}',
+        '完本榜::/finish/{{page}}',
+      ].join('\n'),
+    });
+    const channels = getDiscoverRankChannels(inspectLegadoDiscoverCapabilities(source)!);
+    expect(channels.map(({ entry, isRanked }) => [entry.title, isRanked])).toEqual([
+      ['人气榜', true],
+      ['完本榜', true],
+      ['编辑推荐', false],
+    ]);
+
+    const recommendations = makeLegadoSource({ exploreUrl: '热门推荐::/hot/{{page}}' });
+    expect(getDiscoverRankChannels(inspectLegadoDiscoverCapabilities(recommendations)!)).toEqual([
+      { entry: expect.objectContaining({ title: '热门推荐' }), isRanked: false },
+    ]);
+  });
+
+  it('follows a short category feed and a ranking found in site navigation', async () => {
+    clearDiscoverFeedCache();
+    const source = makeLegadoSource({ exploreUrl: '玄幻::/genres/fantasy/first.html' });
+    const caps = inspectLegadoDiscoverCapabilities(source)!;
+    const category = caps.categoryGroups[0].entries[0];
+    const baseUrl = source.url;
+    const book = (id: number) =>
+      `<div class="book-item"><a href="/book/${id}" class="title">作品 ${id}</a></div>`;
+    const pages: Record<string, string> = {
+      '/genres/fantasy/first.html': `
+        <nav><a href="../../charts/overall">排行榜</a></nav>
+        ${book(1)}<a href="second.html#books">下一页 »</a>`,
+      '/genres/fantasy/second.html': `${book(2)}<a href="invalid.html" aria-disabled="true">下一页</a>`,
+      '/genres/fantasy/changed.html': book(3),
+      '/charts/overall': `<link rel="next" href="?offset=10">${book(4)}`,
+      '/charts/overall?offset=10': book(5),
+    };
+    const mockFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const { pathname, search } = new URL(String(input));
+      const html = pages[`${pathname}${search}`];
+      expect(html).toBeDefined();
+      return new Response(html);
+    });
+
+    try {
+      const first = await loadDiscoverFeed(source, category);
+      expect(first.items).toHaveLength(1);
+      expect(first.hasMore).toBe(true);
+      expect(first.nextPageUrl).toBe(`${baseUrl}/genres/fantasy/second.html`);
+      expect(first.rankingEntry).toMatchObject({ title: '排行榜', url: `${baseUrl}/charts/overall` });
+
+      const next = await loadDiscoverFeed(source, category, 2, [], { nextPageUrl: first.nextPageUrl });
+      expect(next.items[0].title).toBe('作品 2');
+      expect(next.hasMore).toBe(false);
+      const changed = await loadDiscoverFeed(source, category, 2, [], {
+        nextPageUrl: `${baseUrl}/genres/fantasy/changed.html`,
+      });
+      expect(changed.items[0].title).toBe('作品 3');
+
+      const channels = getDiscoverRankChannels(caps, first.rankingEntry);
+      expect(channels.map(({ entry, isRanked }) => [entry.title, isRanked])).toEqual([
+        ['玄幻', false],
+        ['排行榜', true],
+      ]);
+      const ranked = await loadDiscoverFeed(source, channels[1].entry);
+      expect(ranked.items[0].title).toBe('作品 4');
+      expect(ranked.nextPageUrl).toBe(`${baseUrl}/charts/overall?offset=10`);
+      const rankedNext = await loadDiscoverFeed(source, channels[1].entry, 2, [], {
+        nextPageUrl: ranked.nextPageUrl,
+      });
+      expect(rankedNext.items[0].title).toBe('作品 5');
+      expect(rankedNext.hasMore).toBe(false);
+
+      const configured = inspectLegadoDiscoverCapabilities(makeLegadoSource())!;
+      expect(getDiscoverRankChannels(configured, first.rankingEntry)).toEqual(getDiscoverRankChannels(configured));
+    } finally {
+      mockFetch.mockRestore();
+      clearDiscoverFeedCache();
+    }
+  });
+
+  it('ignores cross-origin and self-referencing links and requires a navigation link for a ranking', async () => {
+    const source = makeLegadoSource();
+    const result = await fetchLegadoExplorePage(source, '/list', 1, async (req) => ({
+      status: 200,
+      url: req.url,
+      contentType: 'text/html',
+      latencyMs: 1,
+      text: `<link rel="next" href="//other.example.com/list/2">
+        <nav><a href="https://other.example.com/ranking">排行榜</a></nav>
+        <div class="book-item"><a href="/book/1" class="title">作品 1</a></div>
+        <a href="/unrelated-ranking">排行榜</a>
+        <a href="#books">下一页</a><a href="javascript:void(0)">下一页</a>`,
+    }));
+    expect(result.items).toHaveLength(1);
+    expect(result.hasMore).toBe(false);
+    expect(result.nextPageUrl).toBeUndefined();
+    expect(result.rankingEntry).toBeUndefined();
+  });
+
+  it.each([404, 410])('ends pagination on HTTP %s for a subsequent page', async (status) => {
+    const source = makeLegadoSource();
+    const missingPage = async () => ({ status, url: '', text: '', contentType: '', latencyMs: 1 });
+    await expect(fetchLegadoExplorePage(source, '/list/{{page}}', 2, missingPage)).resolves.toMatchObject({
+      items: [],
+      hasMore: false,
+    });
+    await expect(fetchLegadoExplorePage(source, '/list', 2, missingPage, {
+      nextPageUrl: `${source.url}/list/2`,
+    })).resolves.toMatchObject({ items: [], hasMore: false });
+    await expect(fetchLegadoExplorePage(source, '/list', 1, missingPage)).rejects.toThrow(`HTTP ${status}`);
+  });
+
   it('inspects Legado capabilities and fetches paginated explore items', async () => {
     const source = makeLegadoSource();
     const caps = inspectLegadoDiscoverCapabilities(source);
@@ -183,6 +300,7 @@ describe('Legado exploreUrl parser & discover engine', () => {
     expect(caps!.categoryGroups[0].entries.map((e) => e.title)).toEqual(['玄幻奇幻', '轻小说']);
 
     const mockHtml = `
+      <link rel="next" href="/ignored-page-link">
       <div class="book-item">
         <a href="/book/101"><span class="title">诡秘之主</span></a>
         <span class="author">作者：爱潜水的乌贼</span>
@@ -205,9 +323,12 @@ describe('Legado exploreUrl parser & discover engine', () => {
           contentType: 'text/html',
           latencyMs: 42,
         };
-      }
+      },
+      { nextPageUrl: `${source.url}/ignored-page-link` }
     );
     expect(res.items).toHaveLength(1);
+    expect(res.hasMore).toBe(true);
+    expect(res.nextPageUrl).toBeUndefined();
     expect(res.items[0].title).toBe('诡秘之主');
     expect(res.items[0].author).toBe('爱潜水的乌贼');
     expect(res.items[0].coverUrl).toBe('https://novel.example.com/covers/101.jpg');
@@ -252,6 +373,14 @@ describe('Venera comic discover engine & unified discover service', () => {
     const discoverableComics = listDiscoverableSources([novelSrc, record], 'comic');
     expect(discoverableComics).toHaveLength(1);
     expect(discoverableComics[0].source.id).toBe(record.id);
+    expect(getDiscoverRankChannels(caps!).map(({ entry, isRanked }) => [entry.title, isRanked])).toEqual([
+      ['日榜', true],
+      ['周榜', true],
+      ['人气排行', true],
+      ['首页精选', false],
+    ]);
+    const winner = await raceFastestDiscoverSource(discoverableComics);
+    expect(winner?.entry.title).toBe('日榜');
 
     const unified = await loadDiscoverFeed(record, caps!.featuredEntries[0], 1);
     expect(unified.sections).toHaveLength(2);
