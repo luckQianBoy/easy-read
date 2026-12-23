@@ -48,15 +48,12 @@ import {
   hydrateDiscoverSourceHealth,
   listDiscoverableSources,
   loadDiscoverFeed,
+  loadSourceCategoryGroups,
   raceFastestDiscoverSource,
 } from '@/engine/discoverService';
-import {
-  buildUnifiedGenreSummaries,
-  resolveCandidatesForUnifiedGenre,
-  type UnifiedGenreCandidate,
-} from '@/engine/discoverTaxonomy';
 import type {
   DiscoverBookItem,
+  DiscoverCategoryGroup,
   DiscoverEntry,
   DiscoverFeedResult,
   DiscoverSection,
@@ -226,8 +223,14 @@ export default function DiscoverScreen() {
 
   const [selectedRankEntryId, setSelectedRankEntryId] = useState<string | null>(null);
   const [discoveredRankings, setDiscoveredRankings] = useState<Record<string, DiscoverEntry>>({});
-  const [selectedGenreId, setSelectedGenreId] = useState<string | null>(null);
-  const [selectedGenreSourceId, setSelectedGenreSourceId] = useState<string | null>(null);
+  const [sourceCatGroupIdx, setSourceCatGroupIdx] = useState(0);
+  const [sourceCatEntryIdx, setSourceCatEntryIdx] = useState(0);
+  const [categoryExpanded, setCategoryExpanded] = useState(false);
+  const [dynamicCatState, setDynamicCatState] = useState<{
+    sourceId: string;
+    loading: boolean;
+    groups: DiscoverCategoryGroup[] | null;
+  }>({ sourceId: '', loading: false, groups: null });
   const [selectedFilterValues, setSelectedFilterValues] = useState<string[]>([]);
 
   const [feedState, setFeedState] = useState<{
@@ -305,36 +308,81 @@ export default function DiscoverScreen() {
     rankChannels.find(({ entry }) => entry.id === selectedRankEntryId) ?? rankChannels[0];
   const showRankNumbers = subTab === 'rank' && activeRankChannel?.isRanked === true;
 
-  const unifiedGenres = useMemo(
-    () => buildUnifiedGenreSummaries(activePool, bookType).filter((g) => g.matchCount > 0),
-    [activePool, bookType]
-  );
-
-  const activeGenreId = useMemo(() => {
-    if (unifiedGenres.length === 0) return null;
-    if (selectedGenreId && unifiedGenres.some((g) => g.genre.id === selectedGenreId)) {
-      return selectedGenreId;
+  // Live-fetch dynamic categories (e.g. Venera `type: 'dynamic'` loaders) for the active source
+  useEffect(() => {
+    if (
+      !prefsLoaded ||
+      subTab !== 'category' ||
+      !activeSource ||
+      !activeCaps?.hasDynamicCategories
+    ) {
+      return;
     }
-    return unifiedGenres[0].genre.id;
-  }, [unifiedGenres, selectedGenreId]);
+    const targetSource = activeSource;
+    const targetCaps = activeCaps;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setDynamicCatState((prev) =>
+        prev.sourceId === targetSource.id && prev.groups
+          ? prev
+          : { sourceId: targetSource.id, loading: true, groups: null }
+      );
+      void loadSourceCategoryGroups(targetSource, targetCaps, {
+        timeoutMs: 8000,
+        signal: controller.signal,
+      })
+        .then((groups) => {
+          if (controller.signal.aborted) return;
+          setDynamicCatState({ sourceId: targetSource.id, loading: false, groups });
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setDynamicCatState({
+            sourceId: targetSource.id,
+            loading: false,
+            groups: targetCaps.categoryGroups,
+          });
+        });
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [prefsLoaded, subTab, activeSource, activeCaps]);
 
-  const genreCandidates: UnifiedGenreCandidate[] = useMemo(() => {
-    if (!activeGenreId) return [];
-    return resolveCandidatesForUnifiedGenre(activePool, bookType, activeGenreId, activeSource?.id);
-  }, [activePool, bookType, activeGenreId, activeSource?.id]);
+  const sourceCategoryGroups: DiscoverCategoryGroup[] = useMemo(() => {
+    if (!activeSource || !activeCaps) return [];
+    const baseGroups =
+      dynamicCatState.sourceId === activeSource.id && dynamicCatState.groups
+        ? dynamicCatState.groups
+        : activeCaps.categoryGroups;
+    if (baseGroups.length > 0) return baseGroups;
+    const fallbackEntries =
+      activeCaps.rankEntries.length > 0 ? activeCaps.rankEntries : activeCaps.featuredEntries;
+    return fallbackEntries.length > 0 ? [{ title: '全部频道', entries: fallbackEntries }] : [];
+  }, [activeSource, activeCaps, dynamicCatState]);
 
-  const genreCandidateIdx = Math.max(
-    0,
-    genreCandidates.findIndex(({ source }) => source.id === selectedGenreSourceId)
+  const activeSourceCatGroup =
+    sourceCategoryGroups[sourceCatGroupIdx] ?? sourceCategoryGroups[0] ?? null;
+  const activeSourceCatEntry =
+    activeSourceCatGroup?.entries[sourceCatEntryIdx] ??
+    activeSourceCatGroup?.entries[0] ??
+    null;
+
+  const loadingDynamicCats = Boolean(
+    activeSource &&
+      activeCaps?.hasDynamicCategories &&
+      dynamicCatState.sourceId === activeSource.id &&
+      dynamicCatState.loading
   );
-  const activeGenreCandidate = genreCandidates[genreCandidateIdx] ?? null;
 
-  const effectiveSource =
-    subTab === 'category' && activeGenreCandidate ? activeGenreCandidate.source : activeSource;
-  const effectiveCaps =
-    subTab === 'category' && activeGenreCandidate
-      ? activeGenreCandidate.sourceItem.capabilities
-      : activeCaps;
+  const totalSourceCategoryCount = useMemo(
+    () => sourceCategoryGroups.reduce((sum, g) => sum + g.entries.length, 0),
+    [sourceCategoryGroups]
+  );
+
+  const effectiveSource = activeSource;
+  const effectiveCaps = activeCaps;
 
   const allCategoryEntries = useMemo(
     () => effectiveCaps?.categoryGroups.flatMap((g) => g.entries) ?? [],
@@ -351,8 +399,7 @@ export default function DiscoverScreen() {
 
   const activeEntry: DiscoverEntry | null = useMemo(() => {
     if (subTab === 'category') {
-      if (activeGenreCandidate) return activeGenreCandidate.entry;
-      return allCategoryEntries[0] ?? null;
+      return activeSourceCatEntry ?? allCategoryEntries[0] ?? null;
     }
     if (subTab === 'rank') {
       return activeRankChannel?.entry ?? null;
@@ -361,7 +408,7 @@ export default function DiscoverScreen() {
   }, [
     subTab,
     activeRankChannel,
-    activeGenreCandidate,
+    activeSourceCatEntry,
     allCategoryEntries,
   ]);
 
@@ -382,32 +429,9 @@ export default function DiscoverScreen() {
     activePoolRef.current = activePool;
   }, [activePool]);
 
-  const genreCandidatesRef = useRef<UnifiedGenreCandidate[]>(genreCandidates);
-  useEffect(() => {
-    genreCandidatesRef.current = genreCandidates;
-  }, [genreCandidates]);
-
   const tryAutoFailover = useCallback(
     (failedSourceId: string, currentType: 'novel' | 'comic', currentSubTab: SubTabId): boolean => {
       if (currentSubTab === 'blindbox') return false;
-      if (currentSubTab === 'category') {
-        const cands = genreCandidatesRef.current;
-        if (autoTriesRef.current[currentType] >= Math.min(6, cands.length - 1)) return false;
-        const next = cands.find((c) => {
-          if (c.source.id === failedSourceId) return false;
-          const h = getDiscoverSourceHealth(c.source.id);
-          return h?.status !== 'fail';
-        });
-        if (!next) return false;
-        autoTriesRef.current[currentType] += 1;
-        setAutoSwitchHint(
-          `当前分类源无响应，已自动切换至「${next.source.name} · ${next.entry.title}」`
-        );
-        setSelectedGenreSourceId(next.source.id);
-        setSelectedFilterValues([]);
-        return true;
-      }
-
       if (pinnedByUserRef.current[currentType]) return false;
       if (autoTriesRef.current[currentType] >= 6) return false;
       const nextCandidate = activePoolRef.current.find((item) => {
@@ -422,7 +446,9 @@ export default function DiscoverScreen() {
       );
       setSelectedSourceIdByType((prev) => ({ ...prev, [currentType]: nextCandidate.source.id }));
       setSelectedRankEntryId(null);
-      setSelectedGenreSourceId(null);
+      setSourceCatGroupIdx(0);
+      setSourceCatEntryIdx(0);
+      setCategoryExpanded(false);
       setSelectedFilterValues([]);
       return true;
     },
@@ -476,10 +502,6 @@ export default function DiscoverScreen() {
 
         if (page === 1 && entry.kind !== 'legado_ranking_link') {
           rememberDiscoveredRanking(source, res.rankingEntry);
-          if (currentSubTab === 'category' && res.items.length > 0) {
-            // Health updates can reorder candidates while this category is still open.
-            setSelectedGenreSourceId(source.id);
-          }
           schedulePersistHealth();
           if (res.items.length === 0 && mode === 'initial') {
             if (tryAutoFailover(source.id, currentType, currentSubTab)) {
@@ -489,7 +511,7 @@ export default function DiscoverScreen() {
             autoTriesRef.current[currentType] = 0;
             setAutoSwitchHint(null);
             // Remember the working discover source automatically so next cold launch opens it directly
-            if (currentSubTab !== 'category' && selectedSourceRef.current[currentType] !== source.id) {
+            if (selectedSourceRef.current[currentType] !== source.id) {
               const nextIds = { ...selectedSourceRef.current, [currentType]: source.id };
               selectedSourceRef.current = nextIds;
               setSelectedSourceIdByType(nextIds);
@@ -867,8 +889,9 @@ export default function DiscoverScreen() {
     setBookType(nextType);
     setSubTab('rank');
     setSelectedRankEntryId(null);
-    setSelectedGenreId(null);
-    setSelectedGenreSourceId(null);
+    setSourceCatGroupIdx(0);
+    setSourceCatEntryIdx(0);
+    setCategoryExpanded(false);
     setSelectedFilterValues([]);
     setBlindboxItem(null);
     seenBlindboxRef.current.titles.clear();
@@ -889,7 +912,9 @@ export default function DiscoverScreen() {
     setSelectedSourceIdByType(nextIds);
     if (subTab === 'blindbox') setBlindboxSourceId(sourceId);
     setSelectedRankEntryId(null);
-    setSelectedGenreSourceId(null);
+    setSourceCatGroupIdx(0);
+    setSourceCatEntryIdx(0);
+    setCategoryExpanded(false);
     setSelectedFilterValues([]);
     setBlindboxItem(null);
     setSourceSheetVisible(false);
@@ -901,13 +926,6 @@ export default function DiscoverScreen() {
   };
 
   const handleTryNextAvailableSource = () => {
-    if (subTab === 'category' && genreCandidates.length > 1) {
-      autoTriesRef.current[bookType] = 0;
-      const nextIdx = (genreCandidateIdx + 1) % genreCandidates.length;
-      setSelectedGenreSourceId(genreCandidates[nextIdx].source.id);
-      setSelectedFilterValues([]);
-      return;
-    }
     pinnedByUserRef.current[bookType] = false;
     autoTriesRef.current[bookType] = 0;
     const currentId = effectiveSource?.id ?? '';
@@ -1573,95 +1591,205 @@ export default function DiscoverScreen() {
           </ScrollView>
         )}
 
-        {/* Unified Standard Category Tags + Venera filter options */}
-        {subTab === 'category' && unifiedGenres.length > 0 && (
+        {/* Source's Own Real Categories + Venera filter options */}
+        {subTab === 'category' && activeSource && (
           <View style={[styles.categoryPanel, { backgroundColor: cardBg, borderColor: dividerColor }]}>
-            <View style={styles.categoryWrap}>
-              {unifiedGenres.map(({ genre }) => {
-                const active = activeGenreId === genre.id;
-                return (
+            <View style={styles.catHeaderRow}>
+              <Text style={[styles.catHeaderTitle, { color: subTextColor }]} numberOfLines={1}>
+                {activeSource.name} · 共 {totalSourceCategoryCount} 个分类
+              </Text>
+              <View style={styles.catHeaderActions}>
+                {activeSourceCatGroup && activeSourceCatGroup.entries.length > 10 && (
                   <Pressable
-                    key={genre.id}
-                    onPress={() => {
-                      autoTriesRef.current[bookType] = 0;
-                      setAutoSwitchHint(null);
-                      setSelectedGenreId(genre.id);
-                      setSelectedGenreSourceId(null);
-                      setSelectedFilterValues([]);
-                    }}
-                    style={[
-                      styles.catTag,
-                      active
-                        ? { backgroundColor: '#007AFF', borderColor: '#007AFF' }
-                        : { backgroundColor: subCardBg, borderColor: 'transparent' },
-                    ]}>
-                    <Text
-                      style={[
-                        styles.catTagText,
-                        { color: active ? '#FFFFFF' : textColor },
-                      ]}>
-                      {genre.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {activeGenreCandidate && (
-              <View style={[styles.genreSourceBar, { borderTopColor: dividerColor }]}>
-                <Text style={[styles.genreSourceText, { color: subTextColor }]} numberOfLines={1}>
-                  通道：{activeGenreCandidate.source.name} · {activeGenreCandidate.entry.title}
-                </Text>
-                {genreCandidates.length > 1 && (
-                  <Pressable
-                    onPress={handleTryNextAvailableSource}
+                    onPress={() => setCategoryExpanded((v) => !v)}
                     style={[styles.genreSwapBtn, { backgroundColor: subCardBg }]}>
                     <Text style={styles.genreSwapBtnText}>
-                      换源 ({genreCandidateIdx + 1}/{genreCandidates.length})
+                      {categoryExpanded
+                        ? '收起'
+                        : `展开 (${activeSourceCatGroup.entries.length})`}
                     </Text>
                   </Pressable>
                 )}
+                {activePool.length > 1 && (
+                  <Pressable
+                    onPress={() => setSourceSheetVisible(true)}
+                    style={[styles.genreSwapBtn, { backgroundColor: subCardBg }]}>
+                    <Text style={styles.genreSwapBtnText}>切换源</Text>
+                  </Pressable>
+                )}
+              </View>
+            </View>
+
+            {loadingDynamicCats && (
+              <View style={styles.dynamicCatLoadingRow}>
+                <ActivityIndicator size="small" color="#007AFF" />
+                <Text style={[styles.genreSourceText, { color: subTextColor }]}>
+                  正在抓取「{activeSource.name}」的实时分类…
+                </Text>
               </View>
             )}
 
-            {effectiveCaps && effectiveCaps.categoryOptions.length > 0 && (
-              <View style={[styles.filterRows, { borderTopColor: dividerColor }]}>
-                {effectiveCaps.categoryOptions.map((group, gIdx) => (
-                  <ScrollView
-                    key={group.id}
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    contentContainerStyle={{ gap: 6 }}>
-                    {group.options.map((choice) => {
-                      const active = activeFilterValues[gIdx] === choice.value;
-                      return (
-                        <Pressable
-                          key={`${group.id}:${choice.value}`}
-                          onPress={() => {
-                            const next = [...activeFilterValues];
-                            next[gIdx] = choice.value;
-                            setSelectedFilterValues(next);
-                          }}
-                          style={[
-                            styles.filterChip,
-                            active
-                              ? { backgroundColor: 'rgba(0,122,255,0.14)' }
-                              : { backgroundColor: 'transparent' },
-                          ]}>
-                          <Text
-                            style={[
-                              styles.filterChipText,
-                              { color: active ? '#007AFF' : subTextColor },
-                            ]}>
-                            {choice.label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </ScrollView>
-                ))}
-              </View>
+            {/* Multi-group strip (e.g. 题材 / 地区 / 男频 / 女频) */}
+            {sourceCategoryGroups.length > 1 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: 6 }}>
+                {sourceCategoryGroups.map((group, gIdx) => {
+                  const active =
+                    (sourceCategoryGroups[sourceCatGroupIdx] ? sourceCatGroupIdx : 0) === gIdx;
+                  return (
+                    <Pressable
+                      key={`grp:${gIdx}:${group.title}`}
+                      onPress={() => {
+                        setSourceCatGroupIdx(gIdx);
+                        setSourceCatEntryIdx(0);
+                        setSelectedFilterValues([]);
+                      }}
+                      style={[
+                        styles.catGroupPill,
+                        active
+                          ? { backgroundColor: 'rgba(0,122,255,0.14)', borderColor: '#007AFF' }
+                          : { backgroundColor: 'transparent', borderColor: dividerColor },
+                      ]}>
+                      <Text
+                        style={[
+                          styles.catGroupPillText,
+                          { color: active ? '#007AFF' : subTextColor },
+                        ]}>
+                        {group.title} ({group.entries.length})
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
             )}
+
+            {/* Source's own real category tags */}
+            {activeSourceCatGroup && activeSourceCatGroup.entries.length > 0 ? (
+              !categoryExpanded && activeSourceCatGroup.entries.length > 10 ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: 7 }}>
+                  {activeSourceCatGroup.entries.map((entry, idx) => {
+                    const active = activeEntry?.id === entry.id;
+                    return (
+                      <Pressable
+                        key={entry.id}
+                        onPress={() => {
+                          autoTriesRef.current[bookType] = 0;
+                          setAutoSwitchHint(null);
+                          setSourceCatEntryIdx(idx);
+                          setSelectedFilterValues([]);
+                        }}
+                        style={[
+                          styles.catTag,
+                          active
+                            ? { backgroundColor: '#007AFF', borderColor: '#007AFF' }
+                            : { backgroundColor: subCardBg, borderColor: 'transparent' },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.catTagText,
+                            { color: active ? '#FFFFFF' : textColor },
+                          ]}>
+                          {entry.title}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : (
+                <View style={styles.categoryWrap}>
+                  {activeSourceCatGroup.entries.map((entry, idx) => {
+                    const active = activeEntry?.id === entry.id;
+                    return (
+                      <Pressable
+                        key={entry.id}
+                        onPress={() => {
+                          autoTriesRef.current[bookType] = 0;
+                          setAutoSwitchHint(null);
+                          setSourceCatEntryIdx(idx);
+                          setSelectedFilterValues([]);
+                        }}
+                        style={[
+                          styles.catTag,
+                          active
+                            ? { backgroundColor: '#007AFF', borderColor: '#007AFF' }
+                            : { backgroundColor: subCardBg, borderColor: 'transparent' },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.catTagText,
+                            { color: active ? '#FFFFFF' : textColor },
+                          ]}>
+                          {entry.title}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )
+            ) : !loadingDynamicCats ? (
+              <Text style={[styles.genreSourceText, { color: subTextColor }]}>
+                该源未提供独立分类标签，可点右上角「切换源」浏览其他源的分类。
+              </Text>
+            ) : null}
+
+            {effectiveCaps && effectiveCaps.categoryOptions.length > 0 && (() => {
+              const curCatName = activeEntry?.veneraCategory ?? activeEntry?.title ?? '';
+              const visibleRows = effectiveCaps.categoryOptions
+                .map((group, gIdx) => ({ group, gIdx }))
+                .filter(({ group }) => {
+                  if (group.showWhen && group.showWhen.length > 0) {
+                    if (!group.showWhen.includes(curCatName)) return false;
+                  }
+                  if (group.notShowWhen && group.notShowWhen.length > 0) {
+                    if (group.notShowWhen.includes(curCatName)) return false;
+                  }
+                  return true;
+                });
+              if (visibleRows.length === 0) return null;
+              return (
+                <View style={[styles.filterRows, { borderTopColor: dividerColor }]}>
+                  {visibleRows.map(({ group, gIdx }) => (
+                    <ScrollView
+                      key={group.id}
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={{ gap: 6 }}>
+                      {group.options.map((choice) => {
+                        const active = activeFilterValues[gIdx] === choice.value;
+                        return (
+                          <Pressable
+                            key={`${group.id}:${choice.value}`}
+                            onPress={() => {
+                              const next = [...activeFilterValues];
+                              next[gIdx] = choice.value;
+                              setSelectedFilterValues(next);
+                            }}
+                            style={[
+                              styles.filterChip,
+                              active
+                                ? { backgroundColor: 'rgba(0,122,255,0.14)' }
+                                : { backgroundColor: 'transparent' },
+                            ]}>
+                            <Text
+                              style={[
+                                styles.filterChipText,
+                                { color: active ? '#007AFF' : subTextColor },
+                              ]}>
+                              {choice.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </ScrollView>
+                  ))}
+                </View>
+              );
+            })()}
           </View>
         )}
 
@@ -1997,6 +2125,38 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     padding: 12,
     gap: 10,
+  },
+  catHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  catHeaderTitle: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  catHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  dynamicCatLoadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 4,
+  },
+  catGroupPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  catGroupPillText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   categoryWrap: {
     flexDirection: 'row',

@@ -155,6 +155,7 @@ interface RawVeneraInstance {
       categories?: string[];
       itemType?: string;
       categoryParams?: string[];
+      loader?: () => Promise<unknown>;
     }[];
     enableRankingPage?: boolean;
   };
@@ -1623,15 +1624,20 @@ export function inspectVeneraDiscoverCapabilities(
     });
   }
 
+  let hasDynamicCategories = false;
   if (
     instance.category &&
     Array.isArray(instance.category.parts) &&
     typeof instance.categoryComics?.load === 'function'
   ) {
     instance.category.parts.forEach((part, pIdx) => {
-      if (!part || !Array.isArray(part.categories) || part.categories.length === 0) return;
+      if (!part) return;
       // Only include category-browsable parts (skip search-only tags if itemType === 'search')
       if (part.itemType === 'search') return;
+      if (part.type === 'dynamic' && typeof part.loader === 'function') {
+        hasDynamicCategories = true;
+      }
+      if (!Array.isArray(part.categories) || part.categories.length === 0) return;
       const partName = (typeof part.name === 'string' && part.name.trim()) || `分类 ${pIdx + 1}`;
       const params = Array.isArray(part.categoryParams) ? part.categoryParams : [];
       const entries: DiscoverEntry[] = part.categories
@@ -1666,6 +1672,8 @@ export function inspectVeneraDiscoverCapabilities(
           id: `opt:${gIdx}`,
           options: choices,
           defaultValue: choices[0].value,
+          ...(Array.isArray(optGroup.showWhen) ? { showWhen: optGroup.showWhen } : {}),
+          ...(Array.isArray(optGroup.notShowWhen) ? { notShowWhen: optGroup.notShowWhen } : {}),
         });
       }
     });
@@ -1674,7 +1682,10 @@ export function inspectVeneraDiscoverCapabilities(
   // Fallback for rank tab: if source has explore pages but none matched ranking keywords, surface explore pages
   const effectiveRanks = rankEntries.length > 0 ? rankEntries : featuredEntries;
   const hasAny =
-    featuredEntries.length > 0 || effectiveRanks.length > 0 || categoryGroups.length > 0;
+    featuredEntries.length > 0 ||
+    effectiveRanks.length > 0 ||
+    categoryGroups.length > 0 ||
+    hasDynamicCategories;
   if (!hasAny) return null;
 
   const catCount = categoryGroups.reduce((sum, g) => sum + g.entries.length, 0);
@@ -1682,6 +1693,7 @@ export function inspectVeneraDiscoverCapabilities(
   if (featuredEntries.length > 0) summaryParts.push(`${featuredEntries.length} 精选`);
   if (rankEntries.length > 0) summaryParts.push(`${rankEntries.length} 榜单`);
   if (catCount > 0) summaryParts.push(`${catCount} 分类`);
+  else if (hasDynamicCategories) summaryParts.push('动态分类');
 
   return {
     sourceId: record.id,
@@ -1693,8 +1705,89 @@ export function inspectVeneraDiscoverCapabilities(
     categoryGroups,
     categoryOptions,
     summary: summaryParts.join(' · ') || '支持发现浏览',
+    hasDynamicCategories,
     hasAny: true,
   };
+}
+
+/**
+ * Live-fetches dynamic category parts (`part.type === 'dynamic'` with async `part.loader()`)
+ * from a Venera comic source so every source's real site categories can be browsed directly.
+ */
+export async function fetchVeneraDynamicCategories(
+  record: BookSourceRecord,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<DiscoverCategoryGroup[]> {
+  const envelope = parseVeneraSourceEnvelope(record);
+  if (!envelope) return [];
+
+  const handle = createVeneraInstance(envelope, record.id, {
+    timeoutMs: options.timeoutMs ?? 8000,
+    signal: options.signal,
+    persist: false,
+  });
+
+  const parts = handle.instance.category?.parts;
+  if (!Array.isArray(parts) || typeof handle.instance.categoryComics?.load !== 'function') {
+    return [];
+  }
+
+  const groups: DiscoverCategoryGroup[] = [];
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const part = parts[pIdx];
+    if (!part || part.itemType === 'search') continue;
+    if (part.type !== 'dynamic' || typeof part.loader !== 'function') continue;
+    if (options.signal?.aborted) break;
+
+    const partName = (typeof part.name === 'string' && part.name.trim()) || `动态分类 ${pIdx + 1}`;
+    try {
+      const rawRes = await part.loader();
+      const entries: DiscoverEntry[] = [];
+
+      const pushEntry = (title: string, param: string | null, idx: number) => {
+        const cleanTitle = title.trim();
+        if (!cleanTitle) return;
+        entries.push({
+          id: `venera:dcat:${record.id}:${pIdx}:${idx}:${cleanTitle}`,
+          title: cleanTitle,
+          kind: 'venera_category',
+          veneraCategory: cleanTitle,
+          veneraParam: param,
+        });
+      };
+
+      if (Array.isArray(rawRes)) {
+        rawRes.forEach((item, idx) => {
+          if (typeof item === 'string') {
+            pushEntry(item, null, idx);
+          } else if (item && typeof item === 'object') {
+            const obj = item as Record<string, unknown>;
+            const label = String(obj.label ?? obj.title ?? obj.name ?? '').trim();
+            const rawParam = obj.param ?? obj.target ?? obj.value ?? obj.id;
+            const param =
+              rawParam != null && typeof rawParam !== 'object' ? String(rawParam) : null;
+            pushEntry(label, param, idx);
+          }
+        });
+      } else if (rawRes && typeof rawRes === 'object') {
+        const obj = rawRes as Record<string, unknown>;
+        const cats = Array.isArray(obj.categories) ? obj.categories : [];
+        const params = Array.isArray(obj.categoryParams) ? obj.categoryParams : [];
+        cats.forEach((cat, idx) => {
+          const param = params[idx] != null ? String(params[idx]) : null;
+          pushEntry(String(cat ?? ''), param, idx);
+        });
+      }
+
+      if (entries.length > 0) {
+        groups.push({ title: partName, entries });
+      }
+    } catch {
+      // Skip individual failing dynamic loader so static groups still work
+    }
+  }
+
+  return groups;
 }
 
 export async function fetchVeneraExplorePage(

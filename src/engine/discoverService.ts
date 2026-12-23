@@ -1,5 +1,6 @@
 import type {
   DiscoverCapabilities,
+  DiscoverCategoryGroup,
   DiscoverEntry,
   DiscoverFeedResult,
 } from '@/engine/discoverTypes';
@@ -10,6 +11,7 @@ import {
 } from '@/engine/legadoExplore';
 import {
   fetchVeneraCategoryComics,
+  fetchVeneraDynamicCategories,
   fetchVeneraExplorePage,
   fetchVeneraRankingPage,
   inspectVeneraDiscoverCapabilities,
@@ -31,9 +33,14 @@ export interface DiscoverSourceHealth {
 }
 
 const CAPABILITIES_CACHE = new Map<string, DiscoverCapabilities | null>();
+const DYNAMIC_CATEGORY_CACHE = new Map<
+  string,
+  { cachedAt: number; groups: DiscoverCategoryGroup[] }
+>();
 const FEED_CACHE = new Map<string, { cachedAt: number; data: DiscoverFeedResult }>();
 const SOURCE_HEALTH_CACHE = new Map<string, DiscoverSourceHealth>();
 const FEED_CACHE_TTL_MS = 5 * 60 * 1000;
+const DYNAMIC_CATEGORY_TTL_MS = 30 * 60 * 1000;
 const HEALTH_TTL_MS = 24 * 60 * 60 * 1000;
 
 // Known overseas / GFW-restricted or login-gated sources (still usable manually with VPN/login,
@@ -223,7 +230,52 @@ export function buildFeedCacheKey(
 
 export function clearDiscoverFeedCache(): void {
   FEED_CACHE.clear();
+  DYNAMIC_CATEGORY_CACHE.clear();
   SOURCE_HEALTH_CACHE.clear();
+}
+
+/**
+ * Resolves a source's own real category groups: static categories from capabilities
+ * merged with live-fetched dynamic categories (for Venera sources with `type: 'dynamic'` loaders).
+ */
+export async function loadSourceCategoryGroups(
+  record: BookSourceRecord,
+  capabilities: DiscoverCapabilities,
+  options: { forceRefresh?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<DiscoverCategoryGroup[]> {
+  if (capabilities.engine !== 'venera' || !capabilities.hasDynamicCategories) {
+    return capabilities.categoryGroups;
+  }
+
+  const cacheKey = `${record.id}:${record.updatedAt}`;
+  if (!options.forceRefresh) {
+    const hit = DYNAMIC_CATEGORY_CACHE.get(cacheKey);
+    if (hit && Date.now() - hit.cachedAt < DYNAMIC_CATEGORY_TTL_MS) {
+      return hit.groups;
+    }
+  }
+
+  const dynamicGroups = await fetchVeneraDynamicCategories(record, options);
+  const merged: DiscoverCategoryGroup[] = [...capabilities.categoryGroups];
+  const existingTitles = new Set(merged.map((g) => g.title));
+  for (const dg of dynamicGroups) {
+    if (existingTitles.has(dg.title)) {
+      const target = merged.find((g) => g.title === dg.title);
+      if (target) {
+        const seenEntry = new Set(target.entries.map((e) => e.title));
+        const fresh = dg.entries.filter((e) => !seenEntry.has(e.title));
+        target.entries = [...target.entries, ...fresh];
+      }
+    } else {
+      merged.push(dg);
+      existingTitles.add(dg.title);
+    }
+  }
+
+  if (dynamicGroups.length > 0) {
+    DYNAMIC_CATEGORY_CACHE.set(cacheKey, { cachedAt: Date.now(), groups: merged });
+  }
+  return merged;
 }
 
 export async function loadDiscoverFeed(

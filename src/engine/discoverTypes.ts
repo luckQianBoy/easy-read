@@ -28,6 +28,8 @@ export interface DiscoverOptionGroup {
   id: string;
   options: DiscoverOptionChoice[];
   defaultValue: string;
+  showWhen?: string[];
+  notShowWhen?: string[];
 }
 
 export interface DiscoverCategoryGroup {
@@ -46,6 +48,7 @@ export interface DiscoverCapabilities {
   categoryOptions: DiscoverOptionGroup[];
   summary: string;
   hasDedicatedExploreRule?: boolean;
+  hasDynamicCategories?: boolean;
   hasAny: boolean;
 }
 

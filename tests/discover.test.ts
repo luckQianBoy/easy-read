@@ -6,6 +6,7 @@ import {
   getDiscoverRankChannels,
   listDiscoverableSources,
   loadDiscoverFeed,
+  loadSourceCategoryGroups,
   markDiscoverSourceHealth,
   raceFastestDiscoverSource,
 } from '../src/engine/discoverService';
@@ -557,5 +558,65 @@ describe('Venera comic discover engine & unified discover service', () => {
     const afterProbe = listDiscoverableSources([picacg, baozi, dm5], 'comic');
     expect(afterProbe[0].source.id).toBe('v_dm5');
     expect(afterProbe[1].source.id).toBe('v_baozi');
+  });
+
+  it('fetches dynamic Venera categories via part.loader() and preserves optionList showWhen/notShowWhen', async () => {
+    clearDiscoverFeedCache();
+    const dynamicScript = `
+      class DynamicCatSource extends ComicSource {
+        name = "动态分类漫画";
+        key = "dynamic_cat_demo";
+        version = "1.0.0";
+        url = "https://dyn.example.com";
+        category = {
+          title: "分类",
+          parts: [
+            {
+              name: "地区",
+              type: "fixed",
+              categories: ["国漫", "日漫"],
+              itemType: "category",
+              categoryParams: ["cn", "jp"]
+            },
+            {
+              name: "热门题材",
+              type: "dynamic",
+              itemType: "category",
+              loader: async () => [
+                { label: "机甲科幻", param: "mecha" },
+                { label: "美食日常", param: "food" }
+              ]
+            }
+          ]
+        };
+        categoryComics = {
+          load: async (category, param, options, page) => ({
+            comics: [{ id: "1", title: category + ":" + param, subTitle: "作者" }],
+            maxPage: 1
+          }),
+          optionList: [
+            { options: ["all-全部", "done-完结"], showWhen: ["国漫", "机甲科幻"] }
+          ]
+        };
+      }
+    `;
+    const record = buildVeneraBookSourceRecord(dynamicScript, {
+      groupName: 'Venera 测试',
+      sourceUrl: 'https://dyn.example.com/demo.js',
+    });
+    const caps = inspectVeneraDiscoverCapabilities(record);
+    expect(caps).not.toBeNull();
+    expect(caps!.hasDynamicCategories).toBe(true);
+    expect(caps!.categoryGroups).toHaveLength(1);
+    expect(caps!.categoryOptions[0].showWhen).toEqual(['国漫', '机甲科幻']);
+
+    const mergedGroups = await loadSourceCategoryGroups(record, caps!);
+    expect(mergedGroups).toHaveLength(2);
+    expect(mergedGroups[0].title).toBe('地区');
+    expect(mergedGroups[1].title).toBe('热门题材');
+    expect(mergedGroups[1].entries.map((e) => `${e.title}:${e.veneraParam}`)).toEqual([
+      '机甲科幻:mecha',
+      '美食日常:food',
+    ]);
   });
 });
