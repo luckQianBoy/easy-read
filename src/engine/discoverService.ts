@@ -231,10 +231,17 @@ export async function loadDiscoverFeed(
   entry: DiscoverEntry,
   page = 1,
   filterOptions: string[] = [],
-  options: { forceRefresh?: boolean; timeoutMs?: number; signal?: AbortSignal; nextPageUrl?: string } = {}
+  options: {
+    forceRefresh?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    nextPageUrl?: string;
+    trackSourceHealth?: boolean;
+  } = {}
 ): Promise<DiscoverFeedResult> {
   const cacheKey = buildFeedCacheKey(record.id, entry, page, filterOptions, options.nextPageUrl);
-  const tracksSourceHealth = page === 1 && entry.kind !== 'legado_ranking_link';
+  const tracksSourceHealth =
+    options.trackSourceHealth !== false && page === 1 && entry.kind !== 'legado_ranking_link';
   if (!options.forceRefresh) {
     const hit = FEED_CACHE.get(cacheKey);
     if (hit && Date.now() - hit.cachedAt < FEED_CACHE_TTL_MS) {
@@ -325,83 +332,57 @@ function pickRandomDistinct<T>(arr: T[], count: number): T[] {
   return copy.slice(0, count);
 }
 
-/**
- * Concurrently gathers a large, diverse pool of books/comics across multiple channels,
- * random deeper pages (1..6), and multiple fast healthy sources for the Blindbox feature.
- */
+/** Gather books from several channels and pages of the selected source. */
 export async function gatherBlindboxCandidates(
-  pool: DiscoverableSourceItem[],
-  primarySourceId: string | null,
+  { source, capabilities }: DiscoverableSourceItem,
   options: {
+    forceRefresh?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
     onChunk?: (items: DiscoverFeedResult['items']) => void;
   } = {}
 ): Promise<DiscoverFeedResult['items']> {
-  const timeoutMs = options.timeoutMs ?? 5500;
-  const tasks: { source: BookSourceRecord; entry: DiscoverEntry; page: number }[] = [];
-  const usedTaskKeys = new Set<string>();
-
-  const pushTask = (source: BookSourceRecord, entry: DiscoverEntry | undefined, page: number) => {
-    if (!entry) return;
-    const key = `${source.id}|${entry.id}|p${page}`;
-    if (usedTaskKeys.has(key)) return;
-    usedTaskKeys.add(key);
-    tasks.push({ source, entry, page });
+  const entries = [
+    ...getDiscoverRankChannels(capabilities).map(({ entry }) => entry),
+    ...capabilities.categoryGroups.flatMap((group) => group.entries),
+  ];
+  const [firstEntry, ...otherEntries] = new Map(entries.map((entry) => [entry.id, entry])).values();
+  if (!firstEntry) return [];
+  const requestOptions = {
+    timeoutMs: options.timeoutMs ?? 5500,
+    signal: options.signal,
+    forceRefresh: options.forceRefresh,
+    trackSourceHealth: false,
+  };
+  const categoryDefaults = capabilities.categoryOptions.map((group) => group.defaultValue);
+  const collected: DiscoverFeedResult['items'] = [];
+  const collect = (result: DiscoverFeedResult) => {
+    if (options.signal?.aborted) return;
+    const items = result.items.filter(
+      (item) => item.sourceId === source.id && item.bookType === source.bookType
+    );
+    if (items.length === 0) return;
+    collected.push(...items);
+    options.onChunk?.(items);
   };
 
-  const healthyPool = pool.filter((item) => getDiscoverSourceHealth(item.source.id)?.status !== 'fail');
-  const candidates = healthyPool.length > 0 ? healthyPool : pool;
-
-  const primary =
-    (primarySourceId ? candidates.find((x) => x.source.id === primarySourceId) : null) ??
-    candidates[0];
-
-  // 1. Pick up to 5 diverse channels / random pages from the primary source
-  if (primary) {
-    const allEntries = [
-      ...primary.capabilities.featuredEntries,
-      ...primary.capabilities.rankEntries,
-      ...primary.capabilities.categoryGroups.flatMap((g) => g.entries),
-    ];
-    const uniqueEntries = Array.from(new Map(allEntries.map((e) => [e.id, e])).values());
-    const chosen = pickRandomDistinct(uniqueEntries, 5);
-    chosen.forEach((entry, idx) => {
-      const randomPage = idx === 0 ? 2 : 1 + Math.floor(Math.random() * 5);
-      pushTask(primary.source, entry, randomPage);
-    });
-  }
-
-  // 2. Also mix in up to 4 other fast sources from the ranked pool (different genres / random pages)
-  const others = candidates
-    .filter((x) => !primary || x.source.id !== primary.source.id)
-    .slice(0, 8);
-  for (const other of pickRandomDistinct(others, 4)) {
-    const entries = [
-      ...other.capabilities.featuredEntries,
-      ...other.capabilities.rankEntries,
-      ...other.capabilities.categoryGroups.flatMap((g) => g.entries),
-    ];
-    const entry = pickRandomDistinct(entries, 1)[0];
-    const randomPage = 1 + Math.floor(Math.random() * 3);
-    pushTask(other.source, entry, randomPage);
-  }
-
-  const collected: DiscoverFeedResult['items'] = [];
   await Promise.all(
-    tasks.map(async (task) => {
+    [firstEntry, ...pickRandomDistinct(otherEntries, 4)].map(async (entry) => {
       if (options.signal?.aborted) return;
+      const filters = entry.kind === 'venera_category' ? categoryDefaults : [];
       try {
-        const res = await loadDiscoverFeed(task.source, task.entry, task.page, [], {
-          timeoutMs,
-          signal: options.signal,
+        const first = await loadDiscoverFeed(source, entry, 1, filters, requestOptions);
+        collect(first);
+        if (!first.hasMore || options.signal?.aborted) return;
+        const maxPage = Math.min(5, first.maxPage ?? 5);
+        const page = first.nextPageUrl ? 2 : 2 + Math.floor(Math.random() * (maxPage - 1));
+        const more = await loadDiscoverFeed(source, entry, page, filters, {
+          ...requestOptions,
+          nextPageUrl: first.nextPageUrl,
         });
-        if (!options.signal?.aborted && res.items.length > 0) {
-          collected.push(...res.items);
-          options.onChunk?.(res.items);
-        }
+        collect(more);
       } catch {
-        // Ignore individual failed probes while gathering blindbox pool
+        // A failed channel should not discard results from the other channels.
       }
     })
   );

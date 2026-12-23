@@ -1,6 +1,6 @@
 import { requireNativeView, requireOptionalNativeModule } from 'expo';
 import type { ComponentType } from 'react';
-import { Platform, type ViewProps } from 'react-native';
+import { type NativeSyntheticEvent, Platform, type ViewProps } from 'react-native';
 
 export interface EasyPageCurlViewProps extends ViewProps {
   pageKey: string;
@@ -22,6 +22,7 @@ export interface EasyPageCurlViewProps extends ViewProps {
   highlightBlockIndex?: number;
   highlightStart?: number;
   highlightEnd?: number;
+  paragraphPlayIndexes?: number[];
   fontSize: number;
   lineHeight: number;
   horizontalPadding: number;
@@ -29,6 +30,7 @@ export interface EasyPageCurlViewProps extends ViewProps {
   onTurnNext?: () => void;
   onTurnPrev?: () => void;
   onToggleHud?: () => void;
+  onSpeakParagraph?: (event: NativeSyntheticEvent<{ paraIndex: number; pageKey: string }>) => void;
 }
 
 const nativeModule =

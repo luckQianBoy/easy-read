@@ -8,7 +8,7 @@ import {
   type SkImage,
 } from '@shopify/react-native-skia';
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   cancelAnimation,
@@ -20,6 +20,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { ReaderPageSheet } from '@/components/reader/ReaderPageSheet';
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
 import type { ReaderPage, TtsSegment } from '@/parsers/paginator';
 
@@ -143,93 +144,6 @@ function getPaperBackRgb(theme: ReaderThemeConfig): [number, number, number] {
   }
 }
 
-function StaticPageSheet({
-  page,
-  theme,
-  fontSize,
-  lineHeight,
-  horizontalPadding,
-  width,
-  height,
-  ttsHighlight,
-}: {
-  page: ReaderPage;
-  theme: ReaderThemeConfig;
-  fontSize: number;
-  lineHeight: number;
-  horizontalPadding: number;
-  width: number;
-  height: number;
-  ttsHighlight?: TtsSegment | null;
-}) {
-  const linePx = Math.round(fontSize * lineHeight);
-  const paraGapPx = page.paraGapPx;
-  return (
-    <View
-      style={[
-        styles.sheet,
-        {
-          width,
-          height,
-          backgroundColor: theme.background,
-          paddingHorizontal: horizontalPadding,
-        },
-      ]}>
-      {page.isFirstPageOfChapter && (
-        <Text
-          style={[
-            styles.chapterTitle,
-            {
-              color: theme.text,
-              fontSize: fontSize + 5,
-              lineHeight: Math.round((fontSize + 5) * 1.4),
-            },
-          ]}>
-          {ttsHighlight?.isTitle ? (
-            <Text style={{ backgroundColor: theme.ttsHighlight }}>{page.chapterTitle}</Text>
-          ) : (
-            page.chapterTitle
-          )}
-        </Text>
-      )}
-      {page.blocks.map((block, index) => {
-        const isHit =
-          ttsHighlight != null &&
-          !ttsHighlight.isTitle &&
-          ttsHighlight.blockIndex === index &&
-          ttsHighlight.endOffset > ttsHighlight.startOffset;
-        const start = isHit ? Math.max(0, Math.min(ttsHighlight.startOffset, block.text.length)) : 0;
-        const end = isHit ? Math.max(start, Math.min(ttsHighlight.endOffset, block.text.length)) : 0;
-        return (
-          <Text
-            key={index}
-            style={[
-              styles.bodyParagraph,
-              {
-                color: theme.text,
-                fontSize,
-                lineHeight: linePx,
-                marginTop: index > 0 ? paraGapPx : 0,
-              },
-            ]}>
-            {isHit && end > start ? (
-              <>
-                {block.text.slice(0, start)}
-                <Text style={{ backgroundColor: theme.ttsHighlight }}>
-                  {block.text.slice(start, end)}
-                </Text>
-                {block.text.slice(end)}
-              </>
-            ) : (
-              block.text
-            )}
-          </Text>
-        );
-      })}
-    </View>
-  );
-}
-
 export interface SkiaPageCurlStageProps {
   theme: ReaderThemeConfig;
   fontSize: number;
@@ -248,6 +162,7 @@ export interface SkiaPageCurlStageProps {
   onNextPage: (steps?: number) => void;
   onPrevPage: (steps?: number) => void;
   onToggleHud: () => void;
+  onSpeakParagraph?: (paraIndex: number) => void;
 }
 
 export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
@@ -269,6 +184,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     onNextPage,
     onPrevPage,
     onToggleHud,
+    onSpeakParagraph,
   } = props;
 
   const effect = getCurlRuntimeEffect();
@@ -298,6 +214,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
 
   const lastTurnDirSV = useSharedValue(0); // 0 = none, 1 = next, -1 = prev
   const styleSig = `${theme.id}:${fontSize}:${lineHeight}:${width}:${height}`;
+  const showsParagraphControls = Boolean(onSpeakParagraph);
   const curPageKey = `${chapterTitle}::${currentPage.pageIndex}::${styleSig}`;
   const nextPageKey = nextPage ? `${nextPage.chapterTitle}::${nextPage.pageIndex}::${styleSig}` : '';
   const prevPageKey = prevPage ? `${prevPage.chapterTitle}::${prevPage.pageIndex}::${styleSig}` : '';
@@ -418,6 +335,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     chapterTitle,
     currentPage.pageIndex,
     styleSig,
+    showsParagraphControls,
     canvasOpacity,
     isAnimating,
     activeDirSV,
@@ -676,14 +594,13 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     });
 
   const tapGesture = Gesture.Tap()
+    .requireExternalGestureToFail(panGesture)
     .maxDistance(10)
     .onEnd((e, success) => {
       if (success) {
         runOnJS(handleTapAt)(e.x, e.y);
       }
     });
-
-  const composedGesture = Gesture.Exclusive(panGesture, tapGesture);
 
   const uniforms = useDerivedValue(() => ({
     resolution: [width, height],
@@ -703,15 +620,19 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
   const prevTex = snapshots.prev ?? snapshots.current;
 
   return (
-    <GestureDetector gesture={composedGesture}>
+    <GestureDetector gesture={panGesture}>
       <View style={[styles.stage, { backgroundColor: theme.background }]}>
+        <GestureDetector gesture={tapGesture}>
+          <View style={StyleSheet.absoluteFill} />
+        </GestureDetector>
+
         {prevPage && (
           <View
             ref={prevViewRef}
             collapsable={false}
             pointerEvents="none"
             style={StyleSheet.absoluteFill}>
-            <StaticPageSheet
+            <ReaderPageSheet
               page={prevPage}
               theme={theme}
               fontSize={fontSize}
@@ -729,7 +650,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
             collapsable={false}
             pointerEvents="none"
             style={StyleSheet.absoluteFill}>
-            <StaticPageSheet
+            <ReaderPageSheet
               page={nextPage}
               theme={theme}
               fontSize={fontSize}
@@ -744,9 +665,9 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
         <View
           ref={currentViewRef}
           collapsable={false}
-          pointerEvents="none"
+          pointerEvents={showsParagraphControls ? 'box-none' : 'none'}
           style={StyleSheet.absoluteFill}>
-          <StaticPageSheet
+          <ReaderPageSheet
             page={currentPage}
             theme={theme}
             fontSize={fontSize}
@@ -755,6 +676,13 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
             width={width}
             height={height}
             ttsHighlight={ttsHighlight}
+            onSpeakParagraph={
+              onSpeakParagraph
+                ? (index) => {
+                    if (!isAnimating.get() && activeDirSV.get() === 0) onSpeakParagraph(index);
+                  }
+                : undefined
+            }
           />
         </View>
 
@@ -801,16 +729,5 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     overflow: 'hidden',
-  },
-  sheet: {
-    paddingTop: 6,
-  },
-  chapterTitle: {
-    fontWeight: '700',
-    marginBottom: 16,
-    letterSpacing: 0.3,
-  },
-  bodyParagraph: {
-    textAlign: 'justify',
   },
 });

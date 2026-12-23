@@ -1,10 +1,17 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useFocusEffect, useIsFocused, useRouter } from 'expo-router';
+import {
+  type ComponentRef,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Dimensions,
   FlatList,
   Modal,
   type NativeScrollEvent,
@@ -15,6 +22,7 @@ import {
   StyleSheet,
   Text,
   useColorScheme,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -132,6 +140,8 @@ function buildCoverCandidates(
 
 export default function DiscoverScreen() {
   const isDark = useColorScheme() === 'dark';
+  const isFocused = useIsFocused();
+  const { width: screenWidth } = useWindowDimensions();
   const appRouter = useRouter();
   const libraryReady = useLibraryStore((s) => s.ready);
   const books = useLibraryStore((s) => s.books);
@@ -171,6 +181,9 @@ export default function DiscoverScreen() {
   const racedTypeRef = useRef<{ novel: boolean; comic: boolean }>({ novel: false, comic: false });
   const healthSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sourceListRef = useRef<FlatList<DiscoverableSourceItem>>(null);
+  const mainScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const mainScrollOffsetRef = useRef(0);
+  const readerReturnPositionRef = useRef<{ listKey: string; width: number; offset: number } | null>(null);
 
   const schedulePersistHealth = useCallback(() => {
     setHealthVersion((v) => v + 1);
@@ -214,7 +227,7 @@ export default function DiscoverScreen() {
   const [selectedRankEntryId, setSelectedRankEntryId] = useState<string | null>(null);
   const [discoveredRankings, setDiscoveredRankings] = useState<Record<string, DiscoverEntry>>({});
   const [selectedGenreId, setSelectedGenreId] = useState<string | null>(null);
-  const [genreCandidateIdx, setGenreCandidateIdx] = useState(0);
+  const [selectedGenreSourceId, setSelectedGenreSourceId] = useState<string | null>(null);
   const [selectedFilterValues, setSelectedFilterValues] = useState<string[]>([]);
 
   const [feedState, setFeedState] = useState<{
@@ -240,12 +253,13 @@ export default function DiscoverScreen() {
     hasMore: false,
   });
 
+  const [blindboxSourceId, setBlindboxSourceId] = useState<string | null>(null);
   const [blindboxItem, setBlindboxItem] = useState<DiscoverBookItem | null>(null);
-  const [blindboxExtra, setBlindboxExtra] = useState<{
-    type: 'novel' | 'comic';
+  const [blindboxState, setBlindboxState] = useState<{
+    sourceKey: string;
     items: DiscoverBookItem[];
-  }>({ type: 'novel', items: [] });
-  const [blindboxExpanding, setBlindboxExpanding] = useState(false);
+    status: 'loading' | 'refreshing' | 'ready';
+  } | null>(null);
   const [sourceSheetVisible, setSourceSheetVisible] = useState(false);
   const [detailBook, setDetailBook] = useState<DiscoverBookItem | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -253,7 +267,7 @@ export default function DiscoverScreen() {
   const [submittingAction, setSubmittingAction] = useState<'read' | 'shelf' | null>(null);
   const [autoSwitchHint, setAutoSwitchHint] = useState<string | null>(null);
 
-  const seenBlindboxKeysRef = useRef<Set<string>>(new Set());
+  const seenBlindboxRef = useRef({ sourceKey: '', titles: new Set<string>() });
   const blindboxAbortRef = useRef<AbortController | null>(null);
 
   const openBookDetail = (item: DiscoverBookItem) => {
@@ -268,16 +282,18 @@ export default function DiscoverScreen() {
 
   const activeSourceItem: DiscoverableSourceItem | null = useMemo(() => {
     if (activePool.length === 0) return null;
-    const preferredId = selectedSourceIdByType[bookType];
+    const preferredId =
+      (subTab === 'blindbox' ? blindboxSourceId : null) ?? selectedSourceIdByType[bookType];
     if (preferredId) {
       const hit = activePool.find((x) => x.source.id === preferredId);
       if (hit) return hit;
     }
     return activePool[0];
-  }, [activePool, selectedSourceIdByType, bookType]);
+  }, [activePool, selectedSourceIdByType, bookType, subTab, blindboxSourceId]);
 
   const activeCaps = activeSourceItem?.capabilities ?? null;
   const activeSource = activeSourceItem?.source ?? null;
+  const blindboxSourceKey = activeSource ? `${bookType}|${activeSource.id}` : '';
   const discoveredRanking = activeSource
     ? discoveredRankings[`${activeSource.id}:${activeSource.updatedAt}`]
     : undefined;
@@ -307,8 +323,11 @@ export default function DiscoverScreen() {
     return resolveCandidatesForUnifiedGenre(activePool, bookType, activeGenreId, activeSource?.id);
   }, [activePool, bookType, activeGenreId, activeSource?.id]);
 
-  const activeGenreCandidate: UnifiedGenreCandidate | null =
-    genreCandidates[genreCandidateIdx] ?? genreCandidates[0] ?? null;
+  const genreCandidateIdx = Math.max(
+    0,
+    genreCandidates.findIndex(({ source }) => source.id === selectedGenreSourceId)
+  );
+  const activeGenreCandidate = genreCandidates[genreCandidateIdx] ?? null;
 
   const effectiveSource =
     subTab === 'category' && activeGenreCandidate ? activeGenreCandidate.source : activeSource;
@@ -338,26 +357,19 @@ export default function DiscoverScreen() {
     if (subTab === 'rank') {
       return activeRankChannel?.entry ?? null;
     }
-    if (!activeCaps) return null;
-    // Blindbox draws from featured/rank pool
-    return (
-      activeCaps.featuredEntries[0] ??
-      activeCaps.rankEntries[0] ??
-      allCategoryEntries[0] ??
-      null
-    );
+    return null;
   }, [
-    activeCaps,
     subTab,
     activeRankChannel,
     activeGenreCandidate,
     allCategoryEntries,
   ]);
 
-  const filterKey = subTab === 'category' ? activeFilterValues.join(',') : '';
+  const filterKey = subTab === 'category' ? JSON.stringify(activeFilterValues) : '';
   const currentRequestKey = effectiveSource && activeEntry
     ? `${effectiveSource.id}|${activeEntry.id}|${filterKey}`
     : '';
+  const scrollListKey = `${bookType}|${subTab}|${subTab === 'blindbox' ? blindboxSourceKey : currentRequestKey}`;
 
   const rememberDiscoveredRanking = useCallback((source: BookSourceRecord, entry?: DiscoverEntry) => {
     if (!entry) return;
@@ -377,20 +389,21 @@ export default function DiscoverScreen() {
 
   const tryAutoFailover = useCallback(
     (failedSourceId: string, currentType: 'novel' | 'comic', currentSubTab: SubTabId): boolean => {
+      if (currentSubTab === 'blindbox') return false;
       if (currentSubTab === 'category') {
         const cands = genreCandidatesRef.current;
         if (autoTriesRef.current[currentType] >= Math.min(6, cands.length - 1)) return false;
-        const nextIdx = cands.findIndex((c) => {
+        const next = cands.find((c) => {
           if (c.source.id === failedSourceId) return false;
           const h = getDiscoverSourceHealth(c.source.id);
           return h?.status !== 'fail';
         });
-        if (nextIdx < 0) return false;
+        if (!next) return false;
         autoTriesRef.current[currentType] += 1;
         setAutoSwitchHint(
-          `当前分类源无响应，已自动切换至「${cands[nextIdx].source.name} · ${cands[nextIdx].entry.title}」`
+          `当前分类源无响应，已自动切换至「${next.source.name} · ${next.entry.title}」`
         );
-        setGenreCandidateIdx(nextIdx);
+        setSelectedGenreSourceId(next.source.id);
         setSelectedFilterValues([]);
         return true;
       }
@@ -409,7 +422,7 @@ export default function DiscoverScreen() {
       );
       setSelectedSourceIdByType((prev) => ({ ...prev, [currentType]: nextCandidate.source.id }));
       setSelectedRankEntryId(null);
-      setGenreCandidateIdx(0);
+      setSelectedGenreSourceId(null);
       setSelectedFilterValues([]);
       return true;
     },
@@ -461,10 +474,12 @@ export default function DiscoverScreen() {
 
         if (controller.signal.aborted) return;
 
-        if (page === 1 && currentSubTab !== 'blindbox' && entry.kind !== 'legado_ranking_link') {
-          rememberDiscoveredRanking(source, res.rankingEntry);
-        }
         if (page === 1 && entry.kind !== 'legado_ranking_link') {
+          rememberDiscoveredRanking(source, res.rankingEntry);
+          if (currentSubTab === 'category' && res.items.length > 0) {
+            // Health updates can reorder candidates while this category is still open.
+            setSelectedGenreSourceId(source.id);
+          }
           schedulePersistHealth();
           if (res.items.length === 0 && mode === 'initial') {
             if (tryAutoFailover(source.id, currentType, currentSubTab)) {
@@ -534,7 +549,7 @@ export default function DiscoverScreen() {
                 error: message,
               }
         );
-      } finally {
+        // Only failed pages can be retried before the rendered page number advances.
         if (mode === 'more' && abortRef.current === controller) {
           loadingMoreGuardRef.current = '';
         }
@@ -543,17 +558,31 @@ export default function DiscoverScreen() {
     [rememberDiscoveredRanking, schedulePersistHealth, tryAutoFailover]
   );
 
+  const readFeedRequest = useEffectEvent(() => {
+    if (!effectiveSource || !activeEntry) return null;
+    return {
+      source: effectiveSource,
+      entry: activeEntry,
+      filters: subTab === 'category' ? activeFilterValues : [],
+    };
+  });
+  const sourceRules = effectiveSource?.rawJson;
+
   useEffect(() => {
-    if (!prefsLoaded || !effectiveSource || !activeEntry || !currentRequestKey) return;
+    if (!prefsLoaded || !currentRequestKey) return;
+    // A rebuilt source record with the same rules must keep its loaded pages.
+    const request = readFeedRequest();
+    if (!request) return;
+    const { source, entry, filters } = request;
 
     // On first unpinned visit when the top source hasn't been verified fast yet,
     // race the top 6 candidates in parallel so the fastest domestic direct-connect source wins immediately!
     const shouldRaceFastest =
       subTab === 'rank' &&
-      activeEntry.kind !== 'legado_ranking_link' &&
+      entry.kind !== 'legado_ranking_link' &&
       !pinnedByUserRef.current[bookType] &&
       !racedTypeRef.current[bookType] &&
-      getDiscoverSourceHealth(effectiveSource.id)?.status !== 'ok' &&
+      getDiscoverSourceHealth(source.id)?.status !== 'ok' &&
       activePoolRef.current.length > 1;
 
     if (shouldRaceFastest) {
@@ -611,8 +640,8 @@ export default function DiscoverScreen() {
           } else {
             // Fall back to regular fetch so error card renders cleanly
             void runFetch(
-              effectiveSource,
-              activeEntry,
+              source,
+              entry,
               1,
               [],
               currentRequestKey,
@@ -630,13 +659,12 @@ export default function DiscoverScreen() {
       };
     }
 
-    const opts = subTab === 'category' ? activeFilterValues : [];
     const timer = setTimeout(() => {
       void runFetch(
-        effectiveSource,
-        activeEntry,
+        source,
+        entry,
         1,
-        opts,
+        filters,
         currentRequestKey,
         'initial',
         bookType,
@@ -649,11 +677,9 @@ export default function DiscoverScreen() {
     };
   }, [
     prefsLoaded,
-    effectiveSource,
-    activeEntry,
     currentRequestKey,
+    sourceRules,
     subTab,
-    activeFilterValues,
     bookType,
     rememberDiscoveredRanking,
     runFetch,
@@ -677,128 +703,162 @@ export default function DiscoverScreen() {
     return () => clearTimeout(timer);
   }, [sourceSheetVisible, activeSourceIndex]);
 
+  const currentBlindboxState =
+    blindboxState?.sourceKey === blindboxSourceKey ? blindboxState : null;
+  const blindboxExpanding = currentBlindboxState?.status === 'loading' ||
+    currentBlindboxState?.status === 'refreshing';
+
   const blindboxPool: DiscoverBookItem[] = useMemo(() => {
+    if (!activeSource) return [];
     const out: DiscoverBookItem[] = [];
     const seenTitle = new Set<string>();
-    const extraItems = blindboxExtra.type === bookType ? blindboxExtra.items : [];
-    for (const item of [...feedState.items, ...extraItems]) {
+    for (const item of [...(currentBlindboxState?.items ?? []), ...feedState.items]) {
+      if (item.sourceId !== activeSource.id || item.bookType !== bookType) continue;
       const key = item.title.trim().toLowerCase();
       if (!key || seenTitle.has(key)) continue;
       seenTitle.add(key);
       out.push(item);
     }
     return out;
-  }, [feedState.items, blindboxExtra, bookType]);
+  }, [activeSource, bookType, currentBlindboxState?.items, feedState.items]);
 
   const expandBlindboxPool = useCallback(
-    async (targetType: 'novel' | 'comic', primaryId: string | null) => {
+    async (refresh = false) => {
+      if (!activeSourceItem || !prefsLoaded) return;
       blindboxAbortRef.current?.abort();
       const controller = new AbortController();
       blindboxAbortRef.current = controller;
-      setBlindboxExpanding(true);
+      const sourceKey = blindboxSourceKey;
+      setBlindboxState((prev) => ({
+        sourceKey,
+        items: prev?.sourceKey === sourceKey ? prev.items : [],
+        status: refresh ? 'refreshing' : 'loading',
+      }));
       try {
-        await gatherBlindboxCandidates(activePoolRef.current, primaryId, {
-          timeoutMs: 5500,
+        await gatherBlindboxCandidates(activeSourceItem, {
+          forceRefresh: refresh,
           signal: controller.signal,
           onChunk: (chunk) => {
             if (controller.signal.aborted) return;
-            setBlindboxExtra((prev) => {
-              const base = prev.type === targetType ? prev.items : [];
-              const seen = new Set(base.map((x) => x.title.trim().toLowerCase()));
+            setBlindboxState((prev) => {
+              if (prev?.sourceKey !== sourceKey) return prev;
+              const seen = new Set(prev.items.map((item) => item.title.trim().toLowerCase()));
               const fresh = chunk.filter((x) => {
                 const k = x.title.trim().toLowerCase();
                 if (!k || seen.has(k)) return false;
                 seen.add(k);
                 return true;
               });
-              if (fresh.length === 0) return prev;
-              return { type: targetType, items: [...base, ...fresh] };
+              return fresh.length > 0 ? { ...prev, items: [...prev.items, ...fresh] } : prev;
             });
           },
         });
-        schedulePersistHealth();
       } finally {
         if (blindboxAbortRef.current === controller) {
-          setBlindboxExpanding(false);
+          blindboxAbortRef.current = null;
+          if (!controller.signal.aborted) {
+            setBlindboxState((prev) =>
+              prev?.sourceKey === sourceKey ? { ...prev, status: 'ready' } : prev
+            );
+          }
         }
       }
     },
-    [schedulePersistHealth]
+    [activeSourceItem, blindboxSourceKey, prefsLoaded]
   );
 
-  // Automatically expand the blindbox pool across multiple channels, random pages, and fast sources
+  const startBlindbox = useEffectEvent(() => {
+    if (currentBlindboxState?.status !== 'ready' || currentBlindboxState.items.length < 40) {
+      void expandBlindboxPool();
+    }
+  });
+
   useEffect(() => {
-    if (subTab !== 'blindbox' || !prefsLoaded || activePool.length === 0) return;
-    if (blindboxExtra.type === bookType && blindboxExtra.items.length >= 40) return;
-    const timer = setTimeout(() => {
-      void expandBlindboxPool(bookType, activeSource?.id ?? null);
-    }, 0);
+    if (subTab !== 'blindbox' || !prefsLoaded || !blindboxSourceKey) return;
+    const timer = setTimeout(startBlindbox, 0);
     return () => {
       clearTimeout(timer);
       blindboxAbortRef.current?.abort();
     };
-  }, [
-    subTab,
-    prefsLoaded,
-    bookType,
-    activePool.length,
-    activeSource?.id,
-    blindboxExtra.type,
-    blindboxExtra.items.length,
-    expandBlindboxPool,
-  ]);
+  }, [subTab, prefsLoaded, blindboxSourceKey]);
 
   const pickRandomFromPool = useCallback(
     (pool: DiscoverBookItem[], excludeUrl?: string | null): DiscoverBookItem | null => {
       if (pool.length === 0) return null;
+      if (seenBlindboxRef.current.sourceKey !== blindboxSourceKey) {
+        seenBlindboxRef.current = { sourceKey: blindboxSourceKey, titles: new Set() };
+      }
+      const seenTitles = seenBlindboxRef.current.titles;
       let unseen = pool.filter(
         (x) =>
-          !seenBlindboxKeysRef.current.has(x.title.trim().toLowerCase()) &&
+          !seenTitles.has(x.title.trim().toLowerCase()) &&
           (!excludeUrl || x.bookUrl !== excludeUrl)
       );
       if (unseen.length === 0) {
-        seenBlindboxKeysRef.current.clear();
+        seenTitles.clear();
         unseen = pool.filter((x) => !excludeUrl || x.bookUrl !== excludeUrl);
       }
       const candidates = unseen.length > 0 ? unseen : pool;
       const chosen = candidates[Math.floor(Math.random() * candidates.length)] ?? null;
       if (chosen) {
-        seenBlindboxKeysRef.current.add(chosen.title.trim().toLowerCase());
+        seenTitles.add(chosen.title.trim().toLowerCase());
       }
       return chosen;
     },
-    []
+    [blindboxSourceKey]
   );
+
+  const displayedBlindbox = blindboxItem
+    ? blindboxPool.find(
+        (item) => item.sourceId === blindboxItem.sourceId &&
+          item.bookType === blindboxItem.bookType &&
+          item.bookUrl === blindboxItem.bookUrl
+      ) ?? null
+    : null;
 
   // When entering blindbox (or when the pool first arrives), always pick a random book instead of index 0
   useEffect(() => {
-    if (subTab !== 'blindbox' || blindboxPool.length === 0) return;
-    if (blindboxItem && blindboxPool.some((x) => x.bookUrl === blindboxItem.bookUrl)) return;
+    if (subTab !== 'blindbox' || !prefsLoaded || displayedBlindbox || blindboxPool.length === 0) return;
     const timer = setTimeout(() => {
       const chosen = pickRandomFromPool(blindboxPool);
       if (chosen) setBlindboxItem(chosen);
     }, 0);
     return () => clearTimeout(timer);
-  }, [subTab, blindboxPool, blindboxItem, pickRandomFromPool]);
+  }, [subTab, prefsLoaded, blindboxPool, displayedBlindbox, pickRandomFromPool]);
 
-  const displayedBlindbox: DiscoverBookItem | null = useMemo(() => {
-    if (blindboxPool.length === 0) return null;
-    if (blindboxItem && blindboxPool.some((x) => x.bookUrl === blindboxItem.bookUrl)) {
-      return blindboxItem;
+  const feedReady = subTab === 'blindbox'
+    ? displayedBlindbox !== null
+    : feedState.requestKey === currentRequestKey && !feedState.loading;
+
+  useEffect(() => {
+    const position = readerReturnPositionRef.current;
+    if (!isFocused || !position) return;
+    if (position.listKey !== scrollListKey) {
+      readerReturnPositionRef.current = null;
+      return;
     }
-    return null;
-  }, [blindboxPool, blindboxItem]);
+    // A landscape comic reader can return focus before the portrait grid has relaid out.
+    if (!feedReady || position.width !== screenWidth) return;
+
+    const frame = requestAnimationFrame(() => {
+      if (readerReturnPositionRef.current !== position) return;
+      readerReturnPositionRef.current = null;
+      mainScrollOffsetRef.current = position.offset;
+      mainScrollRef.current?.scrollTo({ y: position.offset, animated: false });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isFocused, scrollListKey, feedReady, screenWidth]);
 
   const handleDrawBlindbox = () => {
     if (blindboxPool.length === 0) return;
     const next = pickRandomFromPool(blindboxPool, displayedBlindbox?.bookUrl);
     if (next) setBlindboxItem(next);
     const remainingUnseen = blindboxPool.filter(
-      (x) => !seenBlindboxKeysRef.current.has(x.title.trim().toLowerCase())
+      (x) => !seenBlindboxRef.current.titles.has(x.title.trim().toLowerCase())
     ).length;
     // Proactively expand with fresh random pages/channels when unseen pool gets low
     if (remainingUnseen <= 8 && !blindboxExpanding) {
-      void expandBlindboxPool(bookType, activeSource?.id ?? null);
+      void expandBlindboxPool();
     }
   };
 
@@ -808,10 +868,10 @@ export default function DiscoverScreen() {
     setSubTab('rank');
     setSelectedRankEntryId(null);
     setSelectedGenreId(null);
-    setGenreCandidateIdx(0);
+    setSelectedGenreSourceId(null);
     setSelectedFilterValues([]);
     setBlindboxItem(null);
-    seenBlindboxKeysRef.current.clear();
+    seenBlindboxRef.current.titles.clear();
     setAutoSwitchHint(null);
     void saveDiscoverPreferences({
       bookType: nextType,
@@ -827,8 +887,9 @@ export default function DiscoverScreen() {
     const nextIds = { ...selectedSourceRef.current, [bookType]: sourceId };
     selectedSourceRef.current = nextIds;
     setSelectedSourceIdByType(nextIds);
+    if (subTab === 'blindbox') setBlindboxSourceId(sourceId);
     setSelectedRankEntryId(null);
-    setGenreCandidateIdx(0);
+    setSelectedGenreSourceId(null);
     setSelectedFilterValues([]);
     setBlindboxItem(null);
     setSourceSheetVisible(false);
@@ -843,7 +904,7 @@ export default function DiscoverScreen() {
     if (subTab === 'category' && genreCandidates.length > 1) {
       autoTriesRef.current[bookType] = 0;
       const nextIdx = (genreCandidateIdx + 1) % genreCandidates.length;
-      setGenreCandidateIdx(nextIdx);
+      setSelectedGenreSourceId(genreCandidates[nextIdx].source.id);
       setSelectedFilterValues([]);
       return;
     }
@@ -886,6 +947,10 @@ export default function DiscoverScreen() {
   };
 
   const handleRefresh = () => {
+    if (subTab === 'blindbox') {
+      void expandBlindboxPool(true);
+      return;
+    }
     if (!effectiveSource || !activeEntry || !currentRequestKey) return;
     const opts = subTab === 'category' ? activeFilterValues : [];
     void runFetch(
@@ -931,8 +996,17 @@ export default function DiscoverScreen() {
     );
   };
 
+  const trackMainScrollOffset = ({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, layoutMeasurement, contentSize } = nativeEvent;
+    mainScrollOffsetRef.current = Math.max(
+      0,
+      Math.min(contentOffset.y, contentSize.height - layoutMeasurement.height)
+    );
+  };
+
   const handleMainScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    if (subTab === 'blindbox') return;
+    trackMainScrollOffset(e);
+    if (!isFocused || subTab === 'blindbox') return;
     if (!feedState.hasMore || feedState.loading || feedState.loadingMore || feedState.error) return;
     const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
     const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
@@ -979,6 +1053,9 @@ export default function DiscoverScreen() {
     setDetailError(null);
     setDetailNotice(null);
     setSubmittingAction(openImmediately ? 'read' : 'shelf');
+    const returnPosition = openImmediately
+      ? { listKey: scrollListKey, width: screenWidth, offset: mainScrollOffsetRef.current }
+      : null;
     try {
       const tocRes = await fetchBookInfoAndToc(sourceRecord, item.bookUrl);
       if (tocRes.chapters.length === 0) {
@@ -989,6 +1066,7 @@ export default function DiscoverScreen() {
         await prepareOnlinePreviewBook(book, tocRes.chapters);
         setDetailNotice(`已加载 ${tocRes.chapters.length} 章，正在打开阅读器…`);
         setSubmittingAction(null);
+        readerReturnPositionRef.current = returnPosition;
         appRouter.push({ pathname: '/reader/[id]', params: { id: book.id } });
         return;
       }
@@ -1020,7 +1098,6 @@ export default function DiscoverScreen() {
   const textColor = isDark ? '#FFFFFF' : '#1C1C1E';
   const subTextColor = isDark ? '#8E8E93' : '#6E6E73';
 
-  const screenWidth = Dimensions.get('window').width;
   const gridCardWidth = Math.floor((screenWidth - SCREEN_PADDING * 2 - GRID_GAP * 2) / 3);
   const gridCoverHeight = Math.round(gridCardWidth * 1.34);
 
@@ -1120,6 +1197,77 @@ export default function DiscoverScreen() {
       );
     }
 
+    if (subTab === 'blindbox') {
+      if (!displayedBlindbox) {
+        if (!prefsLoaded || !currentBlindboxState || blindboxExpanding || blindboxPool.length > 0) {
+          return (
+            <View style={styles.loadingWrap}>
+              <ActivityIndicator size="large" color="#007AFF" />
+              <Text style={[styles.loadingText, { color: subTextColor }]}>
+                正在从「{activeSource.name}」加载盲盒候选…
+              </Text>
+            </View>
+          );
+        }
+        return (
+          <View style={[styles.emptyCard, { backgroundColor: cardBg }]}>
+            <Text style={[styles.emptyTitle, { color: textColor }]}>
+              「{activeSource.name}」暂无盲盒候选
+            </Text>
+            <Pressable
+              onPress={handleRefresh}
+              style={styles.emptyPrimaryBtn}>
+              <Text style={styles.emptyPrimaryText}>重试</Text>
+            </Pressable>
+          </View>
+        );
+      }
+
+      return (
+        <View style={styles.blindboxWrap}>
+          <Text style={styles.blindboxEyebrow}>✦ 闪耀之书 · 书荒占卜 ✦</Text>
+          <Text style={[styles.blindboxHint, { color: subTextColor }]}>
+            当前源候选 {blindboxPool.length} 部
+            {blindboxExpanding ? ' · 加载中…' : ''}
+          </Text>
+          <View style={[styles.blindboxCard, { backgroundColor: cardBg, borderColor: dividerColor }]}>
+            <MultiCandidateCover
+              candidates={buildCoverCandidates(displayedBlindbox, activeSource)}
+              title={displayedBlindbox.title}
+              coverColor={pickCoverColor(displayedBlindbox.title)}
+              style={{ width: 132, height: 178, borderRadius: 14 }}
+            />
+            <Text style={[styles.blindboxTitle, { color: textColor }]} numberOfLines={2}>
+              {displayedBlindbox.title}
+            </Text>
+            <Text style={[styles.blindboxMeta, { color: subTextColor }]} numberOfLines={1}>
+              {displayedBlindbox.author}
+              {displayedBlindbox.kind ? ` · ${displayedBlindbox.kind}` : ''} ·{' '}
+              {displayedBlindbox.sourceName}
+            </Text>
+            {displayedBlindbox.intro ? (
+              <Text style={[styles.blindboxIntro, { color: subTextColor }]} numberOfLines={4}>
+                {displayedBlindbox.intro}
+              </Text>
+            ) : null}
+            <View style={styles.blindboxBtnRow}>
+              <Pressable
+                onPress={handleDrawBlindbox}
+                style={[styles.blindboxGhostBtn, { borderColor: dividerColor, backgroundColor: subCardBg }]}>
+                <Ionicons name="sparkles-outline" size={15} color="#007AFF" />
+                <Text style={styles.blindboxGhostText}>再抽一本</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => openBookDetail(displayedBlindbox)}
+                style={styles.blindboxPrimaryBtn}>
+                <Text style={styles.blindboxPrimaryText}>翻开这本</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      );
+    }
+
     if (
       (currentRequestKey && feedState.requestKey !== currentRequestKey) ||
       (feedState.loading && feedState.items.length === 0)
@@ -1160,79 +1308,6 @@ export default function DiscoverScreen() {
                 <Text style={[styles.emptySecondaryText, { color: textColor }]}>手动选源</Text>
               </Pressable>
             )}
-          </View>
-        </View>
-      );
-    }
-
-    // Blindbox Tab
-    if (subTab === 'blindbox') {
-      if (!displayedBlindbox) {
-        if (blindboxExpanding || blindboxPool.length > 0) {
-          return (
-            <View style={styles.loadingWrap}>
-              <ActivityIndicator size="large" color="#007AFF" />
-              <Text style={[styles.loadingText, { color: subTextColor }]}>
-                正在施法随机抽书…
-              </Text>
-            </View>
-          );
-        }
-        return (
-          <View style={[styles.emptyCard, { backgroundColor: cardBg }]}>
-            <Text style={[styles.emptyTitle, { color: textColor }]}>暂未拉取到盲盒候选</Text>
-            <Pressable
-              onPress={() => void expandBlindboxPool(bookType, activeSource?.id ?? null)}
-              style={styles.emptyPrimaryBtn}>
-              <Text style={styles.emptyPrimaryText}>重新施法加载</Text>
-            </Pressable>
-          </View>
-        );
-      }
-
-      const blindboxSourceRecord =
-        sources.find((s) => s.id === displayedBlindbox.sourceId) ?? activeSource;
-
-      return (
-        <View style={styles.blindboxWrap}>
-          <Text style={styles.blindboxEyebrow}>✦ 闪耀之书 · 书荒占卜 ✦</Text>
-          <Text style={[styles.blindboxHint, { color: subTextColor }]}>
-            已汇聚多频道跨源书池 {blindboxPool.length} 部
-            {blindboxExpanding ? '（仍在扩池中…）' : ' · 抽取不重复'}
-          </Text>
-          <View style={[styles.blindboxCard, { backgroundColor: cardBg, borderColor: dividerColor }]}>
-            <MultiCandidateCover
-              candidates={buildCoverCandidates(displayedBlindbox, blindboxSourceRecord)}
-              title={displayedBlindbox.title}
-              coverColor={pickCoverColor(displayedBlindbox.title)}
-              style={{ width: 132, height: 178, borderRadius: 14 }}
-            />
-            <Text style={[styles.blindboxTitle, { color: textColor }]} numberOfLines={2}>
-              {displayedBlindbox.title}
-            </Text>
-            <Text style={[styles.blindboxMeta, { color: subTextColor }]} numberOfLines={1}>
-              {displayedBlindbox.author}
-              {displayedBlindbox.kind ? ` · ${displayedBlindbox.kind}` : ''} ·{' '}
-              {displayedBlindbox.sourceName}
-            </Text>
-            {displayedBlindbox.intro ? (
-              <Text style={[styles.blindboxIntro, { color: subTextColor }]} numberOfLines={4}>
-                {displayedBlindbox.intro}
-              </Text>
-            ) : null}
-            <View style={styles.blindboxBtnRow}>
-              <Pressable
-                onPress={handleDrawBlindbox}
-                style={[styles.blindboxGhostBtn, { borderColor: dividerColor, backgroundColor: subCardBg }]}>
-                <Ionicons name="sparkles-outline" size={15} color="#007AFF" />
-                <Text style={styles.blindboxGhostText}>再抽一本</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => openBookDetail(displayedBlindbox)}
-                style={styles.blindboxPrimaryBtn}>
-                <Text style={styles.blindboxPrimaryText}>翻开这本</Text>
-              </Pressable>
-            </View>
           </View>
         </View>
       );
@@ -1342,7 +1417,9 @@ export default function DiscoverScreen() {
           <Pressable accessibilityRole="button" onPress={handleLoadMore} style={styles.footerStatusRow}>
             <Text style={[styles.footerStatusText, { color: '#007AFF' }]}>加载更多</Text>
           </Pressable>
-        ) : null}
+        ) : (
+          <View style={styles.footerStatusRow} />
+        )}
       </View>
     );
   };
@@ -1421,8 +1498,10 @@ export default function DiscoverScreen() {
                 key={t.id}
                 onPress={() => {
                   setSubTab(t.id);
-                  if (t.id === 'blindbox' && blindboxPool.length > 0) {
-                    const chosen = pickRandomFromPool(blindboxPool, blindboxItem?.bookUrl);
+                  if (t.id !== 'blindbox' || !prefsLoaded) return;
+                  setBlindboxSourceId(activeSource?.id ?? null);
+                  if (blindboxPool.length > 0) {
+                    const chosen = pickRandomFromPool(blindboxPool, displayedBlindbox?.bookUrl);
                     if (chosen) setBlindboxItem(chosen);
                   }
                 }}
@@ -1447,14 +1526,23 @@ export default function DiscoverScreen() {
 
       {/* Main Content */}
       <ScrollView
+        ref={mainScrollRef}
         style={{ flex: 1 }}
         contentContainerStyle={styles.scrollContent}
+        automaticallyAdjustContentInsets={false}
         showsVerticalScrollIndicator={false}
         onScroll={handleMainScroll}
-        scrollEventThrottle={120}
+        onScrollBeginDrag={() => {
+          readerReturnPositionRef.current = null;
+        }}
+        onScrollEndDrag={trackMainScrollOffset}
+        onMomentumScrollEnd={trackMainScrollOffset}
+        scrollEventThrottle={16}
         refreshControl={
           <RefreshControl
-            refreshing={feedState.refreshing}
+            refreshing={subTab === 'blindbox'
+              ? currentBlindboxState?.status === 'refreshing'
+              : feedState.refreshing}
             onRefresh={handleRefresh}
             tintColor="#007AFF"
           />
@@ -1498,7 +1586,7 @@ export default function DiscoverScreen() {
                       autoTriesRef.current[bookType] = 0;
                       setAutoSwitchHint(null);
                       setSelectedGenreId(genre.id);
-                      setGenreCandidateIdx(0);
+                      setSelectedGenreSourceId(null);
                       setSelectedFilterValues([]);
                     }}
                     style={[
@@ -1529,7 +1617,7 @@ export default function DiscoverScreen() {
                     onPress={handleTryNextAvailableSource}
                     style={[styles.genreSwapBtn, { backgroundColor: subCardBg }]}>
                     <Text style={styles.genreSwapBtnText}>
-                      换源 ({(genreCandidateIdx % genreCandidates.length) + 1}/{genreCandidates.length})
+                      换源 ({genreCandidateIdx + 1}/{genreCandidates.length})
                     </Text>
                   </Pressable>
                 )}
@@ -2034,7 +2122,8 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   footerStatusRow: {
-    paddingVertical: 16,
+    minHeight: 52,
+    paddingVertical: 12,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

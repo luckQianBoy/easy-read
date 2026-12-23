@@ -15,6 +15,7 @@ struct CurlPageContent: Equatable {
   var highlightBlockIndex: Int = -1
   var highlightStart: Int = 0
   var highlightEnd: Int = 0
+  var paragraphPlayIndexes: [Int] = []
 }
 
 struct CurlStyleConfig: Equatable {
@@ -28,8 +29,11 @@ struct CurlStyleConfig: Equatable {
 
 private final class CurlPageViewController: UIViewController {
   let slot: CurlPageSlot
+  var onSpeakParagraph: ((Int) -> Void)?
   private var content: CurlPageContent
   private var style: CurlStyleConfig
+  private var paragraphOffsets: [Int: Int] = [:]
+  private var paragraphButtons: [Int: CurlParagraphButton] = [:]
 
   private let textView: UITextView = {
     let tv = UITextView()
@@ -69,14 +73,30 @@ private final class CurlPageViewController: UIViewController {
     textView.attributedText = buildAttributedText()
   }
 
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    layoutParagraphButtons()
+  }
+
+  func speakParagraph(at point: CGPoint) -> Bool {
+    guard let onSpeakParagraph,
+          let match = paragraphButtons.first(where: { _, button in
+            !button.isHidden && button.frame.contains(point)
+          }) else { return false }
+    onSpeakParagraph(match.key)
+    return true
+  }
+
   func updateInPlace(content: CurlPageContent, style: CurlStyleConfig) {
     self.content = content
     self.style = style
     view.backgroundColor = style.backgroundColor
     textView.attributedText = buildAttributedText()
+    view.setNeedsLayout()
   }
 
   private func buildAttributedText() -> NSAttributedString {
+    paragraphOffsets.removeAll(keepingCapacity: true)
     let result = NSMutableAttributedString()
 
     if content.showTitle && !content.title.isEmpty {
@@ -141,6 +161,12 @@ private final class CurlPageViewController: UIViewController {
         )
       } else {
         let lineAttrStart = result.length
+        if blockCharCursor == 0, currentBlockIndex < content.paragraphPlayIndexes.count {
+          let paraIndex = content.paragraphPlayIndexes[currentBlockIndex]
+          if paraIndex >= 0 {
+            paragraphOffsets[paraIndex] = lineAttrStart
+          }
+        }
         result.append(
           NSAttributedString(
             string: line + suffix,
@@ -173,6 +199,90 @@ private final class CurlPageViewController: UIViewController {
 
     return result
   }
+
+  private func layoutParagraphButtons() {
+    for paraIndex in Array(paragraphButtons.keys) where paragraphOffsets[paraIndex] == nil {
+      paragraphButtons.removeValue(forKey: paraIndex)?.removeFromSuperview()
+    }
+    let fontSize = style.fontSize
+    let lineHeight = round(fontSize * style.lineHeight)
+    let indentEnd = textView.frame.minX + fontSize * 2
+    let left = max(0, indentEnd - max(44, fontSize * 2))
+    for (paraIndex, offset) in paragraphOffsets.sorted(by: { $0.value < $1.value }) {
+      guard let start = textView.position(from: textView.beginningOfDocument, offset: offset),
+            let end = textView.position(from: start, offset: 1),
+            let range = textView.textRange(from: start, to: end) else {
+        paragraphButtons[paraIndex]?.isHidden = true
+        continue
+      }
+      let firstLine = textView.convert(textView.firstRect(for: range), to: view)
+      guard !firstLine.isNull, firstLine.height > 0, firstLine.midY.isFinite,
+            firstLine.midY < textView.frame.maxY else {
+        paragraphButtons[paraIndex]?.isHidden = true
+        continue
+      }
+
+      let button: CurlParagraphButton
+      if let existing = paragraphButtons[paraIndex] {
+        button = existing
+      } else {
+        button = CurlParagraphButton(paraIndex: paraIndex) { [weak self] index in
+          self?.onSpeakParagraph?(index)
+        }
+        paragraphButtons[paraIndex] = button
+        view.addSubview(button)
+      }
+      let isActive = content.highlightBlockIndex >= 0 &&
+        content.highlightBlockIndex < content.paragraphPlayIndexes.count &&
+        content.paragraphPlayIndexes[content.highlightBlockIndex] == paraIndex
+      button.isHidden = false
+      button.frame = CGRect(
+        x: left,
+        y: firstLine.midY - lineHeight / 2,
+        width: indentEnd - left,
+        height: lineHeight
+      )
+      button.updateBadge(fontSize: fontSize, style: style, isActive: isActive)
+    }
+  }
+}
+
+private final class CurlParagraphButton: UIButton {
+  private let badge = UIImageView()
+
+  init(paraIndex: Int, onPress: @escaping (Int) -> Void) {
+    super.init(frame: .zero)
+    accessibilityLabel = "从第 \(paraIndex + 1) 段开始听"
+    isAccessibilityElement = true
+    badge.contentMode = .center
+    badge.isUserInteractionEnabled = false
+    badge.layer.borderWidth = 1 / max(1, traitCollection.displayScale)
+    addSubview(badge)
+    addAction(UIAction { _ in onPress(paraIndex) }, for: .touchUpInside)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  func updateBadge(fontSize: CGFloat, style: CurlStyleConfig, isActive: Bool) {
+    let height = fontSize * 0.75
+    badge.frame = CGRect(
+      x: bounds.width - fontSize * 1.55,
+      y: (bounds.height - height) / 2,
+      width: fontSize * 1.1,
+      height: height
+    )
+    badge.image = UIImage(
+      systemName: "play.fill",
+      withConfiguration: UIImage.SymbolConfiguration(pointSize: max(6, fontSize * 0.41))
+    )
+    badge.layer.cornerRadius = height / 2
+    badge.layer.borderColor = style.textColor.withAlphaComponent(isActive ? 0.65 : 0.26).cgColor
+    badge.tintColor = style.textColor.withAlphaComponent(isActive ? 1 : 0.65)
+    badge.backgroundColor = isActive ? style.highlightColor : .clear
+    accessibilityTraits = isActive ? [.button, .selected] : .button
+  }
 }
 
 public final class EasyPageCurlView: ExpoView,
@@ -183,6 +293,7 @@ public final class EasyPageCurlView: ExpoView,
   let onTurnNext = EventDispatcher()
   let onTurnPrev = EventDispatcher()
   let onToggleHud = EventDispatcher()
+  let onSpeakParagraph = EventDispatcher()
 
   var currentData = CurlPageContent()
   var prevData = CurlPageContent()
@@ -369,13 +480,33 @@ public final class EasyPageCurlView: ExpoView,
     lastRenderedStyle = styleConfig
 
     let vc = CurlPageViewController(slot: .current, content: currentData, style: styleConfig)
+    let pageKey = currentPageKey
+    vc.onSpeakParagraph = { [weak self] paraIndex in
+      guard let self, !self.isTransitioning, self.currentPageKey == pageKey else { return }
+      self.onSpeakParagraph(["paraIndex": paraIndex, "pageKey": pageKey])
+    }
     pageViewController.setViewControllers([vc], direction: .forward, animated: false, completion: nil)
   }
 
   // MARK: - Tap Zones (Left 26% / Center 48% / Right 26%)
 
+  public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+    var hit = touch.view
+    while let view = hit, view !== self {
+      if view is CurlParagraphButton { return false }
+      hit = view.superview
+    }
+    return true
+  }
+
   @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
     guard recognizer.state == .ended, !isTransitioning else { return }
+    if let visible = pageViewController.viewControllers?.first as? CurlPageViewController,
+       visible.slot == .current,
+       visible.speakParagraph(at: recognizer.location(in: visible.view)) {
+      return
+    }
+
     let width = max(1, bounds.width)
     let x = recognizer.location(in: self).x
 
@@ -418,12 +549,14 @@ public final class EasyPageCurlView: ExpoView,
     ) { [weak self] finished in
       guard let self else { return }
       self.isTransitioning = false
-      if finished {
-        if forward {
-          self.onTurnNext([:])
-        } else {
-          self.onTurnPrev([:])
-        }
+      guard finished else {
+        self.commitPropsUpdate()
+        return
+      }
+      if forward {
+        self.onTurnNext([:])
+      } else {
+        self.onTurnPrev([:])
       }
     }
   }
@@ -470,9 +603,11 @@ public final class EasyPageCurlView: ExpoView,
     transitionCompleted completed: Bool
   ) {
     isTransitioning = false
-    guard completed, let visible = pageViewController.viewControllers?.first as? CurlPageViewController else {
+    guard completed else {
+      commitPropsUpdate()
       return
     }
+    guard let visible = pageViewController.viewControllers?.first as? CurlPageViewController else { return }
     if visible.slot == .next {
       onTurnNext([:])
     } else if visible.slot == .prev {

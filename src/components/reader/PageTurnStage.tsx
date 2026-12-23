@@ -1,4 +1,4 @@
-import { type ComponentRef, useEffect, useRef } from 'react';
+import { type ComponentRef, useEffect, useMemo, useRef } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -17,12 +17,18 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import {
+  getParagraphStartIndex,
+  PARAGRAPH_INDENT,
+  ReaderPageSheet,
+  ReaderParagraph,
+} from '@/components/reader/ReaderPageSheet';
+import {
   isSkiaPageCurlSupported,
   SkiaPageCurlStage,
 } from '@/components/reader/SkiaPageCurlStage';
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
 import { useVerticalChapterOverscroll } from '@/hooks/useVerticalChapterOverscroll';
-import type { ReaderPage, TtsSegment } from '@/parsers/paginator';
+import { splitParagraphs, type ReaderPage, type TtsSegment } from '@/parsers/paginator';
 import type { PageTurnMode } from '@/types/models';
 import {
   EasyPageCurlView,
@@ -53,6 +59,7 @@ export interface PageTurnStageProps {
   onCloseHud: () => void;
   onToggleHud: () => void;
   onVisibleParagraphChange?: (paraIndex: number) => void;
+  onSpeakParagraph?: (paraIndex: number) => void;
 }
 
 function getPaperBackColor(theme: ReaderThemeConfig): string {
@@ -79,90 +86,6 @@ function SoftEdgeShadow() {
   );
 }
 
-function PageSheet({
-  page,
-  theme,
-  fontSize,
-  lineHeight,
-  horizontalPadding,
-  width,
-  ttsHighlight,
-}: {
-  page: ReaderPage;
-  theme: ReaderThemeConfig;
-  fontSize: number;
-  lineHeight: number;
-  horizontalPadding: number;
-  width: number;
-  ttsHighlight?: TtsSegment | null;
-}) {
-  const linePx = Math.round(fontSize * lineHeight);
-  const paraGapPx = page.paraGapPx;
-  return (
-    <View
-      style={[
-        styles.sheet,
-        {
-          width,
-          backgroundColor: theme.background,
-          paddingHorizontal: horizontalPadding,
-        },
-      ]}>
-      {page.isFirstPageOfChapter && (
-        <Text
-          style={[
-            styles.chapterTitle,
-            {
-              color: theme.text,
-              fontSize: fontSize + 5,
-              lineHeight: Math.round((fontSize + 5) * 1.4),
-            },
-          ]}>
-          {ttsHighlight?.isTitle ? (
-            <Text style={{ backgroundColor: theme.ttsHighlight }}>{page.chapterTitle}</Text>
-          ) : (
-            page.chapterTitle
-          )}
-        </Text>
-      )}
-      {page.blocks.map((block, index) => {
-        const isHit =
-          ttsHighlight != null &&
-          !ttsHighlight.isTitle &&
-          ttsHighlight.blockIndex === index &&
-          ttsHighlight.endOffset > ttsHighlight.startOffset;
-        const start = isHit ? Math.max(0, Math.min(ttsHighlight.startOffset, block.text.length)) : 0;
-        const end = isHit ? Math.max(start, Math.min(ttsHighlight.endOffset, block.text.length)) : 0;
-        return (
-          <Text
-            key={index}
-            style={[
-              styles.bodyParagraph,
-              {
-                color: theme.text,
-                fontSize,
-                lineHeight: linePx,
-                marginTop: index > 0 ? paraGapPx : 0,
-              },
-            ]}>
-            {isHit && end > start ? (
-              <>
-                {block.text.slice(0, start)}
-                <Text style={{ backgroundColor: theme.ttsHighlight }}>
-                  {block.text.slice(start, end)}
-                </Text>
-                {block.text.slice(end)}
-              </>
-            ) : (
-              block.text
-            )}
-          </Text>
-        );
-      })}
-    </View>
-  );
-}
-
 function VerticalScrollStage(props: PageTurnStageProps) {
   const {
     theme,
@@ -181,6 +104,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     onCloseHud,
     onToggleHud,
     onVisibleParagraphChange,
+    onSpeakParagraph,
   } = props;
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -205,10 +129,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     scrollRef.current?.scrollTo({ y: 0, animated: false });
   }, [chapterResetKey, onVisibleParagraphChange]);
 
-  const paragraphs = fullText
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const paragraphs = useMemo(() => splitParagraphs(fullText), [fullText]);
   const linePx = Math.round(fontSize * lineHeight);
 
   const activeMatch = (() => {
@@ -323,7 +244,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         }}
         onScrollEndDrag={onScrollEndDrag}
         showsVerticalScrollIndicator={false}>
-      <Pressable onPress={onToggleHud}>
+      <Pressable onPress={onToggleHud} accessible={onSpeakParagraph ? false : undefined}>
         <Text
           style={[
             styles.chapterTitle,
@@ -342,32 +263,28 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         {paragraphs.map((para, idx) => {
           const hit = activeMatch && activeMatch.paraIdx === idx ? activeMatch : null;
           return (
-            <Text
+            <ReaderParagraph
               key={idx}
+              text={PARAGRAPH_INDENT + para}
+              theme={theme}
+              fontSize={fontSize}
+              linePx={linePx}
+              horizontalPadding={horizontalPadding}
+              marginBottom={14}
+              highlight={
+                hit
+                  ? {
+                      start: hit.start + PARAGRAPH_INDENT.length,
+                      end: hit.end + PARAGRAPH_INDENT.length,
+                    }
+                  : null
+              }
+              paraIndex={para === '（本章暂无内容）' ? -1 : idx}
+              onSpeakParagraph={onSpeakParagraph}
               onLayout={(e) => {
                 paraYRef.current[idx] = e.nativeEvent.layout.y;
               }}
-              style={[
-                styles.scrollParagraph,
-                {
-                  color: theme.text,
-                  fontSize,
-                  lineHeight: linePx,
-                },
-              ]}>
-              {'\u3000\u3000'}
-              {hit ? (
-                <>
-                  {para.slice(0, hit.start)}
-                  <Text style={{ backgroundColor: theme.ttsHighlight }}>
-                    {para.slice(hit.start, hit.end)}
-                  </Text>
-                  {para.slice(hit.end)}
-                </>
-              ) : (
-                para
-              )}
-            </Text>
+            />
           );
         })}
       </Pressable>
@@ -405,6 +322,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
     onNextPage,
     onPrevPage,
     onToggleHud,
+    onSpeakParagraph,
   } = props;
 
   const dragX = useSharedValue(0);
@@ -524,14 +442,13 @@ function HorizontalPageStage(props: PageTurnStageProps) {
     });
 
   const tapGesture = Gesture.Tap()
+    .requireExternalGestureToFail(panGesture)
     .maxDistance(10)
     .onEnd((e, success) => {
       if (success) {
         runOnJS(handleTapAtX)(e.x);
       }
     });
-
-  const composedGesture = Gesture.Exclusive(panGesture, tapGesture);
 
   // --- Animated Styles (100% pure GPU transforms, zero Z-plane clipping) ---
 
@@ -641,14 +558,19 @@ function HorizontalPageStage(props: PageTurnStageProps) {
   });
 
   return (
-    <GestureDetector gesture={composedGesture}>
+    <GestureDetector gesture={panGesture}>
       <View style={[styles.stage, { backgroundColor: theme.background }]}>
+        {/* Only touches outside the paragraph buttons reach the page tap handler. */}
+        <GestureDetector gesture={tapGesture}>
+          <View style={StyleSheet.absoluteFill} />
+        </GestureDetector>
+
         {/* Layer 1: Next Page */}
         {nextPage && (
           <Animated.View
             style={[StyleSheet.absoluteFill, styles.clipLayer, nextOuterStyle]}
             pointerEvents="none">
-            <PageSheet
+            <ReaderPageSheet
               page={nextPage}
               theme={theme}
               fontSize={fontSize}
@@ -662,9 +584,11 @@ function HorizontalPageStage(props: PageTurnStageProps) {
         {/* Layer 2: Current Page */}
         <Animated.View
           style={[StyleSheet.absoluteFill, styles.clipLayer, currentOuterStyle]}
-          pointerEvents="none">
-          <Animated.View style={[styles.fullHeight, { width }, currentInnerStyle]}>
-            <PageSheet
+          pointerEvents={onSpeakParagraph ? 'box-none' : 'none'}>
+          <Animated.View
+            pointerEvents="box-none"
+            style={[styles.fullHeight, { width }, currentInnerStyle]}>
+            <ReaderPageSheet
               page={currentPage}
               theme={theme}
               fontSize={fontSize}
@@ -672,11 +596,19 @@ function HorizontalPageStage(props: PageTurnStageProps) {
               horizontalPadding={horizontalPadding}
               width={width}
               ttsHighlight={ttsHighlight}
+              onSpeakParagraph={
+                onSpeakParagraph
+                  ? (index) => {
+                      if (!isAnimating.get()) onSpeakParagraph(index);
+                    }
+                  : undefined
+              }
             />
           </Animated.View>
 
           {/* Curled paper back flap (curl mode only) */}
           <Animated.View
+            pointerEvents="none"
             style={[
               styles.curlFlap,
               {
@@ -703,7 +635,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
             style={[StyleSheet.absoluteFill, styles.clipLayer, prevOuterStyle]}
             pointerEvents="none">
             <Animated.View style={[styles.fullHeight, { width }, prevInnerStyle]}>
-              <PageSheet
+              <ReaderPageSheet
                 page={prevPage}
                 theme={theme}
                 fontSize={fontSize}
@@ -775,6 +707,14 @@ export function PageTurnStage(props: PageTurnStageProps) {
         highlightEnd={
           props.ttsHighlight && !props.ttsHighlight.isTitle ? props.ttsHighlight.endOffset : 0
         }
+        paragraphPlayIndexes={
+          props.onSpeakParagraph ? props.currentPage.blocks.map(getParagraphStartIndex) : []
+        }
+        onSpeakParagraph={(event) => {
+          if (event.nativeEvent.pageKey === pageKey) {
+            props.onSpeakParagraph?.(event.nativeEvent.paraIndex);
+          }
+        }}
         fontSize={props.fontSize}
         lineHeight={props.lineHeight}
         horizontalPadding={props.horizontalPadding}
@@ -804,6 +744,7 @@ export function PageTurnStage(props: PageTurnStageProps) {
         hasNextChapter={props.hasNextChapter}
         hudOpen={props.hudOpen}
         ttsHighlight={props.ttsHighlight}
+        onSpeakParagraph={props.onSpeakParagraph}
         onNextPage={props.onNextPage}
         onPrevPage={props.onPrevPage}
         onToggleHud={props.onToggleHud}
@@ -828,10 +769,6 @@ const styles = StyleSheet.create({
   },
   scrollContainer: {
     flex: 1,
-  },
-  sheet: {
-    flex: 1,
-    paddingTop: 6,
   },
   floatingShadowAnchor: {
     position: 'absolute',
@@ -874,13 +811,6 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     marginBottom: 16,
     letterSpacing: 0.3,
-  },
-  bodyParagraph: {
-    textAlign: 'justify',
-  },
-  scrollParagraph: {
-    marginBottom: 14,
-    textAlign: 'justify',
   },
   scrollPullHintRow: {
     marginTop: 22,

@@ -19,10 +19,12 @@ function getBookChapterDir(bookId: string): Directory {
 export async function saveChapterContent(
   bookId: string,
   chapterIndex: number,
-  content: string
+  content: string,
+  revision?: string
 ): Promise<string> {
+  const suffix = revision ? `.${revision}` : '';
   if (Platform.OS === 'web') {
-    const key = chapterKey(bookId, chapterIndex);
+    const key = chapterKey(bookId, chapterIndex) + suffix;
     memoryChapters.set(key, content);
     return key;
   }
@@ -31,7 +33,7 @@ export async function saveChapterContent(
   if (!dir.exists) {
     dir.create({ intermediates: true, idempotent: true });
   }
-  const file = new File(dir, `ch_${chapterIndex}.txt`);
+  const file = new File(dir, `ch_${chapterIndex}${suffix}.txt`);
   await file.write(content);
   return file.uri;
 }

@@ -12,61 +12,77 @@ export interface SeedBookBundle {
 
 const now = Date.now();
 
-export const SEED_BOOKS: SeedBookBundle[] = [
+const welcomeGuideChapters: SeedChapter[] = [
   {
-    book: {
-      id: 'demo-welcome-guide',
-      title: 'EasyRead 使用指南与排版试读',
-      author: 'EasyRead',
-      bookType: 'novel',
-      origin: 'local',
-      inShelf: true,
-      sourceId: null,
-      sourceName: '内置试读 · 本地分章',
-      bookUrl: null,
-      coverUrl: null,
-      coverColor: '#1E293B',
-      intro: '演示 EasyRead 的 5 种翻页手势、主题配色、目录跳转、正文净化与系统语音朗读能力。',
-      totalChapters: 3,
-      currentChapterIndex: 0,
-      currentPageIndex: 0,
-      latestChapterTitle: '第三章 后续扩展：书源与漫画规划',
-      unreadCount: 0,
-      lastReadAt: now,
-      createdAt: now,
-    },
-    chapters: [
-      {
-        title: '第一章 欢迎使用 EasyRead',
-        content: [
-          '欢迎来到 EasyRead —— 一款专为 iOS 阅读手感打造的轻量级自定义阅读器。',
-          '你可以轻触屏幕中央区域随时呼出或隐藏顶部与底部工具栏；轻触屏幕右侧或向左滑动进入下一页，轻触左侧或向右滑动返回上一页。',
-          '在底部的「排版主题」面板中，我们内置了五种翻页方式：仿真、覆盖、平移、上下滚动以及无动画瞬切。你可以根据阅读习惯自由切换，并实时调整字号、行距以及纯白、羊皮纸、护眼绿、纯黑夜间四套配色。',
-          '所有本地导入的 TXT 电子书都会在导入阶段自动识别编码并按章切分落盘，哪怕导入几十兆的长篇小说，打开与翻页依然保持轻量流畅、不占内存。',
-          '试试点一下屏幕中央，切换成「覆盖」或「仿真」翻页，然后左右滑动翻看下一页吧。',
-          '长文阅读最讲究留白与呼吸感。本段专门用于填充版面，让你能够直观体验多页分页、页眉页脚进度显示、以及跨页翻动时的阻尼和阴影过渡效果。',
-          '当你在安静的夜晚打开深色模式，低对比度的暖灰文字搭配纯粹的深黑背景，可以显著减少 OLED 屏幕的刺眼眩光，让你专注沉浸在故事本身。',
-        ].join('\n\n'),
-      },
-      {
-        title: '第二章 听书与正文净化',
-        content: [
-          '除了视觉阅读，EasyRead 内置了基于 iOS 系统语音引擎（AVSpeechSynthesizer）的离线听书功能。',
-          '呼出底部菜单点击「听书」，即可按当前章节自动朗读，并支持灵活调节语速。无需联网，在通勤、散步或睡前闭目养神时非常顺手。',
-          '针对网络文学中常见的广告段落、防盗水印网址和多余空行，你可以在「设置 → 正文替换净化规则」里开启或关闭正则净化规则，所有净化都会在渲染正文前自动生效。',
-          '如果你手头已经有小说 TXT 文件，返回「书架」点击右上角的「+ 导入」，从 iPhone 的「文件」App 选中即可自动分章加入书架。',
-        ].join('\n\n'),
-      },
-      {
-        title: '第三章 后续扩展：书源与漫画规划',
-        content: [
-          'EasyRead 在底层数据库架构上已完整对齐 Legado 3.0 协议设计，并预留了 novel（小说）、comic（漫画）与 audio（有声书）多内容类型字段。',
-          '下一阶段（Phase 2）将上线纯 TypeScript 编写的 Legado 3.0 书源解析引擎，支持导入网络书源 JSON、多源并发聚合搜索、一键换源以及自动预加载下两章缓存。',
-          '同时，后续接入漫画书源或本地 CBZ 压缩包时，阅读器将自动按书籍类型分流到高性能图片流视图，支持条漫无缝下拉与日漫双指缩放阅读。',
-        ].join('\n\n'),
-      },
-    ],
+    title: '第一章 书架与小说阅读',
+    content: [
+      '欢迎使用闪耀之书。有本地小说时，在「书架」右上角点「导入」，选择 TXT 文件。应用会尝试识别编码和章节，将分好的章节加入书架。',
+      '在小说正文里点屏幕中央呼出菜单，用「目录」跳章，或点「上一章」「下一章」。横向翻页时，点屏幕右侧或向左滑看下一页，反方向返回上一页。选择「上下」模式后，可以连续滚动阅读。',
+      '在「排版翻页」里可以调字号、行距和主题，也可以切换仿真、覆盖、平移、上下或无动画。试着选一个喜欢的主题，再翻一页看看。',
+    ].join('\n\n'),
   },
+  {
+    title: '第二章 听书与正文净化',
+    content: [
+      '阅读小说时，点屏幕中央，再点「听书」和「开始听书」，就能从当前阅读位置开始朗读。播放时可以在听书面板调语速。',
+      '到「设置」的「听书语音引擎」可以切换 Edge、系统离线或 Azure，也可以试听音色。Edge 和 Azure 使用网络，Azure 需要填写语音服务密钥与区域。想离线听已下载的正文，可以选择「系统离线」。',
+      '正文里的广告尾注或多余空行可以在「设置」的「正文替换净化规则」中处理。可以关闭单条规则，也可以点「新增规则」添加自己的替换规则。',
+    ].join('\n\n'),
+  },
+  {
+    title: '第三章 找书与管理书源',
+    content: [
+      '找在线作品前，先在「书源」页导入并启用书源。点「导入」可以粘贴 Legado 3.0 书源或订阅链接、Venera 漫画仓库链接，也可以选择本地 JSON 或 JS 文件。',
+      '有书名时，用「搜索」在已启用的书源里找小说或漫画。想随便挑一本，就去「精选」切换小说或漫画，再看「排行」「分类」或「书荒盲盒」。盲盒只从右上角选中的源抽取，想换一批作品可以先换源。',
+      '打开作品详情后，可以先阅读，也可以直接加入书架。阅读中遇到章节加载失败，可以打开菜单里的「换源」，尝试用其他来源继续读。',
+      '书源页面可以按组管理、检测和精简书源。通过链接导入时，也可以勾选「保存为定期自动更新订阅」，方便之后同步书源规则。',
+    ].join('\n\n'),
+  },
+  {
+    title: '第四章 漫画阅读与离线缓存',
+    content: [
+      '打开漫画后，点屏幕中央，在「阅读设置」中选择「条漫竖滑」或「横向翻页」，也可以切换横屏和竖屏。可以用双指缩放图片，或双击放大。',
+      '出门前可以打开在线小说阅读菜单上方的「缓存」，选择「缓存后 50 章」或「缓存全文」。等目录相应章节显示「已缓存」，再离线阅读。',
+      '想释放空间时，可以清空单本书的缓存，也可以到「设置」清空在线书籍缓存。书架记录、阅读进度和本地导入的 TXT 会保留。',
+    ].join('\n\n'),
+  },
+  {
+    title: '第五章 追更与阅读历史',
+    content: [
+      '在线小说或漫画加入书架后，点「检查更新」就能查询已启用书源上的新章节。发现更新时，封面或列表会显示新增章数或话数，作品留在原来的位置。',
+      '点更新标记可以查看新章节和新话，选中一条就能开始阅读。想接着上次的位置读，直接点作品封面即可。',
+      '想找刚刚读过的作品，点书架右上角的时钟图标打开「阅读历史」。也可以用旁边的布局按钮切换宫格和列表。',
+    ].join('\n\n'),
+  },
+];
+
+export const WELCOME_GUIDE: SeedBookBundle = {
+  book: {
+    id: 'demo-welcome-guide',
+    title: '使用指南',
+    author: '闪耀之书',
+    bookType: 'novel',
+    origin: 'local',
+    inShelf: true,
+    sourceId: null,
+    sourceName: '内置指南',
+    bookUrl: null,
+    coverUrl: null,
+    coverColor: '#1E293B',
+    intro: '从导入 TXT、搜索和抽盲盒，到读漫画、听书、缓存与查看书架更新，按目录查找你需要的操作。',
+    totalChapters: welcomeGuideChapters.length,
+    currentChapterIndex: 0,
+    currentPageIndex: 0,
+    latestChapterTitle: welcomeGuideChapters[welcomeGuideChapters.length - 1].title,
+    unreadCount: 0,
+    lastReadAt: now,
+    createdAt: now,
+  },
+  chapters: welcomeGuideChapters,
+};
+
+export const SEED_BOOKS: SeedBookBundle[] = [
+  WELCOME_GUIDE,
   {
     book: {
       id: 'demo-night-watch',

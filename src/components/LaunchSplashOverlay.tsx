@@ -128,7 +128,6 @@ export function LaunchSplashOverlay({ ready, onFinish }: LaunchSplashOverlayProp
       style={[
         StyleSheet.absoluteFill,
         styles.overlay,
-        { backgroundColor: isNight ? '#11162B' : '#FAF7EE' },
         containerStyle,
       ]}>
       <Pressable
@@ -178,6 +177,7 @@ export function LaunchSplashOverlay({ ready, onFinish }: LaunchSplashOverlayProp
 
 const styles = StyleSheet.create({
   overlay: {
+    backgroundColor: '#11162B',
     zIndex: 9999,
   },
   pressArea: {

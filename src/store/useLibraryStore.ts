@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 
 import {
+  appendShelfBookChapters,
   applySubscriptionBookSourceDiff,
   batchDeleteBookSources,
   batchUpdateBookSourcesStatus,
@@ -30,6 +31,7 @@ import {
 } from '@/db/database';
 import { cancelBookCacheTask } from '@/engine/chapterCacheManager';
 import { reconcileSubscriptionsWithSources } from '@/engine/sourceCleaner';
+import { fetchBookInfoAndToc } from '@/engine/sourceRunner';
 import {
   fetchSubscriptionUpdate,
   isSubscriptionDue,
@@ -51,11 +53,13 @@ interface LibraryStore {
   sources: BookSourceRecord[];
   subscriptions: SourceSubscription[];
   syncingSubscriptionIds: string[];
+  checkingShelfUpdates: boolean;
   rules: ReplaceRule[];
   bootstrap: () => Promise<void>;
   refresh: () => Promise<void>;
   refreshHistory: () => Promise<void>;
-  markBookOpened: (bookId: string) => Promise<void>;
+  markBookOpened: (bookId: string, preserveShelfPosition?: boolean) => Promise<void>;
+  checkShelfUpdates: () => Promise<{ checkedCount: number; failedCount: number }>;
   removeFromHistory: (bookId: string) => Promise<void>;
   clearHistory: () => Promise<void>;
   addLocalBook: (
@@ -83,7 +87,7 @@ interface LibraryStore {
     }
   ) => Promise<Chapter[]>;
   removeBook: (bookId: string) => Promise<void>;
-  saveProgress: (bookId: string, chapterIndex: number, pageIndex: number) => Promise<void>;
+  saveProgress: (bookId: string, chapterIndex: number, pageIndex: number, preserveShelfPosition?: boolean) => Promise<void>;
   importBookSources: (sources: BookSourceRecord[]) => Promise<number>;
   toggleSource: (id: string) => Promise<void>;
   removeSource: (id: string) => Promise<void>;
@@ -122,6 +126,7 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   sources: [],
   subscriptions: [],
   syncingSubscriptionIds: [],
+  checkingShelfUpdates: false,
   rules: [],
 
   bootstrap: async () => {
@@ -170,10 +175,59 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     set({ history });
   },
 
-  markBookOpened: async (bookId) => {
-    await recordBookOpened(bookId);
+  markBookOpened: async (bookId, preserveShelfPosition) => {
+    await recordBookOpened(bookId, preserveShelfPosition);
     const history = await listReadingHistory();
     set({ history });
+  },
+
+  checkShelfUpdates: async () => {
+    if (get().checkingShelfUpdates) return { checkedCount: 0, failedCount: 0 };
+    const { books, sources } = get();
+    const enabledSources = new Map(sources.filter((source) => source.enabled).map((source) => [source.id, source]));
+    const targets = books.flatMap((book) => {
+      const source = book.sourceId ? enabledSources.get(book.sourceId) : undefined;
+      return book.origin === 'online' && book.bookUrl && source
+        ? [{ book, source, bookUrl: book.bookUrl }]
+        : [];
+    });
+    set({ checkingShelfUpdates: true });
+    let failedCount = 0;
+    try {
+      const batchSize = 3;
+      for (let start = 0; start < targets.length; start += batchSize) {
+        const results = await Promise.allSettled(targets.slice(start, start + batchSize).map(
+          async ({ book, source, bookUrl }) => ({ book, toc: await fetchBookInfoAndToc(source, bookUrl) })
+        ));
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            failedCount++;
+            continue;
+          }
+          const { book, toc } = result.value;
+          try {
+            const updated = await appendShelfBookChapters(book, toc.chapters);
+            if (updated) {
+              const updateBook = (item: Book) => item.id === book.id && item.sourceId === book.sourceId && item.bookUrl === book.bookUrl
+                ? {
+                    ...item,
+                    totalChapters: updated.totalChapters,
+                    latestChapterTitle: updated.latestChapterTitle,
+                    unreadChapterIndexes: updated.unreadChapterIndexes,
+                    unreadCount: updated.unreadCount,
+                  }
+                : item;
+              set((state) => ({ books: state.books.map(updateBook), history: state.history.map(updateBook) }));
+            }
+          } catch {
+            failedCount++;
+          }
+        }
+      }
+      return { checkedCount: targets.length, failedCount };
+    } finally {
+      set({ checkingShelfUpdates: false });
+    }
   },
 
   removeFromHistory: async (bookId) => {
@@ -231,39 +285,26 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     }));
   },
 
-  saveProgress: async (bookId, chapterIndex, pageIndex) => {
-    await updateBookProgress(bookId, chapterIndex, pageIndex);
-    const now = Date.now();
-    set((s) => ({
-      books: s.books
-        .map((b) =>
-          b.id === bookId
-            ? {
-                ...b,
-                currentChapterIndex: chapterIndex,
-                currentPageIndex: pageIndex,
-                unreadCount: 0,
-                lastReadAt: now,
-                lastOpenedAt: now,
-              }
-            : b
-        )
-        .sort((a, b) => b.lastReadAt - a.lastReadAt),
-      history: s.history
-        .map((b) =>
-          b.id === bookId
-            ? {
-                ...b,
-                currentChapterIndex: chapterIndex,
-                currentPageIndex: pageIndex,
-                unreadCount: 0,
-                lastReadAt: now,
-                lastOpenedAt: now,
-              }
-            : b
-        )
-        .sort((a, b) => (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0)),
-    }));
+  saveProgress: async (bookId, chapterIndex, pageIndex, preserveShelfPosition) => {
+    const updated = await updateBookProgress(bookId, chapterIndex, pageIndex, preserveShelfPosition);
+    if (!updated) return;
+    const updateBook = (book: Book) => book.id === bookId
+      ? {
+          ...book,
+          currentChapterIndex: updated.currentChapterIndex,
+          currentPageIndex: updated.currentPageIndex,
+          unreadChapterIndexes: updated.unreadChapterIndexes,
+          unreadCount: updated.unreadCount,
+          lastReadAt: updated.lastReadAt,
+          lastOpenedAt: updated.lastOpenedAt,
+        }
+      : book;
+    set((state) => {
+      const books = state.books.map(updateBook);
+      if (!preserveShelfPosition) books.sort((a, b) => b.lastReadAt - a.lastReadAt);
+      const history = state.history.map(updateBook).sort((a, b) => (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0));
+      return { books, history };
+    });
   },
 
   importBookSources: async (incoming) => {

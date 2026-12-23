@@ -183,12 +183,6 @@ export function BookCover({
             <Text style={styles.typeBadgeText}>{badgeLabel}</Text>
           </View>
         )}
-
-        {book.unreadCount > 0 && (
-          <View style={styles.unreadBadge}>
-            <Text style={styles.unreadBadgeText}>{book.unreadCount}</Text>
-          </View>
-        )}
       </View>
     </View>
   );
@@ -226,19 +220,6 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   typeBadgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
-  unreadBadge: {
-    position: 'absolute',
-    top: 6,
-    right: 6,
-    minWidth: 18,
-    height: 18,
-    borderRadius: 9,
-    backgroundColor: '#FF3B30',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 4,
-  },
-  unreadBadgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
   listCover: {
     width: 48,
     height: 66,

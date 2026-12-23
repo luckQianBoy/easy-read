@@ -37,6 +37,9 @@ import {
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
 
+const AUDITION_RATE = 1;
+const AUDITION_TEXT = '我走过山时，山不说话。我路过海时，海不说话。小毛驴滴滴答答，倚天剑伴我走天涯。';
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -50,7 +53,6 @@ export default function SettingsScreen() {
   const addRule = useLibraryStore((s) => s.addRule);
   const pageTurnMode = useReaderStore((s) => s.pageTurnMode);
   const setPageTurnMode = useReaderStore((s) => s.setPageTurnMode);
-  const ttsRate = useReaderStore((s) => s.ttsRate);
   const ttsEngine = useReaderStore((s) => s.ttsEngine);
   const setTtsEngine = useReaderStore((s) => s.setTtsEngine);
   const ttsSystemVoice = useReaderStore((s) => s.ttsSystemVoice);
@@ -140,7 +142,8 @@ export default function SettingsScreen() {
     try {
       await playEdgeSampleAudition({
         voice: targetVoice,
-        rate: ttsRate,
+        rate: AUDITION_RATE,
+        text: AUDITION_TEXT,
       });
     } catch (err) {
       if (auditionSeqRef.current === seq) {
@@ -163,10 +166,10 @@ export default function SettingsScreen() {
     setTestingSystem(true);
     const chosen = overrideVoiceId !== undefined ? overrideVoiceId : activeSystemVoiceId;
     const safeVoice = isUsableSystemVoiceId(chosen) ? chosen : undefined;
-    Speech.speak('微风拂过书页，欢迎使用闪耀之书离线语音听书，祝你阅读愉快。', {
+    Speech.speak(AUDITION_TEXT, {
       language: 'zh-CN',
       ...(safeVoice ? { voice: safeVoice } : {}),
-      rate: ttsRate,
+      rate: AUDITION_RATE,
       onDone: () => {
         if (auditionSeqRef.current === seq) setTestingSystem(false);
       },
@@ -218,7 +221,8 @@ export default function SettingsScreen() {
         region: cleanRegion,
         voice: azureVoice,
         style: activeAzureStyle,
-        rate: ttsRate,
+        rate: AUDITION_RATE,
+        text: AUDITION_TEXT,
       });
     } catch (err) {
       if (auditionSeqRef.current === seq) {
@@ -714,8 +718,10 @@ export default function SettingsScreen() {
               styles.infoRow,
               { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: dividerColor },
             ]}>
-            <Text style={[styles.infoLabel, { color: textColor }]}>纯净阅读工具声明</Text>
-            <Text style={[styles.infoVal, { color: subTextColor }]}>EasyRead v0.1 MVP</Text>
+            <Text style={[styles.infoLabel, { color: textColor }]}>软件声明</Text>
+            <Text style={[styles.infoVal, styles.statementText, { color: subTextColor }]}>
+              本软件仅用于开发学习与技术交流。
+            </Text>
           </View>
         </View>
       </ScrollView>
@@ -853,6 +859,7 @@ const styles = StyleSheet.create({
   },
   infoLabel: { fontSize: 14 },
   infoVal: { fontSize: 13 },
+  statementText: { flexShrink: 1, marginLeft: 12, textAlign: 'right' },
   cacheSub: { fontSize: 11, marginTop: 2 },
   clearCacheBtn: {
     height: 30,

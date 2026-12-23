@@ -48,7 +48,7 @@ import {
 } from '@/engine/chapterCacheManager';
 import { findMatchingChapterIndex } from '@/engine/chapterMatcher';
 import {
-  clearEdgePrefetchQueue,
+  clearEdgePlaybackQueue,
   prefetchEdgeSentences,
   synthesizeEdgeSentenceToFile,
   warmEdgeTtsSession,
@@ -102,6 +102,14 @@ import {
 } from '../../../modules/easy-now-playing';
 
 const SHELF_PROMPT_READING_MS = 5 * 60 * 1000;
+const TTS_PAGE_TURN_DELAY_MS = 250;
+
+interface TtsNavigation {
+  chapterIndex: number;
+  pageIndex: number;
+  resumeAt: number;
+  playbackStopped: Promise<void>;
+}
 
 function normalizeTitleLoose(t: string): string {
   return t.replace(/[\s\u3000《》【】()（）·:：\-_.,，。！？!?'"]/g, '').toLowerCase();
@@ -214,7 +222,8 @@ function mergeStableSourceCandidates(
 }
 
 export default function ReaderScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, shelfChapterId } = useLocalSearchParams<{ id: string; shelfChapterId?: string }>();
+  const preserveShelfPosition = Boolean(shelfChapterId);
   const insets = useSafeAreaInsets();
   const windowDims = useWindowDimensions();
 
@@ -301,7 +310,8 @@ export default function ReaderScreen() {
     segDurations: [],
   });
   const ttsSegmentIndexRef = useRef(0);
-  const autoSpeakChapterRef = useRef<number | null>(null);
+  const [ttsNavigation, setTtsNavigation] = useState<TtsNavigation | null>(null);
+  const ttsNavigationRef = useRef<TtsNavigation | null>(null);
   const activeTtsBackendRef = useRef<'none' | 'system' | 'audio'>('none');
   const azurePlayerRef = useRef<AudioPlayer | null>(null);
   const azurePlayerSubRef = useRef<{ remove: () => void } | null>(null);
@@ -353,6 +363,44 @@ export default function ReaderScreen() {
       // Ignore pause errors on inactive player
     }
   }, [clearTtsWatchdog]);
+
+  const interruptTtsPlayback = useCallback(async () => {
+    clearEdgePlaybackQueue();
+    pauseAzurePlayer();
+    try {
+      await Speech.stop();
+    } catch {
+      // Ignore stop errors before starting a fresh utterance
+    }
+  }, [pauseAzurePlayer]);
+
+  const clearTtsNavigation = useCallback(() => {
+    ttsNavigationRef.current = null;
+    setTtsNavigation(null);
+  }, []);
+
+  const queueTtsNavigation = useCallback(
+    (chapterIndex: number, pageIndex: number, delayMs = TTS_PAGE_TURN_DELAY_MS) => {
+      const previous = ttsNavigationRef.current;
+      if (!previous) {
+        ttsSessionIdRef.current += 1;
+        ttsNativePausedRef.current = false;
+        ttsSynthesizingRef.current = false;
+        activeTtsBackendRef.current = 'none';
+        setActiveTtsSegment(null);
+        setTtsNotice(null);
+      }
+      const navigation = {
+        chapterIndex,
+        pageIndex,
+        resumeAt: Date.now() + delayMs,
+        playbackStopped: previous?.playbackStopped ?? interruptTtsPlayback(),
+      };
+      ttsNavigationRef.current = navigation;
+      setTtsNavigation(navigation);
+    },
+    [interruptTtsPlayback]
+  );
 
   const destroyAzurePlayer = useCallback(() => {
     clearTtsWatchdog();
@@ -550,7 +598,7 @@ export default function ReaderScreen() {
 
   const stopTts = useCallback(() => {
     ttsSessionIdRef.current += 1;
-    autoSpeakChapterRef.current = null;
+    clearTtsNavigation();
     ttsNativePausedRef.current = false;
     ttsSynthesizingRef.current = false;
     nextChapterAudioPrefetchedKeyRef.current = '';
@@ -561,11 +609,11 @@ export default function ReaderScreen() {
     setTtsStatus('idle');
     setActiveTtsSegment(null);
     setTtsNotice(null);
-    clearEdgePrefetchQueue();
+    clearEdgePlaybackQueue();
     destroyAzurePlayer();
     void Speech.stop();
     void releaseTtsAudioSession();
-  }, [destroyAzurePlayer]);
+  }, [clearTtsNavigation, destroyAzurePlayer]);
 
   // Discover usable iOS/system Chinese voices (excluding super-compact catalog IDs)
   useEffect(() => {
@@ -602,13 +650,16 @@ export default function ReaderScreen() {
       setChapters(loadedChapters);
       setCacheProgress(loadedBook ? getBookCacheTask(loadedBook.id) : null);
       if (loadedBook) {
+        const selectedChapter = shelfChapterId
+          ? loadedChapters.find((chapter) => chapter.id === shelfChapterId)
+          : undefined;
         const clampedChapter = Math.min(
           Math.max(0, loadedBook.currentChapterIndex),
           Math.max(0, loadedChapters.length - 1)
         );
-        setChapterIndex(clampedChapter);
-        setPageIndex(Math.max(0, loadedBook.currentPageIndex));
-        void markBookOpened(loadedBook.id);
+        setChapterIndex(selectedChapter?.chapterIndex ?? clampedChapter);
+        setPageIndex(selectedChapter ? 0 : Math.max(0, loadedBook.currentPageIndex));
+        void markBookOpened(loadedBook.id, preserveShelfPosition);
       }
       setLoading(false);
     }
@@ -618,14 +669,14 @@ export default function ReaderScreen() {
       sourceSearchAbortRef.current?.abort();
       sourceSearchAbortRef.current = null;
       ttsSessionIdRef.current += 1;
-      autoSpeakChapterRef.current = null;
+      ttsNavigationRef.current = null;
       ttsNativePausedRef.current = false;
       ttsSynthesizingRef.current = false;
       destroyAzurePlayer();
       void Speech.stop();
       void releaseTtsAudioSession();
     };
-  }, [id, markBookOpened, destroyAzurePlayer]);
+  }, [id, markBookOpened, destroyAzurePlayer, shelfChapterId, preserveShelfPosition]);
 
   const activeSourceRecord = useMemo(
     () => (book?.sourceId ? sources.find((s) => s.id === book.sourceId) ?? null : null),
@@ -762,6 +813,7 @@ export default function ReaderScreen() {
   const chapterCount = chapters.length;
   useEffect(() => {
     let active = true;
+    const isCurrentChapter = () => active && chapterIndexRef.current === chapterIndex;
     async function loadChapterWindow() {
       if (!book || !bookId || chapterCount === 0) return;
       const allChapters = chaptersRef.current;
@@ -772,7 +824,7 @@ export default function ReaderScreen() {
 
       setChapterError(null);
       const curCached = await readChapterContent(book.id, curCh.chapterIndex, curCh.localPath);
-      if (!active) return;
+      if (!isCurrentChapter()) return;
 
       if (curCached) {
         if (rawContentRef.current !== curCached) {
@@ -790,24 +842,24 @@ export default function ReaderScreen() {
           try {
             fetched = await loadOrFetchChapter(book, curCh, true);
           } catch (firstErr) {
-            if (autoSpeakChapterRef.current === chapterIndex) {
+            if (ttsNavigationRef.current?.chapterIndex === chapterIndex) {
               await new Promise((r) => setTimeout(r, 1200));
-              if (!active) return;
+              if (!isCurrentChapter()) return;
               fetched = await loadOrFetchChapter(book, curCh, true);
             } else {
               throw firstErr;
             }
           }
-          if (!active) return;
+          if (!isCurrentChapter()) return;
           rawContentRef.current = fetched;
           setRawContent(fetched);
         } catch (err) {
-          if (!active) return;
+          if (!isCurrentChapter()) return;
           if (!alreadySwapped) {
             setChapterError(err instanceof Error ? err.message : '加载章节失败');
           }
         } finally {
-          if (active) setChapterLoading(false);
+          if (isCurrentChapter()) setChapterLoading(false);
         }
       }
 
@@ -820,7 +872,7 @@ export default function ReaderScreen() {
           ? loadOrFetchChapter(book, nextCh, true).catch(() => '')
           : Promise.resolve(''),
       ]);
-      if (!active) return;
+      if (!isCurrentChapter()) return;
       prevChapterRawRef.current = prevText;
       nextChapterRawRef.current = nextText;
       setPrevChapterRaw(prevText);
@@ -1201,7 +1253,7 @@ export default function ReaderScreen() {
     if (!book || loading || chapterLoading || chapters.length === 0) return;
     if (isComicBook && comicImageUrls.length === 0) return;
     if (!isComicBook && !rawContent) return;
-    void saveProgress(book.id, chapterIndex, safePageIndex);
+    void saveProgress(book.id, chapterIndex, safePageIndex, preserveShelfPosition);
   }, [
     book,
     loading,
@@ -1212,6 +1264,7 @@ export default function ReaderScreen() {
     rawContent,
     chapterIndex,
     safePageIndex,
+    preserveShelfPosition,
     saveProgress,
   ]);
 
@@ -1308,7 +1361,14 @@ export default function ReaderScreen() {
   // Proactively pre-buffer opening 3 audio clips of the next chapter on disk while listening
   // so chapter-to-chapter handoff has ZERO network latency even on spotty 5G/Wi-Fi.
   useEffect(() => {
-    if (ttsStatus !== 'playing' || isComicBook || nextChapterTtsSegments.length === 0) return;
+    if (
+      ttsStatus !== 'playing' ||
+      ttsNavigation ||
+      isComicBook ||
+      nextChapterTtsSegments.length === 0
+    ) {
+      return;
+    }
     const nextChId = nextChapter?.id ?? String(chapterIndex + 1);
     const key = `${nextChId}|${ttsEngine}|${edgeVoice}|${azureVoice}|${azureStyle}|${ttsRate.toFixed(2)}`;
     if (nextChapterAudioPrefetchedKeyRef.current === key) return;
@@ -1342,6 +1402,7 @@ export default function ReaderScreen() {
     }
   }, [
     ttsStatus,
+    ttsNavigation,
     isComicBook,
     nextChapter?.id,
     chapterIndex,
@@ -1362,7 +1423,7 @@ export default function ReaderScreen() {
       if (
         activeTtsBackendRef.current !== 'audio' ||
         ttsSynthesizingRef.current ||
-        autoSpeakChapterRef.current !== null
+        ttsNavigationRef.current !== null
       ) {
         return;
       }
@@ -1487,15 +1548,27 @@ export default function ReaderScreen() {
   };
 
   const goToChapter = useCallback(
-    (targetIndex: number, startAtEnd = false, keepTts = false) => {
+    (
+      targetIndex: number,
+      startAtEnd = false,
+      ttsTransition: 'manual' | 'immediate' | 'seamless' = 'manual'
+    ) => {
+      const curIdx = chapterIndexRef.current;
       const total = chaptersRef.current.length;
-      if (targetIndex < 0 || targetIndex >= total) return;
-      if (!keepTts) {
-        stopTts();
+      if (targetIndex < 0 || targetIndex >= total || targetIndex === curIdx) return;
+      const keepListening =
+        ttsStatusRef.current !== 'idle' && bookRef.current?.bookType !== 'comic';
+      if (ttsTransition !== 'seamless') {
+        if (keepListening) {
+          ttsSegmentIndexRef.current = 0;
+          ttsPageIndexRef.current = 0;
+          queueTtsNavigation(targetIndex, 0, ttsTransition === 'manual' ? TTS_PAGE_TURN_DELAY_MS : 0);
+        } else {
+          stopTts();
+        }
       }
       // Read live refs instead of state closures so long-running TTS callbacks ALWAYS
       // pick up preloaded adjacent chapter text with zero reload flash or stall!
-      const curIdx = chapterIndexRef.current;
       const curRaw = rawContentRef.current;
       const nextRaw = nextChapterRawRef.current;
       const prevRaw = prevChapterRawRef.current;
@@ -1523,12 +1596,13 @@ export default function ReaderScreen() {
         setNextChapterRaw('');
       }
       chapterIndexRef.current = targetIndex;
-      pageIndexRef.current = startAtEnd ? Number.MAX_SAFE_INTEGER : 0;
+      const targetPage = startAtEnd && !keepListening ? Number.MAX_SAFE_INTEGER : 0;
+      pageIndexRef.current = targetPage;
       nextChapterRetryingForRef.current = null;
       setChapterIndex(targetIndex);
-      setPageIndex(startAtEnd ? Number.MAX_SAFE_INTEGER : 0);
+      setPageIndex(targetPage);
     },
-    [stopTts]
+    [queueTtsNavigation, stopTts]
   );
 
   const ensureNextChapterPreloaded = useCallback(() => {
@@ -1556,8 +1630,10 @@ export default function ReaderScreen() {
     async function speakSegment(
       segmentIndex: number,
       rate: number,
-      interruptCurrent = true
+      interruptCurrent = true,
+      startPageIndex?: number
     ) {
+      if (ttsNavigationRef.current) return;
       const segments = chapterTtsSegmentsRef.current;
       if (segments.length === 0) {
         stopTts();
@@ -1574,20 +1650,17 @@ export default function ReaderScreen() {
         if (nextChapterRawRef.current && preloadedNextSegs.length > 0) {
           // Seamless zero-wait handoff: swap preloaded text + segments synchronously and
           // immediately launch segment 0 (already pre-buffered on disk!) without pausing audio!
-          autoSpeakChapterRef.current = null;
           chapterTtsSegmentsRef.current = preloadedNextSegs;
           chapterTtsTimelineRef.current = buildChapterTtsTimeline(
             preloadedNextSegs,
             ttsRateRef.current
           );
           nextChapterTtsSegmentsRef.current = [];
-          goToChapter(nextCh, false, true);
+          goToChapter(nextCh, false, 'seamless');
           void speakSegment(0, ttsRateRef.current, false);
           return;
         }
-        autoSpeakChapterRef.current = nextCh;
-        setActiveTtsSegment(null);
-        goToChapter(nextCh, false, true);
+        goToChapter(nextCh, false, 'immediate');
       };
 
       if (segmentIndex >= segments.length) {
@@ -1614,7 +1687,7 @@ export default function ReaderScreen() {
       setActiveTtsSegment(seg);
 
       // Sync visible page to the spoken segment (monotonically turns pages in paged modes)
-      const targetPage = findPageIndexForSegment(pagesRef.current, seg);
+      const targetPage = startPageIndex ?? findPageIndexForSegment(pagesRef.current, seg);
       ttsPageIndexRef.current = targetPage;
       if (targetPage !== pageIndexRef.current) {
         pageIndexRef.current = targetPage;
@@ -1639,13 +1712,7 @@ export default function ReaderScreen() {
         cfg.azureSpeechRegion.trim().length > 0;
 
       if (interruptCurrent) {
-        clearEdgePrefetchQueue();
-        pauseAzurePlayer();
-        try {
-          await Speech.stop();
-        } catch {
-          // Ignore stop errors before starting a fresh utterance
-        }
+        await interruptTtsPlayback();
         if (ttsSessionIdRef.current !== sessionId) return;
       }
 
@@ -1685,8 +1752,7 @@ export default function ReaderScreen() {
         );
 
         try {
-          await ensureTtsAudioMode();
-          const uri = await currentPromise;
+          const [uri] = await Promise.all([currentPromise, ensureTtsAudioMode()]);
           if (ttsSessionIdRef.current !== sessionId) return;
           ttsSynthesizingRef.current = false;
           activeTtsBackendRef.current = 'audio';
@@ -1718,28 +1784,19 @@ export default function ReaderScreen() {
       } else if (useAzure) {
         ttsSynthesizingRef.current = true;
         const resolvedStyle = resolveSupportedStyle(cfg.azureVoice, cfg.azureStyle);
-        const upcomingTexts = collectUpcomingTexts(5);
-        prefetchAzureSentences(
-          upcomingTexts.map((t) => ({
-            text: t,
-            key: cfg.azureSpeechKey,
-            region: cfg.azureSpeechRegion,
-            voice: cfg.azureVoice,
-            style: resolvedStyle,
-            rate,
-          }))
-        );
+        const voiceOptions = {
+          key: cfg.azureSpeechKey,
+          region: cfg.azureSpeechRegion,
+          voice: cfg.azureVoice,
+          style: resolvedStyle,
+          rate,
+        };
 
         try {
-          await ensureTtsAudioMode();
-          const uri = await synthesizeAzureSentenceToFile({
-            text: seg.text,
-            key: cfg.azureSpeechKey,
-            region: cfg.azureSpeechRegion,
-            voice: cfg.azureVoice,
-            style: resolvedStyle,
-            rate,
-          });
+          const [uri] = await Promise.all([
+            synthesizeAzureSentenceToFile({ text: seg.text, ...voiceOptions }),
+            ensureTtsAudioMode(),
+          ]);
           if (ttsSessionIdRef.current !== sessionId) return;
           ttsSynthesizingRef.current = false;
           activeTtsBackendRef.current = 'audio';
@@ -1758,6 +1815,9 @@ export default function ReaderScreen() {
           player.replace({ uri });
           player.play();
           armPlaybackWatchdog(sessionId, player, advanceAfterSegment);
+          prefetchAzureSentences(
+            collectUpcomingTexts(5).map((text) => ({ text, ...voiceOptions }))
+          );
           return;
         } catch (err) {
           if (ttsSessionIdRef.current === sessionId) {
@@ -1837,7 +1897,7 @@ export default function ReaderScreen() {
       goToChapter,
       ensureNextChapterPreloaded,
       stopTts,
-      pauseAzurePlayer,
+      interruptTtsPlayback,
       destroyAzurePlayer,
       getOrCreateAzurePlayer,
       syncLockScreenMetadata,
@@ -1847,73 +1907,125 @@ export default function ReaderScreen() {
 
   const speakFromPage = useCallback(
     (targetPageIndex: number, rate: number, interruptCurrent = true) => {
+      const currentPages = pagesRef.current;
+      const startPageIndex = Math.max(0, Math.min(targetPageIndex, currentPages.length - 1));
       const segIdx = findFirstSegmentIndexForPage(
-        pagesRef.current,
+        currentPages,
         chapterTtsSegmentsRef.current,
-        targetPageIndex
+        startPageIndex
       );
-      void speakSegmentAt(segIdx, rate, interruptCurrent);
+      void speakSegmentAt(segIdx, rate, interruptCurrent, startPageIndex);
     },
     [speakSegmentAt]
   );
 
-  // Continue TTS automatically once the next chapter finishes loading
+  // Coalesce manual page and chapter turns into one playback start.
   useEffect(() => {
-    if (autoSpeakChapterRef.current !== chapterIndex) return;
-    if (chapterLoading || isComicBook || !rawContent || chapterTtsSegments.length === 0) return;
-    autoSpeakChapterRef.current = null;
-    pagesRef.current = pages;
-    chapterTtsSegmentsRef.current = chapterTtsSegments;
-    void speakSegmentAt(0, ttsRateRef.current, false);
-  }, [chapterIndex, chapterLoading, isComicBook, rawContent, pages, chapterTtsSegments, speakSegmentAt]);
+    if (
+      ttsNavigation?.chapterIndex !== chapterIndex ||
+      ttsStatus !== 'playing' ||
+      chapterLoading ||
+      chapterError ||
+      isComicBook ||
+      !rawContent ||
+      chapterTtsSegments.length === 0
+    ) {
+      return;
+    }
+    let active = true;
+    const resume = async () => {
+      await ttsNavigation.playbackStopped;
+      if (
+        !active ||
+        ttsNavigationRef.current !== ttsNavigation ||
+        ttsStatusRef.current !== 'playing'
+      ) {
+        return;
+      }
+      clearTtsNavigation();
+      speakFromPage(ttsNavigation.pageIndex, ttsRateRef.current, false);
+    };
+    const delayMs = ttsNavigation.resumeAt - Date.now();
+    const timer = delayMs > 0 ? setTimeout(() => void resume(), delayMs) : null;
+    if (timer === null) void resume();
+    return () => {
+      active = false;
+      if (timer !== null) clearTimeout(timer);
+    }
+  }, [
+    chapterIndex,
+    chapterLoading,
+    chapterError,
+    isComicBook,
+    rawContent,
+    chapterTtsSegments,
+    ttsNavigation,
+    ttsStatus,
+    clearTtsNavigation,
+    speakFromPage,
+  ]);
 
   const closeReaderHud = useCallback(() => {
     setHudOpen(false);
     setActivePanel(null);
   }, []);
 
+  const handleSpeakParagraph = useCallback(
+    (paraIndex: number) => {
+      if (ttsStatusRef.current === 'idle' || chapterIndexRef.current !== chapterIndex) return;
+      const segmentIndex = chapterTtsSegmentsRef.current.findIndex(
+        (segment) => !segment.isTitle && segment.paraIndex === paraIndex
+      );
+      if (segmentIndex < 0) return;
+      closeReaderHud();
+      clearTtsNavigation();
+      void speakSegmentAt(segmentIndex, ttsRateRef.current, true);
+    },
+    [chapterIndex, clearTtsNavigation, closeReaderHud, speakSegmentAt]
+  );
+
+  const goToPage = useCallback(
+    (targetPage: number) => {
+      closeReaderHud();
+      pageIndexRef.current = targetPage;
+      setPageIndex(targetPage);
+      if (ttsStatusRef.current === 'playing' || ttsNavigationRef.current) {
+        queueTtsNavigation(chapterIndexRef.current, targetPage);
+      }
+    },
+    [closeReaderHud, queueTtsNavigation]
+  );
+
   const handleNextPage = useCallback(
     (steps = 1) => {
-      const targetPage = safePageIndex + steps;
+      if (chapterIndexRef.current !== chapterIndex) return;
+      const currentPageIndex = Math.min(pageIndexRef.current, pages.length - 1);
+      const targetPage = currentPageIndex + steps;
       if (targetPage <= pages.length - 1) {
-        closeReaderHud();
-        setPageIndex(targetPage);
-        if (ttsStatusRef.current === 'playing') {
-          speakFromPage(targetPage, ttsRateRef.current, true);
-        }
+        goToPage(targetPage);
         return;
       }
       if (chapterIndex < chapters.length - 1) {
         closeReaderHud();
-        const keepTts = ttsStatusRef.current === 'playing';
-        if (keepTts) {
-          autoSpeakChapterRef.current = chapterIndex + 1;
-        }
-        goToChapter(chapterIndex + 1, false, keepTts);
+        goToChapter(chapterIndex + 1);
         return;
       }
-      if (safePageIndex < pages.length - 1) {
-        closeReaderHud();
-        setPageIndex(pages.length - 1);
-        if (ttsStatusRef.current === 'playing') {
-          speakFromPage(pages.length - 1, ttsRateRef.current, true);
-        }
+      if (currentPageIndex < pages.length - 1) {
+        goToPage(pages.length - 1);
         return;
       }
       Alert.alert('已到末尾', '已经是最后一页了。');
     },
-    [safePageIndex, pages.length, chapterIndex, chapters.length, goToChapter, speakFromPage, closeReaderHud]
+    [pages.length, chapterIndex, chapters.length, goToChapter, goToPage, closeReaderHud]
   );
 
   const handlePrevPage = useCallback(
     (steps = 1) => {
-      const targetPage = safePageIndex - steps;
+      if (chapterIndexRef.current !== chapterIndex) return;
+      const currentPageIndex = Math.min(pageIndexRef.current, pages.length - 1);
+      const targetPage = currentPageIndex - steps;
       if (targetPage >= 0) {
-        closeReaderHud();
-        setPageIndex(targetPage);
-        if (ttsStatusRef.current === 'playing') {
-          speakFromPage(targetPage, ttsRateRef.current, true);
-        }
+        goToPage(targetPage);
         return;
       }
       if (chapterIndex > 0) {
@@ -1921,21 +2033,28 @@ export default function ReaderScreen() {
         goToChapter(chapterIndex - 1, true);
         return;
       }
-      if (safePageIndex > 0) {
-        closeReaderHud();
-        setPageIndex(0);
-        if (ttsStatusRef.current === 'playing') {
-          speakFromPage(0, ttsRateRef.current, true);
-        }
+      if (currentPageIndex > 0) {
+        goToPage(0);
         return;
       }
       Alert.alert('已到开头', '已经是第一页了。');
     },
-    [safePageIndex, chapterIndex, goToChapter, speakFromPage, closeReaderHud]
+    [pages.length, chapterIndex, goToChapter, goToPage, closeReaderHud]
   );
 
   const handlePauseTts = useCallback(async () => {
     if (ttsStatusRef.current !== 'playing') return;
+    if (ttsNavigationRef.current || ttsSynthesizingRef.current) {
+      if (ttsSynthesizingRef.current) {
+        ttsSessionIdRef.current += 1;
+        ttsSynthesizingRef.current = false;
+        activeTtsBackendRef.current = 'none';
+        clearEdgePlaybackQueue();
+      }
+      ttsStatusRef.current = 'paused';
+      setTtsStatus('paused');
+      return;
+    }
     if (activeTtsBackendRef.current === 'audio') {
       try {
         azurePlayerRef.current?.pause();
@@ -1955,9 +2074,11 @@ export default function ReaderScreen() {
       );
       return;
     }
+    const sessionId = ttsSessionIdRef.current;
     if (Platform.OS === 'ios' || Platform.OS === 'web') {
       try {
         await Speech.pause();
+        if (ttsSessionIdRef.current !== sessionId) return;
         ttsNativePausedRef.current = true;
         ttsStatusRef.current = 'paused';
         setTtsStatus('paused');
@@ -1967,6 +2088,7 @@ export default function ReaderScreen() {
         // Fallback to stop + resume-from-sentence below
       }
     }
+    if (ttsSessionIdRef.current !== sessionId) return;
     ttsSessionIdRef.current += 1;
     ttsNativePausedRef.current = false;
     ttsStatusRef.current = 'paused';
@@ -1977,6 +2099,12 @@ export default function ReaderScreen() {
 
   const handleResumeTts = useCallback(async () => {
     if (ttsStatusRef.current !== 'paused') return;
+    if (ttsNavigationRef.current) {
+      ttsStatusRef.current = 'playing';
+      setTtsStatus('playing');
+      return;
+    }
+    const sessionId = ttsSessionIdRef.current;
     // If user flipped to another page while paused in paged mode, start from that page
     if (pageTurnModeRef.current !== 'scroll' && safePageIndex !== ttsPageIndexRef.current) {
       speakFromPage(safePageIndex, ttsRateRef.current, true);
@@ -1985,7 +2113,7 @@ export default function ReaderScreen() {
     if (activeTtsBackendRef.current === 'audio' && ttsNativePausedRef.current && azurePlayerRef.current) {
       try {
         await ensureTtsAudioMode();
-        if (ttsStatusRef.current !== 'paused') return;
+        if (ttsSessionIdRef.current !== sessionId || ttsStatusRef.current !== 'paused') return;
         ttsNativePausedRef.current = false;
         ttsStatusRef.current = 'playing';
         setTtsStatus('playing');
@@ -2012,12 +2140,14 @@ export default function ReaderScreen() {
         ttsStatusRef.current = 'playing';
         setTtsStatus('playing');
         await Speech.resume();
+        if (ttsSessionIdRef.current !== sessionId) return;
         syncLockScreenMetadata(null, activeLyricLineRef.current, lastSegProgressRef.current, true, true);
         return;
       } catch {
         // Fall through to segment restart
       }
     }
+    if (ttsSessionIdRef.current !== sessionId) return;
     void speakSegmentAt(ttsSegmentIndexRef.current, ttsRateRef.current, true);
   }, [safePageIndex, speakFromPage, speakSegmentAt, syncLockScreenMetadata]);
 
@@ -2151,10 +2281,11 @@ export default function ReaderScreen() {
         if (prevIdx >= 0) {
           void speakSegmentAt(prevIdx, ttsRateRef.current, true);
         } else if (chapterIndexRef.current > 0) {
-          const prevCh = chapterIndexRef.current - 1;
-          autoSpeakChapterRef.current = prevCh;
-          setActiveTtsSegment(null);
-          goToChapter(prevCh, false, true);
+          if (ttsStatusRef.current === 'paused') {
+            ttsStatusRef.current = 'playing';
+            setTtsStatus('playing');
+          }
+          goToChapter(chapterIndexRef.current - 1, false, 'immediate');
         }
         return;
       }
@@ -2360,6 +2491,7 @@ export default function ReaderScreen() {
             hasNextChapter={chapterIndex < chapters.length - 1}
             hudOpen={hudOpen}
             ttsHighlight={ttsHighlight}
+            onSpeakParagraph={ttsStatus === 'idle' ? undefined : handleSpeakParagraph}
             onNextPage={handleNextPage}
             onPrevPage={handlePrevPage}
             onNextChapter={() => goToChapter(chapterIndex + 1, false)}

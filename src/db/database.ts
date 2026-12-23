@@ -1,13 +1,15 @@
 import * as SQLite from 'expo-sqlite';
 import { Platform } from 'react-native';
 
-import { SEED_BOOKS, SEED_REPLACE_RULES, SEED_SOURCES } from '@/db/seedData';
+import { SEED_BOOKS, SEED_REPLACE_RULES, SEED_SOURCES, WELCOME_GUIDE } from '@/db/seedData';
 import {
   deleteBookChapterFiles,
   getBooksChapterCacheSizeBytes,
   saveChapterContent,
 } from '@/db/storage';
 import { mergeOnlineTocWithExistingCache } from '@/engine/chapterCachePlanner';
+import type { TocEntry } from '@/engine/legadoTypes';
+import { findAppendedChapters, remapUnreadChapters } from '@/engine/shelfUpdates';
 import type {
   Book,
   BookOrigin,
@@ -42,7 +44,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
 };
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
-let initialized = false;
+let initialization: Promise<void> | null = null;
 
 // --- Web fallback memory store (allows instant browser preview on Windows) ---
 const webState = {
@@ -78,7 +80,7 @@ interface BookRow {
   current_chapter_index: number;
   current_page_index: number;
   latest_chapter_title: string;
-  unread_count: number;
+  unread_chapter_indexes: string;
   last_read_at: number;
   last_opened_at?: number;
   created_at: number;
@@ -136,6 +138,7 @@ interface SubscriptionRow {
 }
 
 function mapBook(row: BookRow): Book {
+  const unreadChapterIndexes: number[] = JSON.parse(row.unread_chapter_indexes);
   return {
     id: row.id,
     title: row.title,
@@ -153,7 +156,8 @@ function mapBook(row: BookRow): Book {
     currentChapterIndex: row.current_chapter_index,
     currentPageIndex: row.current_page_index,
     latestChapterTitle: row.latest_chapter_title,
-    unreadCount: row.unread_count,
+    unreadCount: unreadChapterIndexes.length,
+    unreadChapterIndexes,
     lastReadAt: row.last_read_at,
     lastOpenedAt: row.last_opened_at ?? 0,
     createdAt: row.created_at,
@@ -226,29 +230,19 @@ function mapSubscription(row: SubscriptionRow): SourceSubscription {
   };
 }
 
-export async function initDatabase(): Promise<void> {
-  if (initialized) return;
+export function initDatabase(): Promise<void> {
+  initialization ??= initializeDatabase().catch((error) => {
+    initialization = null;
+    throw error;
+  });
+  return initialization;
+}
 
+async function initializeDatabase(): Promise<void> {
   if (Platform.OS === 'web') {
     if (webState.books.size === 0) {
       for (const bundle of SEED_BOOKS) {
-        webState.books.set(bundle.book.id, { ...bundle.book });
-        const chList: Chapter[] = [];
-        for (let i = 0; i < bundle.chapters.length; i++) {
-          const ch = bundle.chapters[i];
-          const localPath = await saveChapterContent(bundle.book.id, i, ch.content);
-          chList.push({
-            id: `${bundle.book.id}_ch_${i}`,
-            bookId: bundle.book.id,
-            chapterIndex: i,
-            title: ch.title,
-            url: null,
-            localPath,
-            wordCount: ch.content.length,
-            isCached: true,
-          });
-        }
-        webState.chapters.set(bundle.book.id, chList);
+        await insertBookWithChapters(bundle.book, bundle.chapters);
       }
       for (const rule of SEED_REPLACE_RULES) {
         webState.rules.set(rule.id, { ...rule });
@@ -257,7 +251,6 @@ export async function initDatabase(): Promise<void> {
         webState.sources.set(src.id, { ...src });
       }
     }
-    initialized = true;
     return;
   }
 
@@ -284,6 +277,7 @@ export async function initDatabase(): Promise<void> {
       current_page_index INTEGER NOT NULL DEFAULT 0,
       latest_chapter_title TEXT NOT NULL DEFAULT '',
       unread_count INTEGER NOT NULL DEFAULT 0,
+      unread_chapter_indexes TEXT NOT NULL DEFAULT '[]',
       last_read_at INTEGER NOT NULL DEFAULT 0,
       last_opened_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL DEFAULT 0
@@ -360,6 +354,11 @@ export async function initDatabase(): Promise<void> {
     // Column already exists
   }
 
+  const bookColumns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(books);');
+  if (!bookColumns.some(({ name }) => name === 'unread_chapter_indexes')) {
+    await db.execAsync("ALTER TABLE books ADD COLUMN unread_chapter_indexes TEXT NOT NULL DEFAULT '[]';");
+  }
+
   // Keep temporary (non-shelf) preview books bounded to latest 50 history items
   try {
     const staleTempRows = await db.getAllAsync<{ id: string }>(
@@ -381,10 +380,7 @@ export async function initDatabase(): Promise<void> {
 
   if (!seededRow) {
     for (const bundle of SEED_BOOKS) {
-      await insertBookWithChapters(
-        bundle.book,
-        bundle.chapters.map((c) => ({ title: c.title, content: c.content }))
-      );
+      await insertBookWithChapters(bundle.book, bundle.chapters);
     }
     for (const rule of SEED_REPLACE_RULES) {
       await upsertReplaceRule(rule);
@@ -393,22 +389,29 @@ export async function initDatabase(): Promise<void> {
       'INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);',
       ['seeded_v1', '1']
     );
+  } else {
+    try {
+      await updateExistingWelcomeGuide(db);
+    } catch (error) {
+      console.warn('Unable to update the built-in guide', error);
+    }
   }
-
-  initialized = true;
 }
 
-export async function insertBookWithChapters(
-  book: Book,
-  chapters: { title: string; content: string; url?: string | null }[]
-): Promise<void> {
+type LocalChapterInput = { title: string; content: string; url?: string | null };
+
+async function prepareLocalChapters(
+  bookId: string,
+  chapters: LocalChapterInput[],
+  revision?: string
+): Promise<Chapter[]> {
   const preparedChapters: Chapter[] = [];
   for (let i = 0; i < chapters.length; i++) {
     const ch = chapters[i];
-    const localPath = await saveChapterContent(book.id, i, ch.content);
+    const localPath = await saveChapterContent(bookId, i, ch.content, revision);
     preparedChapters.push({
-      id: `${book.id}_ch_${i}`,
-      bookId: book.id,
+      id: `${bookId}_ch_${i}`,
+      bookId,
       chapterIndex: i,
       title: ch.title,
       url: ch.url ?? null,
@@ -417,7 +420,68 @@ export async function insertBookWithChapters(
       isCached: true,
     });
   }
+  return preparedChapters;
+}
 
+async function replaceLocalChapterRows(
+  db: SQLite.SQLiteDatabase,
+  bookId: string,
+  chapters: Chapter[]
+): Promise<void> {
+  await db.runAsync('DELETE FROM chapters WHERE book_id = ?;', [bookId]);
+  for (const ch of chapters) {
+    await db.runAsync(
+      `INSERT INTO chapters (
+        id, book_id, chapter_index, title, url, local_path, word_count, is_cached
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
+      [
+        ch.id,
+        ch.bookId,
+        ch.chapterIndex,
+        ch.title,
+        ch.url,
+        ch.localPath,
+        ch.wordCount,
+        ch.isCached ? 1 : 0,
+      ]
+    );
+  }
+}
+
+async function updateExistingWelcomeGuide(db: SQLite.SQLiteDatabase): Promise<void> {
+  const { book, chapters } = WELCOME_GUIDE;
+  const legacyGuideParams = [book.id, 'EasyRead 使用指南与排版试读', 'EasyRead 使用指南'];
+  const legacyGuide = await db.getFirstAsync<{ id: string }>(
+    "SELECT id FROM books WHERE id = ? AND origin = 'local' AND title IN (?, ?);",
+    legacyGuideParams
+  );
+  if (!legacyGuide) return;
+
+  // Keep the old chapter files readable until the new paths are committed.
+  const preparedChapters = await prepareLocalChapters(book.id, chapters, 'v3');
+  await db.withTransactionAsync(async () => {
+    const update = await db.runAsync(
+      `UPDATE books SET title = ?, author = ?, source_name = ?, intro = ?, total_chapters = ?, latest_chapter_title = ?
+       WHERE id = ? AND origin = 'local' AND title IN (?, ?);`,
+      [
+        book.title,
+        book.author,
+        book.sourceName,
+        book.intro,
+        preparedChapters.length,
+        book.latestChapterTitle,
+        ...legacyGuideParams,
+      ]
+    );
+    if (update.changes > 0) await replaceLocalChapterRows(db, book.id, preparedChapters);
+  });
+}
+
+export async function insertBookWithChapters(
+  book: Book,
+  chapters: LocalChapterInput[]
+): Promise<void> {
+  const preparedChapters = await prepareLocalChapters(book.id, chapters);
   if (Platform.OS === 'web') {
     webState.books.set(book.id, { ...book, totalChapters: preparedChapters.length });
     webState.chapters.set(book.id, preparedChapters);
@@ -456,24 +520,7 @@ export async function insertBookWithChapters(
       ]
     );
 
-    await db.runAsync('DELETE FROM chapters WHERE book_id = ?;', [book.id]);
-    for (const ch of preparedChapters) {
-      await db.runAsync(
-        `INSERT INTO chapters (
-          id, book_id, chapter_index, title, url, local_path, word_count, is_cached
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
-        [
-          ch.id,
-          ch.bookId,
-          ch.chapterIndex,
-          ch.title,
-          ch.url,
-          ch.localPath,
-          ch.wordCount,
-          ch.isCached ? 1 : 0,
-        ]
-      );
-    }
+    await replaceLocalChapterRows(db, book.id, preparedChapters);
   });
 }
 
@@ -507,21 +554,24 @@ export async function setBookInShelf(bookId: string, inShelf: boolean): Promise<
   ]);
 }
 
-export async function recordBookOpened(bookId: string): Promise<void> {
+export async function recordBookOpened(bookId: string, preserveShelfPosition = false): Promise<void> {
   const now = Date.now();
   if (Platform.OS === 'web') {
     const existing = webState.books.get(bookId);
     if (existing) {
-      webState.books.set(bookId, { ...existing, lastOpenedAt: now, lastReadAt: now });
+      webState.books.set(bookId, {
+        ...existing,
+        lastOpenedAt: now,
+        lastReadAt: preserveShelfPosition ? existing.lastReadAt : now,
+      });
     }
     return;
   }
   const db = await getDb();
-  await db.runAsync('UPDATE books SET last_opened_at = ?, last_read_at = ? WHERE id = ?;', [
-    now,
-    now,
-    bookId,
-  ]);
+  await db.runAsync(
+    'UPDATE books SET last_opened_at = ?, last_read_at = CASE WHEN ? THEN last_read_at ELSE ? END WHERE id = ?;',
+    [now, preserveShelfPosition ? 1 : 0, now, bookId]
+  );
 }
 
 export async function listReadingHistory(limit = 60): Promise<Book[]> {
@@ -616,30 +666,118 @@ export async function getChaptersByBookId(bookId: string): Promise<Chapter[]> {
 export async function updateBookProgress(
   bookId: string,
   chapterIndex: number,
-  pageIndex: number
-): Promise<void> {
+  pageIndex: number,
+  preserveShelfPosition = false
+): Promise<Book | null> {
   const now = Date.now();
   if (Platform.OS === 'web') {
     const existing = webState.books.get(bookId);
-    if (existing) {
-      webState.books.set(bookId, {
-        ...existing,
-        currentChapterIndex: chapterIndex,
-        currentPageIndex: pageIndex,
-        unreadCount: 0,
-        lastReadAt: now,
-        lastOpenedAt: now,
-      });
-    }
-    return;
+    if (!existing) return null;
+    const unreadChapterIndexes = (existing.unreadChapterIndexes ?? []).filter((index) => index !== chapterIndex);
+    const updated = {
+      ...existing,
+      currentChapterIndex: chapterIndex,
+      currentPageIndex: pageIndex,
+      unreadChapterIndexes,
+      unreadCount: unreadChapterIndexes.length,
+      lastReadAt: preserveShelfPosition ? existing.lastReadAt : now,
+      lastOpenedAt: now,
+    };
+    webState.books.set(bookId, updated);
+    return updated;
   }
   const db = await getDb();
-  await db.runAsync(
+  const row = await db.getFirstAsync<BookRow>(
     `UPDATE books
-     SET current_chapter_index = ?, current_page_index = ?, unread_count = 0, last_read_at = ?, last_opened_at = ?
-     WHERE id = ?;`,
-    [chapterIndex, pageIndex, now, now, bookId]
+     SET current_chapter_index = ?, current_page_index = ?,
+         unread_count = (SELECT count(*) FROM json_each(unread_chapter_indexes) WHERE value <> ?),
+         unread_chapter_indexes = (
+           SELECT json_group_array(value) FROM json_each(unread_chapter_indexes) WHERE value <> ?
+         ),
+         last_read_at = CASE WHEN ? THEN last_read_at ELSE ? END, last_opened_at = ?
+     WHERE id = ? RETURNING *;`,
+    [chapterIndex, pageIndex, chapterIndex, chapterIndex, preserveShelfPosition ? 1 : 0, now, now, bookId]
   );
+  return row ? mapBook(row) : null;
+}
+
+export async function appendShelfBookChapters(
+  expectedBook: Pick<Book, 'id' | 'sourceId' | 'bookUrl'>,
+  fetchedChapters: TocEntry[]
+): Promise<Book | null> {
+  const { id, sourceId, bookUrl } = expectedBook;
+  const matches = (book: Book | null): book is Book =>
+    Boolean(book?.inShelf && book.origin === 'online' && book.sourceId === sourceId && book.bookUrl === bookUrl);
+  const prepare = (book: Book, saved: Pick<Chapter, 'title' | 'url'>[]) => {
+    const appended = findAppendedChapters(saved, fetchedChapters);
+    if (!appended) throw new Error('书源返回的目录与已保存目录不匹配');
+    const chapters = appended.map<Chapter>((entry, offset) => {
+      const chapterIndex = saved.length + offset;
+      return {
+        ...entry,
+        id: `${id}_ch_${chapterIndex}`,
+        bookId: id,
+        chapterIndex,
+        localPath: null,
+        wordCount: 0,
+        isCached: false,
+      };
+    });
+    const unreadChapterIndexes = [
+      ...(book.unreadChapterIndexes ?? []),
+      ...chapters.map(({ chapterIndex }) => chapterIndex),
+    ];
+    return {
+      chapters,
+      book: {
+        ...book,
+        totalChapters: saved.length + chapters.length,
+        latestChapterTitle: chapters.at(-1)?.title ?? book.latestChapterTitle,
+        unreadChapterIndexes,
+        unreadCount: unreadChapterIndexes.length,
+      },
+    };
+  };
+
+  if (Platform.OS === 'web') {
+    const book = webState.books.get(id) ?? null;
+    if (!matches(book)) return null;
+    const saved = webState.chapters.get(id) ?? [];
+    const updated = prepare(book, saved);
+    if (updated.chapters.length === 0) return null;
+    webState.chapters.set(id, [...saved, ...updated.chapters]);
+    webState.books.set(id, updated.book);
+    return updated.book;
+  }
+
+  const db = await getDb();
+  let updatedBook: Book | null = null;
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    const row = await txn.getFirstAsync<BookRow>('SELECT * FROM books WHERE id = ?;', [id]);
+    const book = row ? mapBook(row) : null;
+    if (!matches(book)) return;
+    const saved = await txn.getAllAsync<Pick<ChapterRow, 'title' | 'url' | 'chapter_index'>>(
+      'SELECT title, url, chapter_index FROM chapters WHERE book_id = ? ORDER BY chapter_index;', [id]
+    );
+    if (saved.length !== book.totalChapters || saved.at(-1)?.chapter_index !== saved.length - 1) {
+      throw new Error('本地目录不完整');
+    }
+    const updated = prepare(book, saved);
+    if (updated.chapters.length === 0) return;
+    for (const { id: chapterId, chapterIndex, title, url } of updated.chapters) {
+      await txn.runAsync(
+        'INSERT INTO chapters (id, book_id, chapter_index, title, url) VALUES (?, ?, ?, ?, ?);',
+        [chapterId, id, chapterIndex, title, url]
+      );
+    }
+    await txn.runAsync(
+      `UPDATE books SET total_chapters = ?, latest_chapter_title = ?, unread_count = ?, unread_chapter_indexes = ? WHERE id = ?;`,
+      [updated.book.totalChapters, updated.book.latestChapterTitle, updated.book.unreadCount,
+        JSON.stringify(updated.book.unreadChapterIndexes), id]
+    );
+    updatedBook = updated.book;
+  });
+  return updatedBook;
 }
 
 export async function insertOnlineBookWithToc(
@@ -650,6 +788,9 @@ export async function insertOnlineBookWithToc(
     const existingBook = webState.books.get(book.id);
     const existingChapters = webState.chapters.get(book.id) ?? [];
     const preparedChapters = mergeOnlineTocWithExistingCache(book.id, tocEntries, existingChapters);
+    const unreadChapterIndexes = existingBook && existingBook.sourceId === book.sourceId
+      ? remapUnreadChapters(existingBook.unreadChapterIndexes ?? [], existingChapters, preparedChapters)
+      : [];
     const clampedChapterIndex = existingBook
       ? Math.min(existingBook.currentChapterIndex, Math.max(0, preparedChapters.length - 1))
       : book.currentChapterIndex;
@@ -659,6 +800,8 @@ export async function insertOnlineBookWithToc(
       totalChapters: preparedChapters.length,
       currentChapterIndex: clampedChapterIndex,
       currentPageIndex: existingBook ? existingBook.currentPageIndex : book.currentPageIndex,
+      unreadChapterIndexes,
+      unreadCount: unreadChapterIndexes.length,
       lastOpenedAt: existingBook?.lastOpenedAt ?? book.lastOpenedAt,
       createdAt: existingBook?.createdAt ?? book.createdAt,
     });
@@ -676,11 +819,11 @@ export async function insertOnlineBookWithToc(
       'SELECT * FROM chapters WHERE book_id = ?;',
       [book.id]
     );
-    const preparedChapters = mergeOnlineTocWithExistingCache(
-      book.id,
-      tocEntries,
-      existingChapterRows.map(mapChapter)
-    );
+    const existingChapters = existingChapterRows.map(mapChapter);
+    const preparedChapters = mergeOnlineTocWithExistingCache(book.id, tocEntries, existingChapters);
+    const unreadChapterIndexes = existingBookRow && existingBookRow.source_id === book.sourceId
+      ? remapUnreadChapters(JSON.parse(existingBookRow.unread_chapter_indexes), existingChapters, preparedChapters)
+      : [];
 
     const preservedInShelf = existingBookRow ? existingBookRow.in_shelf !== 0 || book.inShelf : book.inShelf;
     const preservedChapterIdx = existingBookRow
@@ -697,8 +840,8 @@ export async function insertOnlineBookWithToc(
         id, title, author, book_type, origin, in_shelf, source_id, source_name,
         book_url, cover_url, cover_color, intro, total_chapters,
         current_chapter_index, current_page_index, latest_chapter_title,
-        unread_count, last_read_at, last_opened_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        unread_count, unread_chapter_indexes, last_read_at, last_opened_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
       [
         book.id,
         book.title,
@@ -716,7 +859,8 @@ export async function insertOnlineBookWithToc(
         preservedChapterIdx,
         preservedPageIdx,
         book.latestChapterTitle,
-        book.unreadCount,
+        unreadChapterIndexes.length,
+        JSON.stringify(unreadChapterIndexes),
         book.lastReadAt,
         preservedLastOpenedAt,
         preservedCreatedAt,
@@ -893,6 +1037,8 @@ export async function switchBookSourceAndToc(
         currentChapterIndex: safeIdx,
         currentPageIndex: 0,
         latestChapterTitle: params.latestChapterTitle,
+        unreadCount: 0,
+        unreadChapterIndexes: [],
         lastReadAt: Date.now(),
       });
     }
@@ -911,6 +1057,8 @@ export async function switchBookSourceAndToc(
            total_chapters = ?,
            current_chapter_index = ?,
            current_page_index = 0,
+           unread_count = 0,
+           unread_chapter_indexes = '[]',
            latest_chapter_title = ?,
            last_read_at = ?
        WHERE id = ?;`,

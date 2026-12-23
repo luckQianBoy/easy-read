@@ -172,6 +172,7 @@ interface QueuedJob {
   req: EdgeSynthRequest;
   priority: 'high' | 'low';
   cancelled: boolean;
+  skipRetries?: boolean;
   resolve: (uri: string) => void;
   reject: (err: Error) => void;
 }
@@ -182,6 +183,7 @@ let lastWsActivityAt = 0;
 let activeTurn: ActiveTurn | null = null;
 const pendingJobs: QueuedJob[] = [];
 let drainingQueue = false;
+let activeJob: QueuedJob | null = null;
 
 function teardownSharedWs(reason?: string) {
   const ws = sharedWs;
@@ -369,28 +371,28 @@ async function runSingleTurn(req: EdgeSynthRequest): Promise<Uint8Array> {
   });
 }
 
-async function fetchEdgeMp3Bytes(
-  req: EdgeSynthRequest,
-  maxAttempts: number
-): Promise<Uint8Array> {
+async function fetchEdgeMp3Bytes(job: QueuedJob): Promise<Uint8Array> {
   if (Platform.OS === 'web') {
     throw new Error('浏览器环境限制自定义 WebSocket 请求头，请在手机端使用 Edge 语音');
   }
 
   let lastErr: Error = new Error('无法连接微软 Edge 语音服务');
   const retryDelaysMs = [250, 650, 1100];
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 1; attempt <= EDGE_MAX_ATTEMPTS; attempt++) {
+    if (job.skipRetries && attempt > 1) break;
     try {
-      return await runSingleTurn(req);
+      return await runSingleTurn(job.req);
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('Edge 语音合成失败');
       teardownSharedWs();
+      const maxAttempts = job.priority === 'high' ? EDGE_MAX_ATTEMPTS : 2;
+      if (job.skipRetries || attempt >= maxAttempts) break;
       // On iOS, 403 clock-skew / cold TLS resets surface as `code 1006` / `OSStatus` without "403".
       // Always warm HTTPS + sync server clock on first failure before retrying!
       if (attempt === 1) {
         await syncEdgeClockFromServer(true);
       }
-      if (attempt < maxAttempts) {
+      if (!job.skipRetries) {
         await sleep(retryDelaysMs[attempt - 1] ?? 1000);
       }
     }
@@ -420,6 +422,7 @@ async function drainPriorityQueue() {
       const pickIdx = highIdx >= 0 ? highIdx : 0;
       const job = pendingJobs.splice(pickIdx, 1)[0];
       if (!job || job.cancelled) continue;
+      activeJob = job;
 
       try {
         const cached = checkCachedClipUri(job.clipKey);
@@ -427,13 +430,13 @@ async function drainPriorityQueue() {
           job.resolve(cached);
           continue;
         }
-        const attempts = job.priority === 'high' ? EDGE_MAX_ATTEMPTS : 2;
-        const mp3Bytes = await fetchEdgeMp3Bytes(job.req, attempts);
+        const mp3Bytes = await fetchEdgeMp3Bytes(job);
         const uri = await persistMp3Clip(job.clipKey, mp3Bytes);
         job.resolve(uri);
       } catch (err) {
         job.reject(err instanceof Error ? err : new Error('Edge 语音合成失败'));
       } finally {
+        activeJob = null;
         inFlightSynth.delete(job.clipKey);
       }
     }
@@ -459,20 +462,26 @@ function checkCachedClipUri(clipKey: string): string | null {
   return null;
 }
 
-/**
- * Cancels queued low-priority background prefetch jobs (e.g., when switching pages,
- * changing voice/rate, or stopping TTS) so interactive playback never waits behind stale work.
- */
-export function clearEdgePrefetchQueue(): void {
+function clearQueuedEdgeJobs(includePlayback: boolean): void {
   for (let i = pendingJobs.length - 1; i >= 0; i--) {
     const job = pendingJobs[i];
-    if (job.priority === 'low') {
+    if (includePlayback || job.priority === 'low') {
       job.cancelled = true;
       pendingJobs.splice(i, 1);
       inFlightSynth.delete(job.clipKey);
-      job.reject(new Error('prefetch cancelled'));
+      job.reject(new Error('Edge synthesis cancelled'));
     }
   }
+}
+
+export function clearEdgePrefetchQueue(): void {
+  clearQueuedEdgeJobs(false);
+}
+
+export function clearEdgePlaybackQueue(): void {
+  // Let the current WebSocket turn finish so the connection and audio can be reused.
+  if (activeJob) activeJob.skipRetries = true;
+  clearQueuedEdgeJobs(true);
 }
 
 /**
@@ -495,6 +504,10 @@ export function synthesizeEdgeSentenceToFile(
     if (priority === 'high') {
       const queued = pendingJobs.find((j) => j.clipKey === clipKey && !j.cancelled);
       if (queued) queued.priority = 'high';
+      if (activeJob?.clipKey === clipKey) {
+        activeJob.priority = 'high';
+        activeJob.skipRetries = false;
+      }
     }
     return pending;
   }
@@ -582,17 +595,11 @@ export async function playAuditionAudioUri(uri: string, token: number): Promise<
 export async function playEdgeSampleAudition(config: {
   voice: string;
   rate: number;
+  text: string;
 }): Promise<void> {
   stopEdgeAudition();
   const token = auditionGen;
-  const uri = await synthesizeEdgeSentenceToFile(
-    {
-      voice: config.voice,
-      rate: config.rate,
-      text: '微风拂过书页，欢迎使用闪耀之书免费情感语音听书，祝你阅读愉快。',
-    },
-    'high'
-  );
+  const uri = await synthesizeEdgeSentenceToFile(config, 'high');
   if (token !== auditionGen) return;
   await playAuditionAudioUri(uri, token);
 }

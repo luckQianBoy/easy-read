@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   clearDiscoverFeedCache,
+  gatherBlindboxCandidates,
   getDiscoverRankChannels,
   listDiscoverableSources,
   loadDiscoverFeed,
@@ -254,6 +255,53 @@ describe('Legado exploreUrl parser & discover engine', () => {
 
       const configured = inspectLegadoDiscoverCapabilities(makeLegadoSource())!;
       expect(getDiscoverRankChannels(configured, first.rankingEntry)).toEqual(getDiscoverRankChannels(configured));
+    } finally {
+      mockFetch.mockRestore();
+      clearDiscoverFeedCache();
+    }
+  });
+
+  it('draws blindbox candidates from the selected source even when it has a failed health check', async () => {
+    clearDiscoverFeedCache();
+    const source = makeLegadoSource({ exploreUrl: '玄幻::/fantasy/start' });
+    const capabilities = inspectLegadoDiscoverCapabilities(source)!;
+    markDiscoverSourceHealth(source.id, { status: 'fail', itemCount: 0, latencyMs: -1 });
+    const mockFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      expect(url.origin).toBe(source.url);
+      const isFirstPage = url.pathname === '/fantasy/start';
+      expect(['/fantasy/start', '/fantasy/next']).toContain(url.pathname);
+      const page = isFirstPage ? 1 : 2;
+      return new Response(
+        `<div class="book-item"><a href="/book/${page}" class="title">作品 ${page}</a></div>` +
+          (isFirstPage ? '<a href="next">下一页</a>' : '')
+      );
+    });
+    const onChunk = vi.fn();
+
+    try {
+      const items = await gatherBlindboxCandidates({ source, capabilities }, { onChunk });
+      expect(items.map(({ sourceId, title }) => [sourceId, title])).toEqual([
+        [source.id, '作品 1'],
+        [source.id, '作品 2'],
+      ]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(onChunk).toHaveBeenCalledTimes(2);
+
+      const controller = new AbortController();
+      const onAbortedChunk = vi.fn();
+      let finishRequest!: (response: Response) => void;
+      mockFetch.mockImplementationOnce(() => new Promise((resolve) => { finishRequest = resolve; }));
+      const pending = gatherBlindboxCandidates(
+        { source, capabilities },
+        { signal: controller.signal, onChunk: onAbortedChunk, forceRefresh: true }
+      );
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(3));
+      controller.abort();
+      finishRequest(new Response('<div class="book-item"><a href="/book/3" class="title">作品 3</a></div>'));
+      expect(await pending).toEqual([]);
+      expect(onAbortedChunk).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledTimes(3);
     } finally {
       mockFetch.mockRestore();
       clearDiscoverFeedCache();

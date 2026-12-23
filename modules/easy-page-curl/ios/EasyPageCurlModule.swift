@@ -5,7 +5,7 @@ public final class EasyPageCurlModule: Module {
     Name("EasyPageCurl")
 
     View(EasyPageCurlView.self) {
-      Events("onTurnNext", "onTurnPrev", "onToggleHud")
+      Events("onTurnNext", "onTurnPrev", "onToggleHud", "onSpeakParagraph")
 
       Prop("pageKey") { (view: EasyPageCurlView, value: String) in
         view.setPageKey(value)
@@ -67,6 +67,9 @@ public final class EasyPageCurlModule: Module {
       }
       Prop("highlightEnd") { (view: EasyPageCurlView, value: Int) in
         view.currentData.highlightEnd = value
+      }
+      Prop("paragraphPlayIndexes") { (view: EasyPageCurlView, value: [Int]) in
+        view.currentData.paragraphPlayIndexes = value
       }
       Prop("fontSize") { (view: EasyPageCurlView, value: Double) in
         view.setFontSize(CGFloat(value))

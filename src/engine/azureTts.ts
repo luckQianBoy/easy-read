@@ -248,14 +248,12 @@ export async function playAzureSampleAudition(config: {
   voice: string;
   style: string;
   rate: number;
+  text: string;
 }): Promise<void> {
   stopAzureAudition();
   const token = azureAuditionGen;
   await ensureTtsAudioMode();
-  const uri = await synthesizeAzureSentenceToFile({
-    ...config,
-    text: '微风拂过书页，欢迎使用闪耀之书情感语音听书，祝你阅读愉快。',
-  });
+  const uri = await synthesizeAzureSentenceToFile(config);
   if (token !== azureAuditionGen) return;
 
   await new Promise<void>((resolve) => {

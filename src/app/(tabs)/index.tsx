@@ -1,10 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { router } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   FlatList,
   Platform,
   Pressable,
@@ -16,10 +17,11 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BookCover } from '@/components/BookCover';
+import { getChaptersByBookId } from '@/db/database';
 import { pickAndParseLocalTxtBook } from '@/parsers/localBookImporter';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
-import type { Book, BookSourceRecord } from '@/types/models';
+import type { Book, BookSourceRecord, Chapter } from '@/types/models';
 
 type ShelfFilter = 'all' | 'novel' | 'comic';
 
@@ -34,10 +36,16 @@ export default function BookshelfScreen() {
   const sources = useLibraryStore((s) => s.sources);
   const addLocalBook = useLibraryStore((s) => s.addLocalBook);
   const removeBook = useLibraryStore((s) => s.removeBook);
+  const checkShelfUpdates = useLibraryStore((s) => s.checkShelfUpdates);
+  const checkingUpdates = useLibraryStore((s) => s.checkingShelfUpdates);
   const shelfLayout = useReaderStore((s) => s.shelfLayout);
   const setShelfLayout = useReaderStore((s) => s.setShelfLayout);
   const [importing, setImporting] = useState(false);
   const [filter, setFilter] = useState<ShelfFilter>('all');
+  const [checkStatus, setCheckStatus] = useState('');
+  const [updateBookId, setUpdateBookId] = useState<string | null>(null);
+  const [updateChapters, setUpdateChapters] = useState<Chapter[] | null>(null);
+  const [updateChaptersError, setUpdateChaptersError] = useState(false);
 
   const sourceMap = useMemo(() => {
     const map = new Map<string, BookSourceRecord>();
@@ -59,12 +67,37 @@ export default function BookshelfScreen() {
     if (filter === 'comic') return books.filter((b) => b.bookType === 'comic');
     return books.filter((b) => b.bookType !== 'comic');
   }, [books, filter]);
+  const updateCount = visibleBooks.filter((book) => book.unreadCount > 0).length;
+  const selectedBook = books.find((book) => book.id === updateBookId);
+  const unreadChapterIndexes = selectedBook?.unreadChapterIndexes;
+
+  useEffect(() => {
+    if (!updateBookId) return;
+    let active = true;
+    const unread = new Set(unreadChapterIndexes);
+    void getChaptersByBookId(updateBookId).then((chapters) => {
+      if (active) setUpdateChapters(chapters.filter(({ chapterIndex }) => unread.has(chapterIndex)));
+    }).catch(() => {
+      if (active) setUpdateChaptersError(true);
+    });
+    return () => { active = false; };
+  }, [updateBookId, unreadChapterIndexes]);
+
+  useEffect(() => {
+    if (!updateBookId) return;
+    const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      setUpdateBookId(null);
+      return true;
+    });
+    return () => back.remove();
+  }, [updateBookId]);
 
   const bg = isDark ? '#000000' : '#F5F5F7';
   const cardBg = isDark ? '#1C1C1E' : '#FFFFFF';
   const segmentBg = isDark ? '#2C2C2E' : '#E5E5EA';
   const textColor = isDark ? '#FFFFFF' : '#1C1C1E';
   const subTextColor = isDark ? '#8E8E93' : '#6E6E73';
+  const updateColor = isDark ? '#FFAAA0' : '#AE3025';
 
   const handleImportTxt = async () => {
     setImporting(true);
@@ -88,8 +121,43 @@ export default function BookshelfScreen() {
     }
   };
 
-  const handleOpenBook = (book: Book) => {
-    router.push({ pathname: '/reader/[id]', params: { id: book.id } });
+  const handleOpenBook = (book: Book, chapter?: Chapter) => {
+    setUpdateBookId(null);
+    router.push({
+      pathname: '/reader/[id]',
+      params: chapter ? { id: book.id, shelfChapterId: chapter.id } : { id: book.id },
+    });
+  };
+
+  const handleCheckUpdates = async () => {
+    setCheckStatus('');
+    const { checkedCount, failedCount } = await checkShelfUpdates();
+    if (checkedCount === 0) setCheckStatus('暂无可检查的在线书籍');
+    else if (failedCount > 0) setCheckStatus(`${failedCount} 本检查失败`);
+    else setCheckStatus('已检查');
+  };
+
+  const renderUpdateBadge = (book: Book, layout: 'grid' | 'list') => {
+    if (book.unreadCount === 0) return null;
+    const unit = book.bookType === 'comic' ? '话' : '章';
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`查看《${book.title}》更新的 ${book.unreadCount} ${unit}`}
+        onPress={() => {
+          setUpdateChapters(null);
+          setUpdateChaptersError(false);
+          setUpdateBookId(book.id);
+        }}
+        style={layout === 'grid' ? styles.gridUpdateTarget : styles.listUpdateTarget}>
+        <Text style={[
+          styles.updateBadge,
+          layout === 'list' && { color: updateColor, backgroundColor: isDark ? '#472522' : '#FCE9E5' },
+        ]}>
+          更新{book.unreadCount > 99 ? '99+' : book.unreadCount}{unit}
+        </Text>
+      </Pressable>
+    );
   };
 
   const handleLongPressBook = (book: Book) => {
@@ -115,23 +183,26 @@ export default function BookshelfScreen() {
     const unit = item.bookType === 'comic' ? '话' : '章';
     const srcRecord = item.sourceId ? sourceMap.get(item.sourceId) : undefined;
     return (
-      <Pressable
-        onPress={() => handleOpenBook(item)}
-        onLongPress={() => handleLongPressBook(item)}
-        style={({ pressed }) => [styles.gridCard, pressed && { opacity: 0.78 }]}>
-        <BookCover
-          book={item}
-          sourceRecord={srcRecord}
-          variant="grid"
-          showTypeTag={filter === 'all'}
-        />
-        <Text style={[styles.gridTitle, { color: textColor }]} numberOfLines={1}>
-          {item.title}
-        </Text>
-        <Text style={[styles.gridSub, { color: subTextColor }]} numberOfLines={1}>
-          {progress > 0 ? `已读 ${progress}%` : `共 ${item.totalChapters} ${unit}`}
-        </Text>
-      </Pressable>
+      <View style={styles.gridCard}>
+        <Pressable
+          onPress={() => handleOpenBook(item)}
+          onLongPress={() => handleLongPressBook(item)}
+          style={({ pressed }) => pressed && { opacity: 0.78 }}>
+          <BookCover
+            book={item}
+            sourceRecord={srcRecord}
+            variant="grid"
+            showTypeTag={filter === 'all'}
+          />
+          <Text style={[styles.gridTitle, { color: textColor }]} numberOfLines={1}>
+            {item.title}
+          </Text>
+          <Text style={[styles.gridSub, { color: subTextColor }]} numberOfLines={1}>
+            {progress > 0 ? `已读 ${progress}%` : `共 ${item.totalChapters} ${unit}`}
+          </Text>
+        </Pressable>
+        {renderUpdateBadge(item, 'grid')}
+      </View>
     );
   };
 
@@ -140,52 +211,40 @@ export default function BookshelfScreen() {
     const isComic = item.bookType === 'comic';
     const srcRecord = item.sourceId ? sourceMap.get(item.sourceId) : undefined;
     return (
-      <Pressable
-        onPress={() => handleOpenBook(item)}
-        onLongPress={() => handleLongPressBook(item)}
-        style={({ pressed }) => [
-          styles.listCard,
-          { backgroundColor: cardBg },
-          pressed && { opacity: 0.8 },
-        ]}>
-        <BookCover
-          book={item}
-          sourceRecord={srcRecord}
-          variant="list"
-          showTypeTag={false}
-        />
-        <View style={styles.listInfo}>
-          <View style={styles.listRowTop}>
-            <View
-              style={[
-                styles.listTypeTag,
-                {
-                  backgroundColor: isComic
-                    ? 'rgba(255, 107, 0, 0.14)'
-                    : 'rgba(0, 122, 255, 0.12)',
-                },
-              ]}>
-              <Text
+      <View style={[styles.listCard, { backgroundColor: cardBg }]}>
+        <Pressable
+          onPress={() => handleOpenBook(item)}
+          onLongPress={() => handleLongPressBook(item)}
+          style={({ pressed }) => [styles.listPressable, pressed && { opacity: 0.8 }]}>
+          <BookCover book={item} sourceRecord={srcRecord} variant="list" />
+          <View style={styles.listInfo}>
+            <View style={styles.listRowTop}>
+              <View
                 style={[
-                  styles.listTypeTagText,
-                  { color: isComic ? '#FF6B00' : '#007AFF' },
+                  styles.listTypeTag,
+                  { backgroundColor: isComic ? 'rgba(255, 107, 0, 0.14)' : 'rgba(0, 122, 255, 0.12)' },
                 ]}>
-                {isComic ? '漫画' : '小说'}
+                <Text style={[styles.listTypeTagText, { color: isComic ? '#FF6B00' : '#007AFF' }]}>
+                  {isComic ? '漫画' : '小说'}
+                </Text>
+              </View>
+              <Text style={[styles.listTitle, { color: textColor }]} numberOfLines={1}>
+                {item.title}
               </Text>
+              <Text style={[styles.listPercent, { color: subTextColor }]}>{progress}%</Text>
             </View>
-            <Text style={[styles.listTitle, { color: textColor }]} numberOfLines={1}>
-              {item.title}
+            <Text style={[styles.listMeta, { color: subTextColor }]} numberOfLines={1}>
+              {item.author} · {item.sourceName}
             </Text>
-            <Text style={[styles.listPercent, { color: subTextColor }]}>{progress}%</Text>
+            <Text
+              style={[styles.listLatest, { color: item.unreadCount > 0 ? updateColor : subTextColor }]}
+              numberOfLines={1}>
+              {item.latestChapterTitle}
+            </Text>
           </View>
-          <Text style={[styles.listMeta, { color: subTextColor }]} numberOfLines={1}>
-            {item.author} · {item.sourceName}
-          </Text>
-          <Text style={[styles.listLatest, { color: subTextColor }]} numberOfLines={1}>
-            {item.latestChapterTitle}
-          </Text>
-        </View>
-      </Pressable>
+        </Pressable>
+        {renderUpdateBadge(item, 'list')}
+      </View>
     );
   };
 
@@ -265,6 +324,29 @@ export default function BookshelfScreen() {
         </View>
       </View>
 
+      {books.length > 0 && (
+        <View style={styles.updateRow}>
+          <Text accessibilityLiveRegion="polite" style={[styles.updateStatus, { color: subTextColor }]}>
+            {updateCount > 0 ? (
+              <Text style={{ color: updateColor, fontWeight: '600' }}>{updateCount} 本有更新</Text>
+            ) : '暂无更新'}
+            {checkStatus ? ` · ${checkStatus}` : ''}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={checkingUpdates}
+            onPress={() => { void handleCheckUpdates(); }}
+            style={styles.checkUpdates}>
+            {checkingUpdates ? <ActivityIndicator size="small" color="#007AFF" /> : (
+              <Ionicons name="refresh-outline" size={15} color="#007AFF" />
+            )}
+            <Text style={[styles.updateStatus, { color: isDark ? '#62AAFF' : '#0064D2' }]}>
+              {checkingUpdates ? '检查中…' : '检查更新'}
+            </Text>
+          </Pressable>
+        </View>
+      )}
+
       {visibleBooks.length === 0 ? (
         <View style={styles.emptyBox}>
           <Ionicons
@@ -296,6 +378,68 @@ export default function BookshelfScreen() {
           contentContainerStyle={styles.listContainer}
           showsVerticalScrollIndicator={false}
         />
+      )}
+
+      {selectedBook && (
+        <View style={[StyleSheet.absoluteFill, styles.updateOverlay]}>
+          <Pressable
+            accessible={false}
+            style={StyleSheet.absoluteFill}
+            onPress={() => setUpdateBookId(null)}
+          />
+          <SafeAreaView
+            accessibilityViewIsModal
+            edges={['bottom']}
+            style={[styles.updateSheet, { backgroundColor: cardBg }]}>
+            <View style={styles.sheetHeader}>
+              <Text style={[styles.sheetTitle, { color: textColor }]} numberOfLines={2}>
+                {selectedBook.title}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭更新列表"
+                onPress={() => setUpdateBookId(null)}
+                style={styles.closeSheet}>
+                <Ionicons name="close" size={22} color={textColor} />
+              </Pressable>
+            </View>
+            {updateChaptersError ? (
+              <Text style={{ color: updateColor }}>读取更新列表失败，请关闭后重试</Text>
+            ) : updateChapters ? (
+              <>
+                <Text style={[styles.sheetSubtitle, { color: subTextColor }]}>
+                  {updateChapters.length > 0
+                    ? `新增 ${updateChapters.length} ${selectedBook.bookType === 'comic' ? '话' : '章'}`
+                    : '暂无未读更新'}
+                </Text>
+                <FlatList
+                  style={styles.updateChapters}
+                  data={updateChapters}
+                  keyExtractor={(chapter) => chapter.id}
+                  renderItem={({ item }) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => handleOpenBook(selectedBook, item)}
+                      style={[styles.updateChapter, { borderTopColor: segmentBg }]}>
+                      <Text numberOfLines={2} style={[styles.updateChapterTitle, { color: textColor }]}>
+                        {item.title}
+                      </Text>
+                      <Ionicons name="chevron-forward" size={16} color={subTextColor} />
+                    </Pressable>
+                  )}
+                />
+                {updateChapters.length > 0 && (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => handleOpenBook(selectedBook, updateChapters[0])}
+                    style={styles.readFirst}>
+                    <Text style={styles.readFirstText}>从最早的更新开始读</Text>
+                  </Pressable>
+                )}
+              </>
+            ) : <ActivityIndicator color="#007AFF" />}
+          </SafeAreaView>
+        </View>
       )}
     </SafeAreaView>
   );
@@ -334,7 +478,7 @@ const styles = StyleSheet.create({
     gap: 3,
   },
   importButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
-  segmentWrap: { paddingHorizontal: 16, paddingBottom: 12 },
+  segmentWrap: { paddingHorizontal: 16, paddingBottom: 2 },
   segmentControl: {
     flexDirection: 'row',
     borderRadius: 12,
@@ -362,11 +506,17 @@ const styles = StyleSheet.create({
   gridSub: { fontSize: 11, marginTop: 2 },
   listCard: {
     borderRadius: 16,
+    marginBottom: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  listPressable: {
+    minWidth: 0,
+    flex: 1,
     padding: 12,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    marginBottom: 10,
   },
   listInfo: { flex: 1 },
   listRowTop: { flexDirection: 'row', alignItems: 'center', gap: 6 },
@@ -383,4 +533,21 @@ const styles = StyleSheet.create({
   emptyBox: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
   emptyTitle: { fontSize: 16, fontWeight: '600', marginTop: 12 },
   emptySub: { fontSize: 13, textAlign: 'center', marginTop: 6, lineHeight: 20 },
+  updateRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 16 },
+  updateStatus: { fontSize: 12 },
+  checkUpdates: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  gridUpdateTarget: { position: 'absolute', top: 0, right: 0, minWidth: 44, minHeight: 44, alignItems: 'flex-end', padding: 5 },
+  listUpdateTarget: { minWidth: 44, minHeight: 44, justifyContent: 'center', paddingRight: 12 },
+  updateBadge: { backgroundColor: '#B7362B', color: '#FFFFFF', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3, fontSize: 10, fontWeight: '700', overflow: 'hidden' },
+  updateOverlay: { justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.4)', zIndex: 5 },
+  updateSheet: { maxHeight: '75%', borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 18, paddingTop: 8 },
+  sheetHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  sheetTitle: { flex: 1, fontSize: 19, fontWeight: '700' },
+  closeSheet: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  sheetSubtitle: { fontSize: 13, marginBottom: 10 },
+  updateChapters: { flexGrow: 0 },
+  updateChapter: { minHeight: 46, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  updateChapterTitle: { flex: 1, fontSize: 14 },
+  readFirst: { minHeight: 44, marginVertical: 12, alignItems: 'center', justifyContent: 'center', borderRadius: 12, backgroundColor: '#006AD9' },
+  readFirstText: { color: '#FFFFFF', fontSize: 14, fontWeight: '600' },
 });
