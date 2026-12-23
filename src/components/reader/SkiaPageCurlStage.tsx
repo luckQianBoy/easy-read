@@ -556,7 +556,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     .activeOffsetX([-12, 12])
     .failOffsetY([-18, 18])
     .onUpdate((e) => {
-      if (isAnimating.get() || hudOpen) return;
+      if (isAnimating.get()) return;
 
       if (activeDirSV.get() === 0) {
         if (e.translationX < -6 && hasNextTex) {
@@ -612,14 +612,14 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
         pointerY.set(py);
       }
     })
-    .onEnd((e) => {
+    .onEnd((e, success) => {
       if (isAnimating.get()) return;
       const dir = activeDirSV.get();
       if (dir === 0) return;
 
       isAnimating.set(true);
       if (dir === 1) {
-        const shouldCommit = e.translationX < -width * 0.18 || e.velocityX < -500;
+        const shouldCommit = success && (e.translationX < -width * 0.18 || e.velocityX < -500);
         if (shouldCommit) {
           pointerY.set(
             withTiming(originY.get(), { duration: 260, easing: Easing.out(Easing.cubic) })
@@ -644,7 +644,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
           );
         }
       } else if (dir === -1) {
-        const shouldCommit = e.translationX > width * 0.18 || e.velocityX > 500;
+        const shouldCommit = success && (e.translationX > width * 0.18 || e.velocityX > 500);
         if (shouldCommit) {
           pointerY.set(
             withTiming(originY.get(), { duration: 250, easing: Easing.out(Easing.cubic) })

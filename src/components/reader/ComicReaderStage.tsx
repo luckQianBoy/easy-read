@@ -1,5 +1,7 @@
 import { Image } from 'expo-image';
 import {
+  memo,
+  type ComponentPropsWithRef,
   type ComponentRef,
   useCallback,
   useEffect,
@@ -48,10 +50,13 @@ const COMIC_VIEWABILITY_CONFIG = {
 let lastComicButtonPressAt = 0;
 const panelAspectRatioCache = new Map<string, number>();
 
-function getEstimatedPanelHeight(uri: string, width: number, index: number): number {
-  const ratio = panelAspectRatioCache.get(uri) ?? DEFAULT_PANEL_RATIO;
-  const imgHeight = Math.max(160, Math.round(width * ratio));
-  return index === 0 ? imgHeight + FIRST_PANEL_BANNER_HEIGHT : imgHeight;
+function ComicImageList({
+  initialScrollIndex,
+  ...props
+}: ComponentPropsWithRef<typeof FlatList<string>>) {
+  // FlatList can act on a changed initialScrollIndex during a later content-size update.
+  const [startIndex] = useState(initialScrollIndex);
+  return <FlatList {...props} initialScrollIndex={startIndex} />;
 }
 
 export interface ComicReaderStageProps {
@@ -73,30 +78,29 @@ export interface ComicReaderStageProps {
   onToggleHud: () => void;
 }
 
-function ComicPanelItem({
+const ComicPanelItem = memo(function ComicPanelItem({
   uri,
   index,
   width,
-  height,
+  imageHeight,
   isHorizontal,
   chapterTitle,
   totalImages,
   headers,
   onMarkButtonPress,
+  onAspectRatioChange,
 }: {
   uri: string;
   index: number;
   width: number;
-  height: number;
+  imageHeight: number;
   isHorizontal: boolean;
   chapterTitle: string;
   totalImages: number;
   headers: Record<string, string>;
   onMarkButtonPress: () => void;
+  onAspectRatioChange: (uri: string, ratio: number) => void;
 }) {
-  const [ratio, setRatio] = useState<number>(
-    () => panelAspectRatioCache.get(uri) ?? DEFAULT_PANEL_RATIO
-  );
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
@@ -139,12 +143,11 @@ function ComicPanelItem({
       : null
     : { uri, headers };
 
-  const imgHeight = isHorizontal ? height : Math.max(160, Math.round(width * ratio));
   const showTopBanner = !isHorizontal && index === 0;
 
   if (isFailed) {
     return (
-      <View style={{ width }}>
+      <View style={{ width, height: imageHeight + (showTopBanner ? FIRST_PANEL_BANNER_HEIGHT : 0) }}>
         {showTopBanner && (
           <View style={styles.chapterBanner}>
             <Text style={styles.chapterBannerText} numberOfLines={1}>
@@ -158,7 +161,7 @@ function ComicPanelItem({
         <View
           style={[
             styles.errorPanel,
-            { width, height: isHorizontal ? height : 210 },
+            { width, height: isHorizontal ? imageHeight : Math.min(imageHeight, 210) },
           ]}>
           <Text style={styles.errorPanelTitle}>第 {index + 1} 页图片加载失败</Text>
           <Text style={styles.errorPanelHint}>轻点空白处呼出菜单 / 换源</Text>
@@ -189,7 +192,7 @@ function ComicPanelItem({
           </Text>
         </View>
       )}
-      <View style={{ width, height: imgHeight, justifyContent: 'center', alignItems: 'center' }}>
+      <View style={{ width, height: imageHeight, justifyContent: 'center', alignItems: 'center' }}>
         {!loaded && (
           <View style={[StyleSheet.absoluteFill, styles.placeholder]}>
             <ActivityIndicator size="small" color="#8E8E93" />
@@ -200,18 +203,14 @@ function ComicPanelItem({
           <Image
             key={`${uri}::${retryCount}::${resolvedSource.uri}`}
             source={resolvedSource}
-            style={{ width, height: imgHeight }}
+            style={{ width, height: imageHeight }}
             contentFit="contain"
             cachePolicy="memory-disk"
             transition={120}
             onLoad={(e) => {
               const { width: w, height: h } = e.source;
               if (!isHorizontal && w > 0 && h > 0) {
-                const nextRatio = Math.min(4.5, Math.max(0.35, h / w));
-                panelAspectRatioCache.set(uri, nextRatio);
-                if (Math.abs(nextRatio - ratio) > 0.015) {
-                  setRatio(nextRatio);
-                }
+                onAspectRatioChange(uri, Math.min(4.5, Math.max(0.35, h / w)));
               }
               setLoaded(true);
             }}
@@ -221,7 +220,7 @@ function ComicPanelItem({
       </View>
     </View>
   );
-}
+});
 
 export function ComicReaderStage(props: ComicReaderStageProps) {
   const {
@@ -262,6 +261,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
   const [tapScrollTarget, setTapScrollTarget] = useState<{ seq: number; idx: number } | null>(
     null
   );
+  const [measuredRatios, setMeasuredRatios] = useState<ReadonlyMap<string, number>>(() => new Map());
 
   const zoomDisplay = zoomState.key === sessionKey ? zoomState.level : 1;
   const currentPageIdx = pageState.key === sessionKey ? pageState.idx : clampedInitial;
@@ -377,18 +377,30 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     ]
   );
 
-  // Precompute deterministic item layouts for instant Frame-0 initialScrollIndex positioning
+  const handleAspectRatioChange = useCallback((uri: string, ratio: number) => {
+    const cachedRatio = panelAspectRatioCache.get(uri);
+    const nextRatio =
+      cachedRatio != null && Math.abs(cachedRatio - ratio) <= 0.015 ? cachedRatio : ratio;
+    panelAspectRatioCache.set(uri, nextRatio);
+    setMeasuredRatios((previous) => {
+      if (previous.get(uri) === nextRatio) return previous;
+      return new Map(previous).set(uri, nextRatio);
+    });
+  }, []);
+
+  // Rendered image boxes and virtualized spacers must use the same heights.
   const verticalItemLayouts = useMemo(() => {
     if (isHorizontal) return null;
-    const offsets: { length: number; offset: number }[] = [];
     let runningOffset = 0;
-    for (let i = 0; i < imageUrls.length; i++) {
-      const length = getEstimatedPanelHeight(imageUrls[i], width, i);
-      offsets.push({ length, offset: runningOffset });
+    return imageUrls.map((uri, index) => {
+      const ratio = measuredRatios.get(uri) ?? panelAspectRatioCache.get(uri) ?? DEFAULT_PANEL_RATIO;
+      const imageHeight = Math.max(160, Math.round(width * ratio));
+      const length = imageHeight + (index === 0 ? FIRST_PANEL_BANNER_HEIGHT : 0);
+      const layout = { index, imageHeight, length, offset: runningOffset };
       runningOffset += length;
-    }
-    return offsets;
-  }, [isHorizontal, imageUrls, width]);
+      return layout;
+    });
+  }, [isHorizontal, imageUrls, measuredRatios, width]);
 
   // Reset zoom and guard initial viewability callback when chapter/mode/orientation changes
   useEffect(() => {
@@ -410,8 +422,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
       return;
     }
 
-    // FlatList opens directly at `initialScrollIndex` via `getItemLayout` on Frame 0 (zero jumps);
-    // briefly pause viewability reporting while initial layout settles so saved index is preserved.
+    // Ignore transient viewability events while FlatList restores the saved page.
     isRestoringRef.current = true;
     const unlockTimer = setTimeout(() => {
       isRestoringRef.current = false;
@@ -676,8 +687,8 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
       )}
       <GestureDetector gesture={stageGesture}>
         <Animated.View style={[styles.zoomStage, zoomAnimatedStyle]}>
-          <FlatList
-            key={`${chapterKey}:${readMode}:${width}x${height}`}
+          <ComicImageList
+            key={sessionKey}
             ref={listRef}
             data={imageUrls}
             horizontal={isHorizontal}
@@ -697,23 +708,15 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
             initialNumToRender={isHorizontal ? 2 : 4}
             maxToRenderPerBatch={isHorizontal ? 2 : 4}
             windowSize={isHorizontal ? 3 : 5}
-            removeClippedSubviews={!isHorizontal}
+            removeClippedSubviews={false}
             maintainVisibleContentPosition={
               !isHorizontal ? { minIndexForVisible: 0 } : undefined
             }
             viewabilityConfig={COMIC_VIEWABILITY_CONFIG}
             onViewableItemsChanged={handleViewableItemsChanged}
-            getItemLayout={(_, index) => {
-              if (isHorizontal) {
-                return { length: width, offset: width * index, index };
-              }
-              const entry = verticalItemLayouts?.[index];
-              if (entry) {
-                return { length: entry.length, offset: entry.offset, index };
-              }
-              const fallback = Math.max(160, Math.round(width * DEFAULT_PANEL_RATIO));
-              return { length: fallback, offset: fallback * index, index };
-            }}
+            getItemLayout={(_, index) =>
+              verticalItemLayouts?.[index] ?? { length: width, offset: width * index, index }
+            }
             onMomentumScrollEnd={
               isHorizontal
                 ? (e) => {
@@ -729,12 +732,13 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
                 uri={item}
                 index={index}
                 width={width}
-                height={height}
+                imageHeight={verticalItemLayouts?.[index].imageHeight ?? height}
                 isHorizontal={isHorizontal}
                 chapterTitle={chapterTitle}
                 totalImages={imageUrls.length}
                 headers={headers}
                 onMarkButtonPress={markButtonPress}
+                onAspectRatioChange={handleAspectRatioChange}
               />
             )}
             ListFooterComponent={

@@ -276,6 +276,8 @@ export function ReaderHud(props: ReaderHudProps) {
 
   const progressRatio =
     chapters.length <= 1 ? 1 : (currentChapterIndex + 1) / chapters.length;
+  const hasPreviousChapter = currentChapterIndex > 0;
+  const hasNextChapter = currentChapterIndex < chapters.length - 1;
 
   const togglePanel = (p: Exclude<ActiveHudPanel, null>) => {
     onSetPanel(activePanel === p ? null : p);
@@ -1042,10 +1044,11 @@ export function ReaderHud(props: ReaderHudProps) {
         {/* Chapter Progress Row */}
         <View style={styles.chapterRow}>
           <Pressable
+            accessibilityRole="button"
             onPress={onPrevChapter}
-            disabled={currentChapterIndex <= 0}
-            style={{ opacity: currentChapterIndex <= 0 ? 0.35 : 1, paddingVertical: 4 }}>
-            <Text style={{ color: theme.text, fontSize: 12, fontWeight: '500' }}>上一章</Text>
+            disabled={!hasPreviousChapter}
+            style={[styles.chapterNavButton, !hasPreviousChapter && styles.chapterNavDisabled]}>
+            <Text style={[styles.chapterNavLabel, { color: theme.text }]}>上一章</Text>
           </Pressable>
           <View style={[styles.progressTrack, { backgroundColor: theme.border }]}>
             <View
@@ -1059,13 +1062,15 @@ export function ReaderHud(props: ReaderHudProps) {
             />
           </View>
           <Pressable
+            accessibilityRole="button"
             onPress={onNextChapter}
-            disabled={currentChapterIndex >= chapters.length - 1}
-            style={{
-              opacity: currentChapterIndex >= chapters.length - 1 ? 0.35 : 1,
-              paddingVertical: 4,
-            }}>
-            <Text style={{ color: theme.text, fontSize: 12, fontWeight: '500' }}>下一章</Text>
+            disabled={!hasNextChapter}
+            style={[
+              styles.chapterNavButton,
+              styles.nextChapterButton,
+              !hasNextChapter && styles.chapterNavDisabled,
+            ]}>
+            <Text style={[styles.chapterNavLabel, { color: theme.text }]}>下一章</Text>
           </Pressable>
         </View>
 
@@ -1400,8 +1405,17 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 6,
   },
+  chapterNavButton: {
+    minWidth: 56,
+    minHeight: 48,
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+  },
+  nextChapterButton: { alignItems: 'flex-end' },
+  chapterNavLabel: { fontSize: 15, fontWeight: '500' },
+  chapterNavDisabled: { opacity: 0.35 },
   progressTrack: { flex: 1, height: 4, borderRadius: 2, overflow: 'hidden' },
   progressFill: { height: '100%', borderRadius: 2 },
   actionRow: {

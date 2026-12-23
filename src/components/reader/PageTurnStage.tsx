@@ -50,6 +50,7 @@ export interface PageTurnStageProps {
   onPrevPage: (steps?: number) => void;
   onNextChapter: () => void;
   onPrevChapter: () => void;
+  onCloseHud: () => void;
   onToggleHud: () => void;
   onVisibleParagraphChange?: (paraIndex: number) => void;
 }
@@ -173,9 +174,11 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     fullText,
     hasPrevChapter,
     hasNextChapter,
+    hudOpen,
     ttsHighlight,
     onPrevChapter,
     onNextChapter,
+    onCloseHud,
     onToggleHud,
     onVisibleParagraphChange,
   } = props;
@@ -294,7 +297,10 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         bounces
         alwaysBounceVertical
         scrollEventThrottle={16}
-        onScrollBeginDrag={onScrollBeginDrag}
+        onScrollBeginDrag={(e) => {
+          onScrollBeginDrag(e);
+          if (hudOpen) onCloseHud();
+        }}
         onScroll={(e) => {
           onScroll(e);
           if (!onVisibleParagraphChange || paragraphs.length === 0) return;
@@ -476,11 +482,11 @@ function HorizontalPageStage(props: PageTurnStageProps) {
       }
       dragX.set(Math.max(-width, Math.min(width, e.translationX)));
     })
-    .onEnd((e) => {
+    .onEnd((e, success) => {
       if (isAnimating.get()) return;
       const threshold = width * 0.2;
-      const shouldNext = e.translationX < -threshold || e.velocityX < -550;
-      const shouldPrev = e.translationX > threshold || e.velocityX > 550;
+      const shouldNext = success && (e.translationX < -threshold || e.velocityX < -550);
+      const shouldPrev = success && (e.translationX > threshold || e.velocityX > 550);
 
       if (shouldNext && (nextPage || hasNextChapter)) {
         if (mode === 'none') {

@@ -436,8 +436,7 @@ public final class EasyPageCurlView: ExpoView,
   ) -> UIViewController? {
     guard let current = viewController as? CurlPageViewController,
           current.slot == .current,
-          hasPrev,
-          !hudOpen else {
+          hasPrev else {
       return nil
     }
     return CurlPageViewController(slot: .prev, content: prevData, style: styleConfig)
@@ -449,8 +448,7 @@ public final class EasyPageCurlView: ExpoView,
   ) -> UIViewController? {
     guard let current = viewController as? CurlPageViewController,
           current.slot == .current,
-          hasNext,
-          !hudOpen else {
+          hasNext else {
       return nil
     }
     return CurlPageViewController(slot: .next, content: nextData, style: styleConfig)

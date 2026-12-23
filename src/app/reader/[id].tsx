@@ -1867,10 +1867,16 @@ export default function ReaderScreen() {
     void speakSegmentAt(0, ttsRateRef.current, false);
   }, [chapterIndex, chapterLoading, isComicBook, rawContent, pages, chapterTtsSegments, speakSegmentAt]);
 
+  const closeReaderHud = useCallback(() => {
+    setHudOpen(false);
+    setActivePanel(null);
+  }, []);
+
   const handleNextPage = useCallback(
     (steps = 1) => {
       const targetPage = safePageIndex + steps;
       if (targetPage <= pages.length - 1) {
+        closeReaderHud();
         setPageIndex(targetPage);
         if (ttsStatusRef.current === 'playing') {
           speakFromPage(targetPage, ttsRateRef.current, true);
@@ -1878,6 +1884,7 @@ export default function ReaderScreen() {
         return;
       }
       if (chapterIndex < chapters.length - 1) {
+        closeReaderHud();
         const keepTts = ttsStatusRef.current === 'playing';
         if (keepTts) {
           autoSpeakChapterRef.current = chapterIndex + 1;
@@ -1886,6 +1893,7 @@ export default function ReaderScreen() {
         return;
       }
       if (safePageIndex < pages.length - 1) {
+        closeReaderHud();
         setPageIndex(pages.length - 1);
         if (ttsStatusRef.current === 'playing') {
           speakFromPage(pages.length - 1, ttsRateRef.current, true);
@@ -1894,13 +1902,14 @@ export default function ReaderScreen() {
       }
       Alert.alert('已到末尾', '已经是最后一页了。');
     },
-    [safePageIndex, pages.length, chapterIndex, chapters.length, goToChapter, speakFromPage]
+    [safePageIndex, pages.length, chapterIndex, chapters.length, goToChapter, speakFromPage, closeReaderHud]
   );
 
   const handlePrevPage = useCallback(
     (steps = 1) => {
       const targetPage = safePageIndex - steps;
       if (targetPage >= 0) {
+        closeReaderHud();
         setPageIndex(targetPage);
         if (ttsStatusRef.current === 'playing') {
           speakFromPage(targetPage, ttsRateRef.current, true);
@@ -1908,10 +1917,12 @@ export default function ReaderScreen() {
         return;
       }
       if (chapterIndex > 0) {
+        closeReaderHud();
         goToChapter(chapterIndex - 1, true);
         return;
       }
       if (safePageIndex > 0) {
+        closeReaderHud();
         setPageIndex(0);
         if (ttsStatusRef.current === 'playing') {
           speakFromPage(0, ttsRateRef.current, true);
@@ -1920,7 +1931,7 @@ export default function ReaderScreen() {
       }
       Alert.alert('已到开头', '已经是第一页了。');
     },
-    [safePageIndex, chapterIndex, goToChapter, speakFromPage]
+    [safePageIndex, chapterIndex, goToChapter, speakFromPage, closeReaderHud]
   );
 
   const handlePauseTts = useCallback(async () => {
@@ -2354,6 +2365,7 @@ export default function ReaderScreen() {
             onNextChapter={() => goToChapter(chapterIndex + 1, false)}
             onPrevChapter={() => goToChapter(chapterIndex - 1, false)}
             onVisibleParagraphChange={handleVisibleParagraphChange}
+            onCloseHud={closeReaderHud}
             onToggleHud={() => {
               setHudOpen((open) => {
                 if (open) setActivePanel(null);
