@@ -1,6 +1,11 @@
 import { Directory, File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
 
+import {
+  relocateChapterStorageUri,
+  relocateComicManifestUris,
+} from '@/utils/storagePath';
+
 const CHAPTERS_ROOT = 'easyread_chapters';
 const memoryChapters = new Map<string, string>();
 
@@ -38,6 +43,56 @@ export async function saveChapterContent(
   return file.uri;
 }
 
+/**
+ * Persists a single comic panel image inside the book's chapter cache folder so
+ * disk size reporting and per-book cache cleanup include comic images automatically.
+ */
+export async function saveComicImageFile(
+  bookId: string,
+  chapterIndex: number,
+  pageIndex: number,
+  bytes: Uint8Array,
+  ext = 'jpg'
+): Promise<string> {
+  if (Platform.OS === 'web') {
+    return '';
+  }
+  const epDir = new Directory(getBookChapterDir(bookId), `comic_ch_${chapterIndex}`);
+  if (!epDir.exists) {
+    epDir.create({ intermediates: true, idempotent: true });
+  }
+  const cleanExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  const fileName = `p_${String(pageIndex).padStart(4, '0')}.${cleanExt}`;
+  const file = new File(epDir, fileName);
+  await file.write(bytes);
+  return file.uri;
+}
+
+export function copyLocalFileToComicCache(
+  sourceUri: string,
+  bookId: string,
+  chapterIndex: number,
+  pageIndex: number,
+  ext = 'jpg'
+): string {
+  if (Platform.OS === 'web') {
+    return sourceUri;
+  }
+  const epDir = new Directory(getBookChapterDir(bookId), `comic_ch_${chapterIndex}`);
+  if (!epDir.exists) {
+    epDir.create({ intermediates: true, idempotent: true });
+  }
+  const cleanExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  const fileName = `p_${String(pageIndex).padStart(4, '0')}.${cleanExt}`;
+  const dest = new File(epDir, fileName);
+  if (dest.exists) {
+    dest.delete();
+  }
+  const src = new File(sourceUri);
+  src.copy(dest);
+  return dest.uri;
+}
+
 export async function readChapterContent(
   bookId: string,
   chapterIndex: number,
@@ -47,17 +102,50 @@ export async function readChapterContent(
     return memoryChapters.get(localPath ?? chapterKey(bookId, chapterIndex)) ?? '';
   }
 
-  try {
-    const file = localPath
-      ? new File(localPath)
-      : new File(getBookChapterDir(bookId), `ch_${chapterIndex}.txt`);
-    if (!file.exists) {
-      return '';
+  const currentDocUri = Paths.document.uri;
+  const candidates: File[] = [];
+  const seenUris = new Set<string>();
+
+  const pushCandidate = (file: File) => {
+    if (!seenUris.has(file.uri)) {
+      seenUris.add(file.uri);
+      candidates.push(file);
     }
-    return await file.text();
-  } catch {
-    return '';
+  };
+
+  if (localPath) {
+    // Prefer the path relocated into the CURRENT app Documents container first
+    // (critical on iOS where re-signing / reinstalling rotates the container UUID).
+    const relocated = relocateChapterStorageUri(localPath, currentDocUri);
+    if (relocated) {
+      try {
+        pushCandidate(new File(relocated));
+      } catch {
+        // Ignore invalid URI
+      }
+    }
+    try {
+      pushCandidate(new File(localPath));
+    } catch {
+      // Ignore invalid URI
+    }
   }
+  pushCandidate(new File(getBookChapterDir(bookId), `ch_${chapterIndex}.txt`));
+
+  for (const file of candidates) {
+    try {
+      if (file.exists) {
+        const raw = await file.text();
+        if (raw) {
+          return relocateComicManifestUris(raw, currentDocUri);
+        }
+      }
+    } catch {
+      // Try next fallback path
+    }
+  }
+
+  return '';
 }
 
 export function deleteChapterContent(localPath: string): void {
@@ -65,11 +153,14 @@ export function deleteChapterContent(localPath: string): void {
     memoryChapters.delete(localPath);
     return;
   }
-  try {
-    const file = new File(localPath);
-    if (file.exists) file.delete();
-  } catch {
-    // The book's cache cleanup can remove the file later.
+  const relocated = relocateChapterStorageUri(localPath, Paths.document.uri);
+  for (const uri of new Set([relocated, localPath].filter(Boolean) as string[])) {
+    try {
+      const file = new File(uri);
+      if (file.exists) file.delete();
+    } catch {
+      // The book's cache cleanup can remove the file later.
+    }
   }
 }
 

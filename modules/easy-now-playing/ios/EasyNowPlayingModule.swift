@@ -20,6 +20,12 @@ public final class EasyNowPlayingModule: Module {
   private var isActive = false
   private var keepAliveWanted = false
   private var keepAlivePlayer: AVAudioPlayer?
+  private var volumeKeyTurnEnabled = false
+  private var volumeObservation: NSKeyValueObservation?
+  private var hiddenVolumeView: MPVolumeView?
+  private var volumeAnchor: Float = 0.5
+  private var ignoringVolumeReset = false
+  private var lastVolumeTurnAt: TimeInterval = 0
   private var commandTargets: [(MPRemoteCommand, Any)] = []
   private var audioObservers: [NSObjectProtocol] = []
   private var cachedArtworkUrl: String?
@@ -73,8 +79,15 @@ public final class EasyNowPlayingModule: Module {
       return (Bundle.main.object(forInfoDictionaryKey: "UIViewControllerBasedStatusBarAppearance") as? Bool) ?? false
     }
 
+    Function("setVolumeKeyTurnEnabled") { (enabled: Bool) in
+      DispatchQueue.main.async { [weak self] in
+        self?.setVolumeKeyTurnOnMain(enabled)
+      }
+    }
+
     OnDestroy {
       DispatchQueue.main.async { [weak self] in
+        self?.setVolumeKeyTurnOnMain(false)
         self?.clearNowPlayingOnMain()
       }
     }
@@ -354,6 +367,91 @@ public final class EasyNowPlayingModule: Module {
       command.isEnabled = false
     }
     commandTargets.removeAll()
+  }
+
+  private func findActiveKeyWindow() -> UIWindow? {
+    for scene in UIApplication.shared.connectedScenes {
+      guard let windowScene = scene as? UIWindowScene,
+            windowScene.activationState == .foregroundActive else {
+        continue
+      }
+      if let key = windowScene.windows.first(where: { $0.isKeyWindow }) {
+        return key
+      }
+      if let first = windowScene.windows.first {
+        return first
+      }
+    }
+    return nil
+  }
+
+  private func resetSystemVolumeToAnchor() {
+    guard let volumeView = hiddenVolumeView,
+          let slider = volumeView.subviews.first(where: { $0 is UISlider }) as? UISlider else {
+      return
+    }
+    ignoringVolumeReset = true
+    slider.setValue(volumeAnchor, animated: false)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+      self?.ignoringVolumeReset = false
+    }
+  }
+
+  private func setVolumeKeyTurnOnMain(_ enabled: Bool) {
+    if enabled == volumeKeyTurnEnabled {
+      return
+    }
+    volumeKeyTurnEnabled = enabled
+    if !enabled {
+      volumeObservation?.invalidate()
+      volumeObservation = nil
+      hiddenVolumeView?.removeFromSuperview()
+      hiddenVolumeView = nil
+      ignoringVolumeReset = false
+      return
+    }
+
+    let session = AVAudioSession.sharedInstance()
+    do {
+      try session.setActive(true)
+    } catch {
+      // Non-fatal
+    }
+
+    let currentVol = session.outputVolume
+    // Clamp anchor away from 0.0 and 1.0 so both volume-up and volume-down always register deltas
+    volumeAnchor = min(0.85, max(0.15, currentVol))
+
+    if hiddenVolumeView == nil {
+      let volView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+      volView.alpha = 0.01
+      if let window = findActiveKeyWindow() {
+        window.addSubview(volView)
+      }
+      hiddenVolumeView = volView
+    }
+
+    if abs(currentVol - volumeAnchor) > 0.02 {
+      resetSystemVolumeToAnchor()
+    }
+
+    volumeObservation?.invalidate()
+    volumeObservation = session.observe(\.outputVolume, options: [.new, .old]) { [weak self] _, change in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.volumeKeyTurnEnabled, !self.ignoringVolumeReset else { return }
+        let newVal = change.newValue ?? self.volumeAnchor
+        let oldVal = change.oldValue ?? self.volumeAnchor
+        let diff = newVal - oldVal
+        if abs(diff) < 0.005 { return }
+
+        let now = Date().timeIntervalSince1970
+        if now - self.lastVolumeTurnAt >= 0.16 {
+          self.lastVolumeTurnAt = now
+          self.sendEvent("onRemoteCommand", ["type": diff > 0 ? "volumeUp" : "volumeDown"])
+        }
+        self.resetSystemVolumeToAnchor()
+      }
+    }
   }
 
   private func clearNowPlayingOnMain() {

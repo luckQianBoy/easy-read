@@ -31,8 +31,13 @@ import {
 } from '@/components/reader/ReaderHud';
 import { TtsSleepTimerSheet } from '@/components/reader/TtsSleepTimerSheet';
 import { READER_THEMES } from '@/constants/reader-themes';
-import { clearOnlineBookCache, getBookById, getChaptersByBookId } from '@/db/database';
-import { readChapterContent } from '@/db/storage';
+import {
+  clearOnlineBookCache,
+  getBookById,
+  getChaptersByBookId,
+  recordReadingStatsDelta,
+} from '@/db/database';
+import { getBooksChapterCacheSizeBytes, readChapterContent } from '@/db/storage';
 import {
   ensureTtsAudioMode,
   prefetchAzureSentences,
@@ -99,6 +104,8 @@ import {
   type ChapterTtsTimeline,
 } from '@/utils/lockScreenLyrics';
 import { applyScreenOrientation } from '@/utils/orientation';
+import { resolveReaderFontFamily } from '@/utils/readerFonts';
+import { toLocalDateKey } from '@/utils/readingStats';
 import {
   consumeChapterForSleepTimer,
   createChapterSleepTimer,
@@ -119,6 +126,7 @@ import {
   isEasyNowPlayingAvailable,
   isViewControllerStatusBarSupported,
   setEasyNowPlayingKeepAlive,
+  setEasyVolumeKeyTurnEnabled,
   updateEasyNowPlaying,
 } from '../../../modules/easy-now-playing';
 
@@ -278,6 +286,10 @@ export default function ReaderScreen() {
   const azureStyle = useReaderStore((s) => s.azureStyle);
   const ttsSleepFinishSentence = useReaderStore((s) => s.ttsSleepFinishSentence);
   const ttsSleepCustomMinutes = useReaderStore((s) => s.ttsSleepCustomMinutes);
+  const readerBrightness = useReaderStore((s) => s.readerBrightness);
+  const readerBrightnessFollowSystem = useReaderStore((s) => s.readerBrightnessFollowSystem);
+  const readerFont = useReaderStore((s) => s.readerFont);
+  const volumeKeyPageTurn = useReaderStore((s) => s.volumeKeyPageTurn);
   const setTheme = useReaderStore((s) => s.setTheme);
   const setFontSize = useReaderStore((s) => s.setFontSize);
   const setLineHeight = useReaderStore((s) => s.setLineHeight);
@@ -291,8 +303,16 @@ export default function ReaderScreen() {
   const setAzureConfig = useReaderStore((s) => s.setAzureConfig);
   const setTtsSleepFinishSentence = useReaderStore((s) => s.setTtsSleepFinishSentence);
   const setTtsSleepCustomMinutes = useReaderStore((s) => s.setTtsSleepCustomMinutes);
+  const setReaderBrightness = useReaderStore((s) => s.setReaderBrightness);
+  const setReaderBrightnessFollowSystem = useReaderStore((s) => s.setReaderBrightnessFollowSystem);
+  const setReaderFont = useReaderStore((s) => s.setReaderFont);
+  const setVolumeKeyPageTurn = useReaderStore((s) => s.setVolumeKeyPageTurn);
 
   const theme = READER_THEMES[themeId];
+  const resolvedFontFamily = useMemo(
+    () => resolveReaderFontFamily(readerFont, Platform.OS),
+    [readerFont]
+  );
 
   const [book, setBook] = useState<Book | null>(null);
   const [chapters, setChapters] = useState<Chapter[]>([]);
@@ -317,6 +337,7 @@ export default function ReaderScreen() {
   const [searchingSources, setSearchingSources] = useState(false);
   const [switchingSourceId, setSwitchingSourceId] = useState<string | null>(null);
   const [cacheProgress, setCacheProgress] = useState<BookCacheProgress | null>(null);
+  const [bookCacheSizeBytes, setBookCacheSizeBytes] = useState(0);
   const [ttsStatus, setTtsStatus] = useState<TtsStatus>('idle');
   const [activeTtsSegment, setActiveTtsSegment] = useState<ChapterTtsSegment | null>(null);
   const [ttsNotice, setTtsNotice] = useState<string | null>(null);
@@ -770,11 +791,16 @@ export default function ReaderScreen() {
     const bookId = book?.id;
     if (!bookId) return;
     setCacheProgress(getBookCacheTask(bookId));
+    void getBooksChapterCacheSizeBytes([bookId]).then(setBookCacheSizeBytes);
     return subscribeBookCache(bookId, {
       onProgress: (progress) => {
         setCacheProgress(progress);
+        if (progress.status === 'done' || progress.status === 'cancelled') {
+          void getBooksChapterCacheSizeBytes([bookId]).then(setBookCacheSizeBytes);
+        }
       },
       onChapterCached: (ev) => {
+        void getBooksChapterCacheSizeBytes([bookId]).then(setBookCacheSizeBytes);
         setChapters((prev) => {
           const target = prev[ev.chapterIndex];
           if (bookRef.current?.sourceId !== ev.sourceId || !target ||
@@ -801,28 +827,50 @@ export default function ReaderScreen() {
       if (targetBook.origin !== 'online') {
         return readChapterContent(targetBook.id, ch.chapterIndex, ch.localPath);
       }
-      return ensureChapterCached(targetBook.id, ch, activeSourceRecord, { retryOnce });
+      return ensureChapterCached(targetBook.id, ch, activeSourceRecord, {
+        retryOnce,
+        // Keep comic episodes marked cached only when panel images are actually downloaded offline
+        skipPersistForComic: targetBook.bookType === 'comic',
+      });
     },
     [activeSourceRecord]
   );
 
   const handleStartCache = useCallback(
-    (mode: BookCacheMode) => {
+    (mode: BookCacheMode, selectedIndexes?: number[]) => {
       if (!book || book.origin !== 'online') return;
       if (!activeSourceRecord) {
         Alert.alert('无法缓存', '当前书籍对应的书源配置不存在或已被删除，请先换源。');
         return;
       }
       const list = chaptersRef.current;
+      const isComic = book.bookType === 'comic';
+      const unit = isComic ? '话' : '章';
       const uncachedInScope =
-        mode === 'ahead50'
-          ? list
-              .slice(chapterIndex, Math.min(list.length, chapterIndex + 51))
-              .filter((c) => !c.isCached && c.url).length
-          : list.filter((c) => !c.isCached && c.url).length;
+        mode === 'selected'
+          ? (selectedIndexes ?? []).filter((idx) => {
+              const c = list[idx];
+              return Boolean(c && !c.isCached && c.url);
+            }).length
+          : mode === 'ahead10'
+            ? list
+                .slice(chapterIndex, Math.min(list.length, chapterIndex + 11))
+                .filter((c) => !c.isCached && c.url).length
+            : mode === 'ahead50'
+              ? list
+                  .slice(chapterIndex, Math.min(list.length, chapterIndex + 51))
+                  .filter((c) => !c.isCached && c.url).length
+              : list.filter((c) => !c.isCached && c.url).length;
 
       if (uncachedInScope === 0) {
-        Alert.alert('已全部缓存', mode === 'ahead50' ? '后续 50 章均已缓存到本地。' : '全书所有章节均已缓存到本地。');
+        Alert.alert(
+          '已全部缓存',
+          mode === 'ahead10'
+            ? '后续 10 话均已离线缓存到本地。'
+            : mode === 'ahead50'
+              ? '后续 50 章均已缓存到本地。'
+              : `全书所有${unit}均已缓存到本地。`
+        );
         return;
       }
 
@@ -833,15 +881,19 @@ export default function ReaderScreen() {
           sourceRecord: activeSourceRecord,
           startIndex: chapterIndex,
           mode,
-          concurrency: 4,
+          selectedIndexes,
+          isComic,
+          concurrency: isComic ? 2 : 4,
         });
         setCacheProgress(progress);
       };
 
-      if (mode === 'all' && uncachedInScope >= 300) {
+      if (mode === 'all' && ((isComic && uncachedInScope >= 30) || (!isComic && uncachedInScope >= 300))) {
         Alert.alert(
-          '缓存全文确认',
-          `剩余 ${uncachedInScope} 章尚未缓存，将按 4 线程在后台依次缓存（优先从当前章往后缓），期间可随时关闭菜单继续阅读或停止。`,
+          isComic ? '漫画整本离线确认' : '缓存全文确认',
+          isComic
+            ? `剩余 ${uncachedInScope} 话尚未离线，下载高清漫图会占用较多存储空间与流量，确定开始后台缓存吗？`
+            : `剩余 ${uncachedInScope} 章尚未缓存，将按 4 线程在后台依次缓存（优先从当前章往后缓），期间可随时关闭菜单继续阅读或停止。`,
           [
             { text: '取消', style: 'cancel' },
             { text: '开始缓存', onPress: startNow },
@@ -884,6 +936,7 @@ export default function ReaderScreen() {
               chaptersRef.current = cleared;
               setChapters(cleared);
               setCacheProgress(null);
+              setBookCacheSizeBytes(0);
             });
           },
         },
@@ -1251,7 +1304,7 @@ export default function ReaderScreen() {
 
   const usableWidth = Math.max(160, stageSize.width - horizontalPadding * 2);
   const linePx = Math.round(fontSize * lineHeight);
-  const layoutSig = `${usableWidth}:${fontSize}:${linePx}`;
+  const layoutSig = `${usableWidth}:${fontSize}:${linePx}:${readerFont}`;
 
   const curMeasureKey = currentChapter ? `${currentChapter.id}:${layoutSig}` : '';
   const prevMeasureKey = prevChapter ? `${prevChapter.id}:${layoutSig}` : '';
@@ -1523,6 +1576,72 @@ export default function ReaderScreen() {
     if (!isEasyNowPlayingAvailable) return;
     setEasyNowPlayingKeepAlive(ttsStatus === 'playing');
   }, [ttsStatus]);
+
+  // Enable hardware volume-key page turning only during active novel reading when TTS is idle
+  // and menus are closed (automatically yields volume keys back to iOS during TTS playback).
+  useEffect(() => {
+    if (!isEasyNowPlayingAvailable) return;
+    const shouldIntercept =
+      volumeKeyPageTurn && !isComicBook && ttsStatus === 'idle' && !hudOpen && !sleepTimerSheetVisible;
+    setEasyVolumeKeyTurnEnabled(shouldIntercept);
+    return () => {
+      setEasyVolumeKeyTurnEnabled(false);
+    };
+  }, [volumeKeyPageTurn, isComicBook, ttsStatus, hudOpen, sleepTimerSheetVisible]);
+
+  // Silently record foreground reading & background/foreground TTS listening duration to SQLite
+  useEffect(() => {
+    if (!book?.id) return;
+    let lastTickAt = Date.now();
+    let appActive = AppState.currentState === 'active';
+    let pendingReadSec = 0;
+    let pendingTtsSec = 0;
+
+    const sampleDelta = () => {
+      const now = Date.now();
+      const elapsedSec = Math.max(0, Math.min(90, Math.round((now - lastTickAt) / 1000)));
+      lastTickAt = now;
+      if (elapsedSec <= 0) return;
+      if (ttsStatusRef.current === 'playing') {
+        pendingTtsSec += elapsedSec;
+      } else if (appActive) {
+        pendingReadSec += elapsedSec;
+      }
+    };
+
+    const flush = () => {
+      sampleDelta();
+      const curBook = bookRef.current;
+      if (!curBook || (pendingReadSec <= 0 && pendingTtsSec <= 0)) return;
+      const r = pendingReadSec;
+      const t = pendingTtsSec;
+      pendingReadSec = 0;
+      pendingTtsSec = 0;
+      void recordReadingStatsDelta({
+        dateKey: toLocalDateKey(),
+        bookId: curBook.id,
+        bookTitle: curBook.title,
+        bookType: curBook.bookType,
+        readSeconds: r,
+        ttsSeconds: t,
+      });
+    };
+
+    const timer = setInterval(flush, 15_000);
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      sampleDelta();
+      appActive = nextState === 'active';
+      if (nextState !== 'active') {
+        flush();
+      }
+    });
+
+    return () => {
+      clearInterval(timer);
+      appSub.remove();
+      flush();
+    };
+  }, [book?.id]);
 
   // 1-second sleep timer tick & accurate expiration check (works even while screen is locked)
   useEffect(() => {
@@ -2618,6 +2737,22 @@ export default function ReaderScreen() {
           destroyAzurePlayer();
           void speakSegmentAt(ttsSegmentIndexRef.current, ttsRateRef.current, true);
         }
+        return;
+      }
+      if (ev.type === 'volumeDown') {
+        if (pageTurnModeRef.current === 'scroll') {
+          goToChapter(chapterIndexRef.current + 1, false);
+        } else {
+          handleNextPage(1);
+        }
+        return;
+      }
+      if (ev.type === 'volumeUp') {
+        if (pageTurnModeRef.current === 'scroll') {
+          goToChapter(chapterIndexRef.current - 1, true);
+        } else {
+          handlePrevPage(1);
+        }
       }
     });
     return () => {
@@ -2627,6 +2762,8 @@ export default function ReaderScreen() {
     handlePauseTts,
     handleResumeTts,
     handleToggleTtsPlayPause,
+    handleNextPage,
+    handlePrevPage,
     speakSegmentAt,
     goToChapter,
     clearTtsWatchdog,
@@ -2744,6 +2881,7 @@ export default function ReaderScreen() {
               width: usableWidth,
               fontSize,
               lineHeight: linePx,
+              fontFamily: resolvedFontFamily,
               textAlign: 'justify',
             }}
             onTextLayout={(e) =>
@@ -2759,6 +2897,7 @@ export default function ReaderScreen() {
               width: usableWidth,
               fontSize,
               lineHeight: linePx,
+              fontFamily: resolvedFontFamily,
               textAlign: 'justify',
             }}
             onTextLayout={(e) =>
@@ -2774,6 +2913,7 @@ export default function ReaderScreen() {
               width: usableWidth,
               fontSize,
               lineHeight: linePx,
+              fontFamily: resolvedFontFamily,
               textAlign: 'justify',
             }}
             onTextLayout={(e) =>
@@ -2879,6 +3019,7 @@ export default function ReaderScreen() {
             fontSize={fontSize}
             lineHeight={lineHeight}
             horizontalPadding={horizontalPadding}
+            fontFamily={resolvedFontFamily}
             width={stageSize.width}
             height={stageSize.height}
             chapterTitle={currentChapter?.title ?? book.title}
@@ -2945,6 +3086,10 @@ export default function ReaderScreen() {
         pageTurnMode={pageTurnMode}
         comicOrientation={comicOrientation}
         comicReadMode={comicReadMode}
+        readerBrightness={readerBrightness}
+        readerBrightnessFollowSystem={readerBrightnessFollowSystem}
+        readerFont={readerFont}
+        volumeKeyPageTurn={volumeKeyPageTurn}
         ttsStatus={ttsStatus}
         ttsRate={ttsRate}
         ttsEngine={ttsEngine}
@@ -2958,6 +3103,7 @@ export default function ReaderScreen() {
         sleepTimerLabel={sleepTimerLabel}
         sleepTimerWaitingSentence={sleepTimerWaitingSentence}
         cacheProgress={cacheProgress}
+        bookCacheSizeBytes={bookCacheSizeBytes}
         sourceCandidates={sourceCandidates}
         searchingSources={searchingSources}
         switchingSourceId={switchingSourceId}
@@ -2986,6 +3132,10 @@ export default function ReaderScreen() {
         onSelectPageTurnMode={setPageTurnMode}
         onSelectComicOrientation={setComicOrientation}
         onSelectComicReadMode={setComicReadMode}
+        onChangeBrightness={setReaderBrightness}
+        onToggleBrightnessFollowSystem={setReaderBrightnessFollowSystem}
+        onSelectReaderFont={setReaderFont}
+        onToggleVolumeKeyPageTurn={setVolumeKeyPageTurn}
         onToggleTtsPlayPause={handleToggleTtsPlayPause}
         onStopTts={stopTts}
         onChangeTtsRate={handleChangeTtsRate}
@@ -3021,6 +3171,20 @@ export default function ReaderScreen() {
           onToggleFinishSentence={setTtsSleepFinishSentence}
         />
       )}
+
+      {/* Soft in-app brightness dimming veil (non-blocking, works below iOS min brightness at night) */}
+      {!readerBrightnessFollowSystem && readerBrightness < 0.99 && (
+        <View
+          pointerEvents="none"
+          style={[
+            StyleSheet.absoluteFill,
+            styles.brightnessVeil,
+            {
+              opacity: Math.max(0, Math.min(0.72, (1 - readerBrightness) * 0.78)),
+            },
+          ]}
+        />
+      )}
     </View>
   );
 }
@@ -3053,5 +3217,9 @@ const styles = StyleSheet.create({
     left: -9999,
     top: 0,
     opacity: 0,
+  },
+  brightnessVeil: {
+    backgroundColor: '#000000',
+    zIndex: 80,
   },
 });

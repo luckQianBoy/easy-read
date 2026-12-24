@@ -6,10 +6,13 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 
+import { ReaderBrightnessSlider } from '@/components/reader/ReaderBrightnessSlider';
 import { TtsSpeedSlider } from '@/components/reader/TtsSpeedSlider';
 import {
   PAGE_TURN_MODES,
@@ -29,9 +32,12 @@ import type {
   ComicOrientation,
   ComicReadMode,
   PageTurnMode,
+  ReaderFontId,
   ReaderThemeId,
   TtsEngineId,
 } from '@/types/models';
+import { filterTocChapters } from '@/utils/readerChrome';
+import { READER_FONT_OPTIONS } from '@/utils/readerFonts';
 
 const TOC_ITEM_HEIGHT = 40;
 
@@ -67,6 +73,10 @@ export interface ReaderHudProps {
   pageTurnMode: PageTurnMode;
   comicOrientation: ComicOrientation;
   comicReadMode: ComicReadMode;
+  readerBrightness: number;
+  readerBrightnessFollowSystem: boolean;
+  readerFont: ReaderFontId;
+  volumeKeyPageTurn: boolean;
   ttsStatus: TtsStatus;
   ttsRate: number;
   ttsEngine: TtsEngineId;
@@ -80,6 +90,7 @@ export interface ReaderHudProps {
   sleepTimerLabel: string;
   sleepTimerWaitingSentence: boolean;
   cacheProgress: BookCacheProgress | null;
+  bookCacheSizeBytes: number;
   sourceCandidates: SearchBookCandidate[];
   searchingSources: boolean;
   switchingSourceId: string | null;
@@ -96,6 +107,10 @@ export interface ReaderHudProps {
   onSelectPageTurnMode: (mode: PageTurnMode) => void;
   onSelectComicOrientation: (orientation: ComicOrientation) => void;
   onSelectComicReadMode: (mode: ComicReadMode) => void;
+  onChangeBrightness: (nextBrightness: number) => void;
+  onToggleBrightnessFollowSystem: (follow: boolean) => void;
+  onSelectReaderFont: (font: ReaderFontId) => void;
+  onToggleVolumeKeyPageTurn: (enabled: boolean) => void;
   onToggleTtsPlayPause: () => void;
   onStopTts: () => void;
   onChangeTtsRate: (nextRate: number) => void;
@@ -105,7 +120,7 @@ export interface ReaderHudProps {
   onSelectAzureVoice: (voiceId: string) => void;
   onOpenTtsSettings: () => void;
   onOpenSleepTimer: () => void;
-  onStartCache: (mode: BookCacheMode) => void;
+  onStartCache: (mode: BookCacheMode, selectedIndexes?: number[]) => void;
   onCancelCache: () => void;
   onClearBookCache: () => void;
   onOpenSourceSwitcher: () => void;
@@ -139,6 +154,10 @@ export function ReaderHud(props: ReaderHudProps) {
     pageTurnMode,
     comicOrientation,
     comicReadMode,
+    readerBrightness,
+    readerBrightnessFollowSystem,
+    readerFont,
+    volumeKeyPageTurn,
     ttsStatus,
     ttsRate,
     ttsEngine,
@@ -152,6 +171,7 @@ export function ReaderHud(props: ReaderHudProps) {
     sleepTimerLabel,
     sleepTimerWaitingSentence,
     cacheProgress,
+    bookCacheSizeBytes,
     sourceCandidates,
     searchingSources,
     switchingSourceId,
@@ -168,6 +188,10 @@ export function ReaderHud(props: ReaderHudProps) {
     onSelectPageTurnMode,
     onSelectComicOrientation,
     onSelectComicReadMode,
+    onChangeBrightness,
+    onToggleBrightnessFollowSystem,
+    onSelectReaderFont,
+    onToggleVolumeKeyPageTurn,
     onToggleTtsPlayPause,
     onStopTts,
     onChangeTtsRate,
@@ -186,6 +210,9 @@ export function ReaderHud(props: ReaderHudProps) {
   } = props;
 
   const [tocReversed, setTocReversed] = useState(false);
+  const [tocQuery, setTocQuery] = useState('');
+  const [selectedComicCacheIds, setSelectedComicCacheIds] = useState<Record<number, boolean>>({});
+  const tocListRef = useRef<ComponentRef<typeof FlatList<Chapter>>>(null);
   const sourceListRef = useRef<ComponentRef<typeof FlatList<SearchBookCandidate>>>(null);
 
   const currentSourceIndex = useMemo(
@@ -206,13 +233,26 @@ export function ReaderHud(props: ReaderHudProps) {
   }, [visible, activePanel, currentSourceIndex]);
 
   const orderedChapters = useMemo(
-    () => (tocReversed ? [...chapters].reverse() : chapters),
-    [chapters, tocReversed]
+    () => filterTocChapters(chapters, tocQuery, tocReversed),
+    [chapters, tocQuery, tocReversed]
   );
 
   const cachedChapterCount = useMemo(
     () => chapters.reduce((acc, c) => acc + (c.isCached ? 1 : 0), 0),
     [chapters]
+  );
+  const cachedComicImagesCount = useMemo(
+    () => (isComicBook ? chapters.reduce((acc, c) => acc + (c.isCached ? c.wordCount : 0), 0) : 0),
+    [isComicBook, chapters]
+  );
+  const selectedComicIndexes = useMemo(
+    () =>
+      isComicBook
+        ? chapters
+            .filter((c) => !c.isCached && Boolean(selectedComicCacheIds[c.chapterIndex]))
+            .map((c) => c.chapterIndex)
+        : [],
+    [isComicBook, chapters, selectedComicCacheIds]
   );
   const allChaptersCached = chapters.length > 0 && cachedChapterCount >= chapters.length;
   const isCaching = cacheProgress?.status === 'running';
@@ -284,13 +324,40 @@ export function ReaderHud(props: ReaderHudProps) {
     return null;
   }
 
-  const currentListPosition = tocReversed
-    ? Math.max(0, chapters.length - 1 - currentChapterIndex)
-    : currentChapterIndex;
-  const tocInitialIndex = Math.max(
-    0,
-    Math.min(Math.max(0, orderedChapters.length - 1), currentListPosition - 2)
+  const currentListPosition = orderedChapters.findIndex(
+    (c) => c.chapterIndex === currentChapterIndex
   );
+  const tocInitialIndex =
+    currentListPosition >= 0
+      ? Math.max(0, Math.min(Math.max(0, orderedChapters.length - 1), currentListPosition - 2))
+      : 0;
+
+  const formatCacheBytes = (bytes: number): string => {
+    if (bytes <= 0) return '0 MB';
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const renderHighlightedTitle = (title: string, active: boolean) => {
+    const q = tocQuery.trim();
+    if (!q) return title;
+    const idx = title.toLowerCase().indexOf(q.toLowerCase());
+    if (idx < 0) return title;
+    return (
+      <>
+        {title.slice(0, idx)}
+        <Text
+          style={{
+            color: active ? theme.accent : theme.accent,
+            backgroundColor: 'rgba(0,122,255,0.18)',
+            fontWeight: '700',
+          }}>
+          {title.slice(idx, idx + q.length)}
+        </Text>
+        {title.slice(idx + q.length)}
+      </>
+    );
+  };
 
   const progressRatio =
     chapters.length <= 1 ? 1 : (currentChapterIndex + 1) / chapters.length;
@@ -412,72 +479,148 @@ export function ReaderHud(props: ReaderHudProps) {
             borderTopColor: theme.border,
           },
         ]}>
-        {/* Expandable Panel: TOC */}
+        {/* Expandable Panel: TOC with Quick Search & Jump */}
         {activePanel === 'toc' && (
           <View style={[styles.panelBox, { borderBottomColor: theme.border }]}>
             <View style={styles.tocHeaderRow}>
               <Text style={[styles.panelTitle, { color: theme.subText, marginBottom: 0 }]}>
-                目录（第 {currentChapterIndex + 1} / {chapters.length} 章
-                {isOnlineBook ? ` · 已缓存 ${cachedChapterCount}` : ''}）
+                目录（第 {currentChapterIndex + 1} / {chapters.length} {isComicBook ? '话' : '章'}
+                {isOnlineBook ? ` · ${isComicBook ? '已离线' : '已缓存'} ${cachedChapterCount}` : ''}）
               </Text>
-              <Pressable
-                onPress={() => setTocReversed((r) => !r)}
-                style={styles.tocSortBtn}>
-                <Ionicons name="swap-vertical-outline" size={14} color={theme.accent} />
-                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                  {tocReversed ? '倒序' : '正序'}
-                </Text>
-              </Pressable>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                <Pressable
+                  onPress={() => {
+                    if (tocQuery) setTocQuery('');
+                    const targetPos = tocReversed
+                      ? Math.max(0, chapters.length - 1 - currentChapterIndex)
+                      : currentChapterIndex;
+                    setTimeout(() => {
+                      tocListRef.current?.scrollToIndex({
+                        index: Math.max(0, Math.min(chapters.length - 1, targetPos)),
+                        animated: true,
+                        viewPosition: 0.3,
+                      });
+                    }, 30);
+                  }}
+                  hitSlop={6}
+                  style={styles.tocSortBtn}>
+                  <Ionicons name="locate-outline" size={14} color={theme.accent} />
+                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>定位</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setTocReversed((r) => !r)}
+                  hitSlop={6}
+                  style={styles.tocSortBtn}>
+                  <Ionicons name="swap-vertical-outline" size={14} color={theme.accent} />
+                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
+                    {tocReversed ? '倒序' : '正序'}
+                  </Text>
+                </Pressable>
+              </View>
             </View>
-            <FlatList
-              key={tocReversed ? 'desc' : 'asc'}
-              data={orderedChapters}
-              keyExtractor={(item) => item.id}
-              style={styles.tocList}
-              getItemLayout={(_, index) => ({
-                length: TOC_ITEM_HEIGHT,
-                offset: TOC_ITEM_HEIGHT * index,
-                index,
-              })}
-              initialScrollIndex={orderedChapters.length > 0 ? tocInitialIndex : undefined}
-              initialNumToRender={20}
-              maxToRenderPerBatch={30}
-              windowSize={7}
-              renderItem={({ item }) => {
-                const active = item.chapterIndex === currentChapterIndex;
-                return (
-                  <Pressable
-                    onPress={() => onSelectChapter(item.chapterIndex)}
-                    style={[
-                      styles.tocItem,
-                      active && { backgroundColor: 'rgba(0,122,255,0.12)' },
-                    ]}>
-                    <Text
+
+            {/* Quick Chapter Number / Keyword Search Box */}
+            <View
+              style={[
+                styles.tocSearchBox,
+                {
+                  backgroundColor: theme.isDark ? 'rgba(255,255,255,0.06)' : theme.background,
+                  borderColor: theme.border,
+                },
+              ]}>
+              <Ionicons name="search-outline" size={14} color={theme.subText} />
+              <TextInput
+                value={tocQuery}
+                onChangeText={setTocQuery}
+                placeholder={`搜${isComicBook ? '话数' : '章号'}或关键词，如 ${Math.min(chapters.length, currentChapterIndex + 1)}`}
+                placeholderTextColor={theme.subText}
+                returnKeyType="search"
+                autoCorrect={false}
+                style={[styles.tocSearchInput, { color: theme.text }]}
+              />
+              {tocQuery.length > 0 && (
+                <Pressable onPress={() => setTocQuery('')} hitSlop={8}>
+                  <Ionicons name="close-circle" size={16} color={theme.subText} />
+                </Pressable>
+              )}
+            </View>
+
+            {orderedChapters.length === 0 ? (
+              <View style={styles.tocEmptyBox}>
+                <Text style={{ color: theme.subText, fontSize: 12 }}>
+                  未找到包含「{tocQuery.trim()}」的{isComicBook ? '话数' : '章节'}
+                </Text>
+              </View>
+            ) : (
+              <FlatList
+                ref={tocListRef}
+                key={`${tocReversed ? 'desc' : 'asc'}:${tocQuery.trim() ? 'filtered' : 'all'}`}
+                data={orderedChapters}
+                keyExtractor={(item) => item.id}
+                style={styles.tocList}
+                keyboardShouldPersistTaps="handled"
+                getItemLayout={(_, index) => ({
+                  length: TOC_ITEM_HEIGHT,
+                  offset: TOC_ITEM_HEIGHT * index,
+                  index,
+                })}
+                initialScrollIndex={
+                  !tocQuery.trim() && orderedChapters.length > 0 ? tocInitialIndex : undefined
+                }
+                onScrollToIndexFailed={() => undefined}
+                initialNumToRender={20}
+                maxToRenderPerBatch={30}
+                windowSize={7}
+                renderItem={({ item }) => {
+                  const active = item.chapterIndex === currentChapterIndex;
+                  return (
+                    <Pressable
+                      onPress={() => {
+                        setTocQuery('');
+                        onSelectChapter(item.chapterIndex);
+                      }}
                       style={[
-                        styles.tocItemText,
-                        { color: active ? theme.accent : theme.text },
-                        active && { fontWeight: '700' },
-                      ]}
-                      numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    {active ? (
-                      <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
-                        当前
+                        styles.tocItem,
+                        active && { backgroundColor: 'rgba(0,122,255,0.12)' },
+                      ]}>
+                      <Text
+                        style={[
+                          styles.tocItemText,
+                          { color: active ? theme.accent : theme.text },
+                          active && { fontWeight: '700' },
+                        ]}
+                        numberOfLines={1}>
+                        {renderHighlightedTitle(item.title, active)}
                       </Text>
-                    ) : isOnlineBook && item.isCached ? (
-                      <Text style={{ color: theme.subText, fontSize: 10 }}>已缓存</Text>
-                    ) : null}
-                  </Pressable>
-                );
-              }}
-            />
+                      {active ? (
+                        <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
+                          当前
+                        </Text>
+                      ) : isOnlineBook && item.isCached ? (
+                        <Text style={{ color: '#28A745', fontSize: 10, fontWeight: '600' }}>
+                          {isComicBook ? '已离线' : '已缓存'}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                }}
+              />
+            )}
           </View>
         )}
 
-        {/* Expandable Panel: Style & Page Turn Mode (Novel vs Comic) */}
+        {/* Expandable Panel: Style, Brightness, Font, Volume-Key & Page Turn Mode */}
         {activePanel === 'style' && (
-          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 14 }]}>
+          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 12 }]}>
+            {/* In-App Soft Brightness Slider (shared by Novel & Comic) */}
+            <ReaderBrightnessSlider
+              brightness={readerBrightness}
+              followSystem={readerBrightnessFollowSystem}
+              theme={theme}
+              onChangeBrightness={onChangeBrightness}
+              onToggleFollowSystem={onToggleBrightnessFollowSystem}
+            />
+
             {isComicBook ? (
               <>
                 {/* Screen Orientation: Portrait vs Landscape */}
@@ -593,6 +736,52 @@ export function ReaderHud(props: ReaderHudProps) {
                       <Text style={{ color: theme.text, fontWeight: '600' }}>松</Text>
                     </Pressable>
                   </View>
+                </View>
+
+                {/* Font Family Selector */}
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.controlLabel, { color: theme.subText }]}>字体</Text>
+                  <View style={styles.pillRow}>
+                    {READER_FONT_OPTIONS.map((opt) => {
+                      const active = readerFont === opt.id;
+                      return (
+                        <Pressable
+                          key={opt.id}
+                          onPress={() => onSelectReaderFont(opt.id)}
+                          style={[
+                            styles.modeBtn,
+                            {
+                              borderColor: active ? theme.accent : theme.border,
+                              backgroundColor: active ? theme.accent : 'transparent',
+                            },
+                          ]}>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              fontWeight: '600',
+                              color: active ? '#FFFFFF' : theme.text,
+                            }}>
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {/* Volume Key Page Turn Switch */}
+                <View style={styles.controlRow}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={[styles.controlLabel, { color: theme.text }]}>音量键翻页</Text>
+                    <Text style={{ color: theme.subText, fontSize: 11, marginTop: 1 }}>
+                      单手按音量 +/− 上下翻页（听书时自动恢复为调节音量）
+                    </Text>
+                  </View>
+                  <Switch
+                    value={volumeKeyPageTurn}
+                    onValueChange={onToggleVolumeKeyPageTurn}
+                    trackColor={{ false: theme.border, true: '#34C759' }}
+                  />
                 </View>
 
                 {/* 5 Page Turn Modes */}
@@ -753,24 +942,28 @@ export function ReaderHud(props: ReaderHudProps) {
           </View>
         )}
 
-        {/* Expandable Panel: Chapter Offline Cache */}
+        {/* Expandable Panel: Chapter / Comic Episode Offline Cache */}
         {activePanel === 'cache' && isOnlineBook && (
-          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 12 }]}>
+          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 11 }]}>
             <View style={styles.tocHeaderRow}>
               <View style={{ flex: 1 }}>
                 <Text style={{ color: theme.text, fontSize: 13, fontWeight: '600' }}>
-                  离线缓存 · 已缓存 {cachedChapterCount} / {chapters.length} 章
+                  {isComicBook
+                    ? `漫画离线缓存 · 已离线 ${cachedChapterCount} / ${chapters.length} 话`
+                    : `离线缓存 · 已缓存 ${cachedChapterCount} / ${chapters.length} 章`}
                 </Text>
-                <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }}>
+                <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }} numberOfLines={2}>
                   {isCaching && cacheProgress
-                    ? `正在后台缓存 ${cacheProgress.completed} / ${cacheProgress.total} 章${
-                        cacheProgress.failed > 0 ? `（失败 ${cacheProgress.failed} 章）` : ''
-                      } · 可关闭菜单继续阅读`
-                    : allChaptersCached
-                      ? '全书章节均已缓存到本地，弱网或离线均可流畅阅读'
-                      : cacheProgress?.status === 'done' && cacheProgress.failed > 0
-                        ? `本次缓存完成，成功 ${cacheProgress.succeeded} 章，失败 ${cacheProgress.failed} 章（可重新点缓存补全）`
-                        : '阅读时已自动预缓存后 5 章，也可手动缓存更多章节'}
+                    ? `正在后台缓存 ${cacheProgress.completed} / ${cacheProgress.total} ${isComicBook ? '话' : '章'}${
+                        cacheProgress.detailText ? `（${cacheProgress.detailText}）` : ''
+                      }${cacheProgress.failed > 0 ? ` · 失败 ${cacheProgress.failed}` : ''}`
+                    : isComicBook
+                      ? `已存 ${cachedComicImagesCount} 张高清漫图 · 约 ${formatCacheBytes(bookCacheSizeBytes)}（含加密图反混淆直出）`
+                      : allChaptersCached
+                        ? '全书章节均已缓存到本地，弱网或离线均可流畅阅读'
+                        : cacheProgress?.status === 'done' && cacheProgress.failed > 0
+                          ? `本次缓存完成，成功 ${cacheProgress.succeeded} 章，失败 ${cacheProgress.failed} 章（可重新点缓存补全）`
+                          : '阅读时已自动预缓存后 5 章，也可手动缓存更多章节'}
                 </Text>
               </View>
               {isCaching && <ActivityIndicator size="small" color={theme.accent} />}
@@ -788,6 +981,75 @@ export function ReaderHud(props: ReaderHudProps) {
               />
             </View>
 
+            {/* Comic Episode Multi-Select Picker */}
+            {isComicBook && !isCaching && !allChaptersCached && (
+              <FlatList
+                data={chapters}
+                keyExtractor={(item) => item.id}
+                style={styles.comicCacheList}
+                initialScrollIndex={Math.max(0, Math.min(chapters.length - 1, currentChapterIndex))}
+                getItemLayout={(_, index) => ({
+                  length: 38,
+                  offset: 38 * index,
+                  index,
+                })}
+                onScrollToIndexFailed={() => undefined}
+                renderItem={({ item }) => {
+                  const checked = Boolean(selectedComicCacheIds[item.chapterIndex]);
+                  const isCurrent = item.chapterIndex === currentChapterIndex;
+                  return (
+                    <Pressable
+                      disabled={item.isCached}
+                      onPress={() =>
+                        setSelectedComicCacheIds((prev) => ({
+                          ...prev,
+                          [item.chapterIndex]: !prev[item.chapterIndex],
+                        }))
+                      }
+                      style={[
+                        styles.comicCacheRow,
+                        {
+                          borderColor: checked ? theme.accent : theme.border,
+                          backgroundColor: item.isCached
+                            ? 'rgba(52,199,89,0.10)'
+                            : checked
+                              ? 'rgba(0,122,255,0.12)'
+                              : 'transparent',
+                        },
+                      ]}>
+                      <Text
+                        style={{
+                          flex: 1,
+                          fontSize: 12,
+                          color: item.isCached ? theme.subText : theme.text,
+                          fontWeight: isCurrent ? '700' : '500',
+                        }}
+                        numberOfLines={1}>
+                        {item.title}
+                        {isCurrent ? '（当前）' : ''}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: '600',
+                          color: item.isCached
+                            ? '#28A745'
+                            : checked
+                              ? theme.accent
+                              : theme.subText,
+                        }}>
+                        {item.isCached
+                          ? `✓ 已离线${item.wordCount > 0 ? ` · ${item.wordCount}图` : ''}`
+                          : checked
+                            ? '✓ 已选'
+                            : '勾选'}
+                      </Text>
+                    </Pressable>
+                  );
+                }}
+              />
+            )}
+
             <View style={styles.cacheBtnRow}>
               {isCaching ? (
                 <Pressable
@@ -797,6 +1059,55 @@ export function ReaderHud(props: ReaderHudProps) {
                     停止缓存
                   </Text>
                 </Pressable>
+              ) : isComicBook ? (
+                <>
+                  {selectedComicIndexes.length > 0 ? (
+                    <Pressable
+                      onPress={() => {
+                        onStartCache('selected', selectedComicIndexes);
+                        setSelectedComicCacheIds({});
+                      }}
+                      style={[styles.cacheActionBtn, { backgroundColor: theme.accent }]}>
+                      <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '600' }}>
+                        缓存已选（{selectedComicIndexes.length} 话）
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      onPress={() => onStartCache('ahead10')}
+                      disabled={allChaptersCached}
+                      style={[
+                        styles.cacheActionBtn,
+                        {
+                          borderColor: theme.border,
+                          borderWidth: 1,
+                          opacity: allChaptersCached ? 0.45 : 1,
+                        },
+                      ]}>
+                      <Text style={{ color: theme.text, fontSize: 12, fontWeight: '600' }}>
+                        缓存后 10 话
+                      </Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={() => onStartCache('all')}
+                    disabled={allChaptersCached}
+                    style={[
+                      styles.cacheActionBtn,
+                      {
+                        backgroundColor: allChaptersCached ? theme.border : theme.accent,
+                      },
+                    ]}>
+                    <Text
+                      style={{
+                        color: allChaptersCached ? theme.subText : '#FFFFFF',
+                        fontSize: 12,
+                        fontWeight: '600',
+                      }}>
+                      {allChaptersCached ? '✓ 全本已离线' : '缓存全部话数'}
+                    </Text>
+                  </Pressable>
+                </>
               ) : (
                 <>
                   <Pressable
@@ -842,7 +1153,8 @@ export function ReaderHud(props: ReaderHudProps) {
                 style={[styles.cacheClearBtn, { borderColor: theme.border }]}>
                 <Ionicons name="trash-outline" size={14} color="#FF3B30" />
                 <Text style={{ color: '#FF3B30', fontSize: 12, fontWeight: '600' }}>
-                  清空本书缓存（{cachedChapterCount} 章）
+                  清空本书缓存（{cachedChapterCount} {isComicBook ? '话' : '章'}
+                  {bookCacheSizeBytes > 0 ? ` · ${formatCacheBytes(bookCacheSizeBytes)}` : ''}）
                 </Text>
               </Pressable>
             )}
@@ -1302,7 +1614,41 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   tocSortBtn: { flexDirection: 'row', alignItems: 'center', gap: 3, paddingVertical: 2 },
-  tocList: { height: 240 },
+  tocSearchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    height: 34,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    marginBottom: 8,
+  },
+  tocSearchInput: {
+    flex: 1,
+    fontSize: 12,
+    paddingVertical: 0,
+  },
+  tocEmptyBox: {
+    height: 110,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tocList: { height: 220 },
+  comicCacheList: {
+    maxHeight: 168,
+  },
+  comicCacheRow: {
+    height: 34,
+    marginBottom: 4,
+    paddingHorizontal: 10,
+    borderRadius: 9,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
   tocItem: {
     height: TOC_ITEM_HEIGHT,
     paddingHorizontal: 10,

@@ -6,6 +6,7 @@ export type ComicReadMode = 'vertical' | 'horizontal';
 export type ReaderThemeId = 'light' | 'sepia' | 'green' | 'dark';
 export type ShelfLayout = 'grid' | 'list';
 export type TtsEngineId = 'system' | 'edge' | 'azure';
+export type ReaderFontId = 'system' | 'serif' | 'kai' | 'round';
 
 export interface Book {
   id: string;
@@ -107,4 +108,8 @@ export interface ReaderSettings {
   azureStyle: string;
   ttsSleepFinishSentence: boolean;
   ttsSleepCustomMinutes: number;
+  readerBrightness: number;
+  readerBrightnessFollowSystem: boolean;
+  readerFont: ReaderFontId;
+  volumeKeyPageTurn: boolean;
 }

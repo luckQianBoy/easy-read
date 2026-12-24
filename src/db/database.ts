@@ -5,12 +5,21 @@ import { SEED_BOOKS, SEED_REPLACE_RULES, SEED_SOURCES, WELCOME_GUIDE } from '@/d
 import {
   deleteBookChapterFiles,
   getBooksChapterCacheSizeBytes,
+  readChapterContent,
   saveChapterContent,
 } from '@/db/storage';
 import { mergeOnlineTocWithExistingCache } from '@/engine/chapterCachePlanner';
 import { remapReadingPosition } from '@/engine/chapterMatcher';
 import type { TocEntry } from '@/engine/legadoTypes';
 import { findAppendedChapters, remapUnreadChapters } from '@/engine/shelfUpdates';
+import {
+  buildLastNDaysChart,
+  computeStreakDays,
+  type BookStudyRankItem,
+  type ReadingStatsSummary,
+  shiftDateKey,
+  toLocalDateKey,
+} from '@/utils/readingStats';
 import type {
   Book,
   BookOrigin,
@@ -44,10 +53,23 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   azureStyle: 'narration-relaxed',
   ttsSleepFinishSentence: true,
   ttsSleepCustomMinutes: 25,
+  readerBrightness: 1.0,
+  readerBrightnessFollowSystem: true,
+  readerFont: 'system',
+  volumeKeyPageTurn: false,
 };
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let initialization: Promise<void> | null = null;
+
+interface WebReadingStatEntry {
+  dateKey: string;
+  bookId: string;
+  bookTitle: string;
+  bookType: BookType;
+  readSeconds: number;
+  ttsSeconds: number;
+}
 
 // --- Web fallback memory store (allows instant browser preview on Windows) ---
 const webState = {
@@ -56,6 +78,7 @@ const webState = {
   sources: new Map<string, BookSourceRecord>(),
   subscriptions: new Map<string, SourceSubscription>(),
   rules: new Map<string, ReplaceRule>(),
+  readingStats: new Map<string, WebReadingStatEntry>(),
   settings: { ...DEFAULT_READER_SETTINGS },
 };
 
@@ -327,6 +350,17 @@ async function initializeDatabase(): Promise<void> {
       value TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS reading_stats (
+      date_key TEXT NOT NULL,
+      book_id TEXT NOT NULL,
+      book_title TEXT NOT NULL DEFAULT '',
+      book_type TEXT NOT NULL DEFAULT 'novel',
+      read_seconds INTEGER NOT NULL DEFAULT 0,
+      tts_seconds INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (date_key, book_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_reading_stats_date ON reading_stats(date_key);
+
     CREATE TABLE IF NOT EXISTS source_subscriptions (
       id TEXT PRIMARY KEY NOT NULL,
       name TEXT NOT NULL,
@@ -395,6 +429,7 @@ async function initializeDatabase(): Promise<void> {
   } else {
     try {
       await updateExistingWelcomeGuide(db);
+      await repairMissingSeedBookFiles(db);
     } catch (error) {
       console.warn('Unable to update the built-in guide', error);
     }
@@ -478,6 +513,28 @@ async function updateExistingWelcomeGuide(db: SQLite.SQLiteDatabase): Promise<vo
     );
     if (update.changes > 0) await replaceLocalChapterRows(db, book.id, preparedChapters);
   });
+}
+
+async function repairMissingSeedBookFiles(db: SQLite.SQLiteDatabase): Promise<void> {
+  for (const bundle of SEED_BOOKS) {
+    const existingBook = await db.getFirstAsync<{ id: string }>(
+      "SELECT id FROM books WHERE id = ? AND origin = 'local';",
+      [bundle.book.id]
+    );
+    if (!existingBook) continue;
+
+    const firstChap = await db.getFirstAsync<{ local_path: string | null }>(
+      'SELECT local_path FROM chapters WHERE book_id = ? AND chapter_index = 0;',
+      [bundle.book.id]
+    );
+    const sampleContent = await readChapterContent(bundle.book.id, 0, firstChap?.local_path);
+    if (sampleContent.trim().length > 0) continue;
+
+    const preparedChapters = await prepareLocalChapters(bundle.book.id, bundle.chapters);
+    await db.withTransactionAsync(async () => {
+      await replaceLocalChapterRows(db, bundle.book.id, preparedChapters);
+    });
+  }
 }
 
 export async function insertBookWithChapters(
@@ -1498,4 +1555,145 @@ export async function saveDiscoverSourceHealthMap(
     'INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, ?);',
     ['discover_source_health', JSON.stringify(map)]
   );
+}
+
+// --- Reading & TTS Duration Statistics ---
+interface ReadingStatRow {
+  date_key: string;
+  book_id: string;
+  book_title: string;
+  book_type: string;
+  read_seconds: number;
+  tts_seconds: number;
+}
+
+export async function recordReadingStatsDelta(params: {
+  dateKey?: string;
+  bookId: string;
+  bookTitle: string;
+  bookType: BookType;
+  readSeconds?: number;
+  ttsSeconds?: number;
+}): Promise<void> {
+  const readDelta = Math.max(0, Math.round(params.readSeconds ?? 0));
+  const ttsDelta = Math.max(0, Math.round(params.ttsSeconds ?? 0));
+  if (readDelta === 0 && ttsDelta === 0) return;
+
+  const dateKey = params.dateKey || toLocalDateKey();
+  if (Platform.OS === 'web') {
+    const key = `${dateKey}::${params.bookId}`;
+    const prev = webState.readingStats.get(key);
+    webState.readingStats.set(key, {
+      dateKey,
+      bookId: params.bookId,
+      bookTitle: params.bookTitle,
+      bookType: params.bookType,
+      readSeconds: (prev?.readSeconds ?? 0) + readDelta,
+      ttsSeconds: (prev?.ttsSeconds ?? 0) + ttsDelta,
+    });
+    return;
+  }
+
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT INTO reading_stats (date_key, book_id, book_title, book_type, read_seconds, tts_seconds)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(date_key, book_id) DO UPDATE SET
+       book_title = excluded.book_title,
+       book_type = excluded.book_type,
+       read_seconds = reading_stats.read_seconds + excluded.read_seconds,
+       tts_seconds = reading_stats.tts_seconds + excluded.tts_seconds;`,
+    [dateKey, params.bookId, params.bookTitle, params.bookType, readDelta, ttsDelta]
+  );
+}
+
+export async function getReadingStatsSummary(days = 7): Promise<ReadingStatsSummary> {
+  const todayKey = toLocalDateKey();
+  const windowStartKey = shiftDateKey(todayKey, -(Math.max(1, days) - 1));
+
+  let rows: ReadingStatRow[];
+  if (Platform.OS === 'web') {
+    rows = Array.from(webState.readingStats.values()).map((entry) => ({
+      date_key: entry.dateKey,
+      book_id: entry.bookId,
+      book_title: entry.bookTitle,
+      book_type: entry.bookType,
+      read_seconds: entry.readSeconds,
+      tts_seconds: entry.ttsSeconds,
+    }));
+  } else {
+    const db = await getDb();
+    rows = await db.getAllAsync<ReadingStatRow>('SELECT * FROM reading_stats;');
+  }
+
+  const dailyTotals = new Map<string, { readSeconds: number; ttsSeconds: number }>();
+  const activeDates = new Set<string>();
+  const weekBookMap = new Map<string, BookStudyRankItem>();
+
+  let todayReadSeconds = 0;
+  let todayTtsSeconds = 0;
+  let weekReadSeconds = 0;
+  let weekTtsSeconds = 0;
+  let totalReadSeconds = 0;
+  let totalTtsSeconds = 0;
+
+  for (const row of rows) {
+    const rSec = Math.max(0, Number(row.read_seconds) || 0);
+    const tSec = Math.max(0, Number(row.tts_seconds) || 0);
+    if (rSec + tSec <= 0) continue;
+
+    totalReadSeconds += rSec;
+    totalTtsSeconds += tSec;
+    activeDates.add(row.date_key);
+
+    const prevDay = dailyTotals.get(row.date_key) ?? { readSeconds: 0, ttsSeconds: 0 };
+    dailyTotals.set(row.date_key, {
+      readSeconds: prevDay.readSeconds + rSec,
+      ttsSeconds: prevDay.ttsSeconds + tSec,
+    });
+
+    if (row.date_key === todayKey) {
+      todayReadSeconds += rSec;
+      todayTtsSeconds += tSec;
+    }
+    if (row.date_key >= windowStartKey && row.date_key <= todayKey) {
+      weekReadSeconds += rSec;
+      weekTtsSeconds += tSec;
+      const existing = weekBookMap.get(row.book_id);
+      const bookType: BookType =
+        row.book_type === 'comic' || row.book_type === 'audio' ? row.book_type : 'novel';
+      if (!existing) {
+        weekBookMap.set(row.book_id, {
+          bookId: row.book_id,
+          bookTitle: row.book_title || '未命名书籍',
+          bookType,
+          totalSeconds: rSec + tSec,
+          readSeconds: rSec,
+          ttsSeconds: tSec,
+        });
+      } else {
+        existing.readSeconds += rSec;
+        existing.ttsSeconds += tSec;
+        existing.totalSeconds += rSec + tSec;
+        if (row.book_title) existing.bookTitle = row.book_title;
+      }
+    }
+  }
+
+  const topBooks = Array.from(weekBookMap.values())
+    .sort((a, b) => b.totalSeconds - a.totalSeconds)
+    .slice(0, 5);
+
+  return {
+    todayDateKey: todayKey,
+    todayReadSeconds,
+    todayTtsSeconds,
+    weekReadSeconds,
+    weekTtsSeconds,
+    totalReadSeconds,
+    totalTtsSeconds,
+    streakDays: computeStreakDays(activeDates, todayKey),
+    days: buildLastNDaysChart(dailyTotals, todayKey, days),
+    topBooks,
+  };
 }

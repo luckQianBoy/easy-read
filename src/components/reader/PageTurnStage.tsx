@@ -41,6 +41,7 @@ export interface PageTurnStageProps {
   fontSize: number;
   lineHeight: number;
   horizontalPadding: number;
+  fontFamily?: string;
   width: number;
   height: number;
   chapterTitle: string;
@@ -93,6 +94,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     fontSize,
     lineHeight,
     horizontalPadding,
+    fontFamily,
     height,
     chapterTitle,
     fullText,
@@ -279,6 +281,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
               color: theme.text,
               fontSize: fontSize + 5,
               lineHeight: Math.round((fontSize + 5) * 1.4),
+              fontFamily,
             },
           ]}>
           {ttsHighlight?.isTitle ? (
@@ -297,6 +300,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
               fontSize={fontSize}
               linePx={linePx}
               horizontalPadding={horizontalPadding}
+              fontFamily={fontFamily}
               marginBottom={14}
               highlight={
                 hit
@@ -603,6 +607,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
               fontSize={fontSize}
               lineHeight={lineHeight}
               horizontalPadding={horizontalPadding}
+              fontFamily={props.fontFamily}
               width={width}
             />
           </Animated.View>
@@ -621,6 +626,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
               fontSize={fontSize}
               lineHeight={lineHeight}
               horizontalPadding={horizontalPadding}
+              fontFamily={props.fontFamily}
               width={width}
               ttsHighlight={ttsHighlight}
               onSpeakParagraph={
@@ -668,6 +674,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
                 fontSize={fontSize}
                 lineHeight={lineHeight}
                 horizontalPadding={horizontalPadding}
+                fontFamily={props.fontFamily}
                 width={width}
               />
             </Animated.View>
@@ -745,6 +752,7 @@ export function PageTurnStage(props: PageTurnStageProps) {
         fontSize={props.fontSize}
         lineHeight={props.lineHeight}
         horizontalPadding={props.horizontalPadding}
+        fontFamily={props.fontFamily ?? ''}
         hudOpen={props.hudOpen}
         onTurnNext={() => props.onNextPage(1)}
         onTurnPrev={() => props.onPrevPage(1)}
@@ -761,6 +769,7 @@ export function PageTurnStage(props: PageTurnStageProps) {
         fontSize={props.fontSize}
         lineHeight={props.lineHeight}
         horizontalPadding={props.horizontalPadding}
+        fontFamily={props.fontFamily}
         width={props.width}
         height={props.height}
         chapterTitle={props.chapterTitle}

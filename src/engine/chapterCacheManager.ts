@@ -5,6 +5,10 @@ import {
   buildCacheOrder,
   PREFETCH_AHEAD_CHAPTERS,
 } from '@/engine/chapterCachePlanner';
+import {
+  downloadComicEpisodeImages,
+  isComicContentFullyOffline,
+} from '@/engine/comicCacheDownloader';
 import { fetchChapterContent } from '@/engine/sourceRunner';
 import type { BookSourceRecord, Chapter } from '@/types/models';
 
@@ -18,6 +22,7 @@ export interface BookCacheProgress {
   completed: number;
   succeeded: number;
   failed: number;
+  detailText?: string;
 }
 
 export interface ChapterCachedEvent {
@@ -76,7 +81,7 @@ export async function ensureChapterCached(
   bookId: string,
   chapter: Chapter,
   sourceRecord: BookSourceRecord | null,
-  options: { retryOnce?: boolean } = {}
+  options: { retryOnce?: boolean; skipPersistForComic?: boolean } = {}
 ): Promise<string> {
   if (chapter.localPath) {
     const existing = await readChapterContent(bookId, chapter.chapterIndex, chapter.localPath);
@@ -99,6 +104,10 @@ export async function ensureChapterCached(
       if (!options.retryOnce) throw err;
       await sleep(350);
       fetched = await fetchChapterContent(sourceRecord, url);
+    }
+
+    if (options.skipPersistForComic) {
+      return fetched;
     }
 
     const revision = `${Date.now()}-${cacheWriteSequence++}`;
@@ -124,6 +133,76 @@ export async function ensureChapterCached(
   inFlightFetches.set(flightKey, promise);
 
   return promise;
+}
+
+/**
+ * Fetches a comic episode's image list (if not already offline) and downloads all panel
+ * images into local storage so the episode renders instantaneously offline.
+ */
+async function ensureComicEpisodeOffline(
+  bookId: string,
+  chapter: Chapter,
+  sourceRecord: BookSourceRecord,
+  isCancelled: () => boolean,
+  onImageProgress: (done: number, total: number) => void
+): Promise<boolean> {
+  if (chapter.localPath) {
+    const existing = await readChapterContent(bookId, chapter.chapterIndex, chapter.localPath);
+    if (existing && isComicContentFullyOffline(existing)) {
+      return true;
+    }
+  }
+  if (!chapter.url || isCancelled()) return false;
+
+  let rawContent = '';
+  try {
+    rawContent = await fetchChapterContent(sourceRecord, chapter.url);
+  } catch {
+    await sleep(350);
+    if (isCancelled()) return false;
+    rawContent = await fetchChapterContent(sourceRecord, chapter.url);
+  }
+  if (!rawContent || isCancelled()) return false;
+
+  const downloaded = await downloadComicEpisodeImages({
+    bookId,
+    chapterIndex: chapter.chapterIndex,
+    rawContent,
+    sourceRecord,
+    chapterUrl: chapter.url,
+    isCancelled,
+    onImageProgress,
+  });
+  if (isCancelled() || downloaded.imageCount === 0) return false;
+
+  const revision = `${Date.now()}-${cacheWriteSequence++}`;
+  const localPath = await saveChapterContent(
+    bookId,
+    chapter.chapterIndex,
+    downloaded.serialized,
+    revision
+  );
+  let saved = false;
+  try {
+    saved = await markChapterCached(chapter, sourceRecord.id, localPath, downloaded.imageCount);
+  } catch (err) {
+    deleteChapterContent(localPath);
+    throw err;
+  }
+  if (saved) {
+    emitChapterCached({
+      bookId,
+      chapterIndex: chapter.chapterIndex,
+      title: chapter.title,
+      url: chapter.url,
+      sourceId: sourceRecord.id,
+      localPath,
+      wordCount: downloaded.imageCount,
+    });
+  } else {
+    deleteChapterContent(localPath);
+  }
+  return downloaded.failedCount === 0;
 }
 
 export function getBookCacheTask(bookId: string): BookCacheProgress | null {
@@ -159,9 +238,20 @@ export function startBookCacheTask(params: {
   sourceRecord: BookSourceRecord;
   startIndex: number;
   mode: BookCacheMode;
+  selectedIndexes?: number[];
+  isComic?: boolean;
   concurrency?: number;
 }): BookCacheProgress {
-  const { bookId, chapters, sourceRecord, startIndex, mode, concurrency = 4 } = params;
+  const {
+    bookId,
+    chapters,
+    sourceRecord,
+    startIndex,
+    mode,
+    selectedIndexes,
+    isComic = false,
+    concurrency = isComic ? 2 : 4,
+  } = params;
 
   // Cancel any existing batch task for this book before starting a new one
   const prev = activeTasks.get(bookId);
@@ -169,7 +259,7 @@ export function startBookCacheTask(params: {
     prev.cancelled = true;
   }
 
-  const queue = buildCacheOrder(chapters, startIndex, mode);
+  const queue = buildCacheOrder(chapters, startIndex, mode, selectedIndexes);
   const taskId = nextTaskId++;
 
   if (queue.length === 0) {
@@ -212,14 +302,38 @@ export function startBookCacheTask(params: {
       if (idx >= queue.length) break;
       const ch = queue[idx];
       try {
-        const text = await ensureChapterCached(bookId, ch, sourceRecord, { retryOnce: true });
-        if (state.cancelled) break;
-        state.progress = {
-          ...state.progress,
-          completed: state.progress.completed + 1,
-          succeeded: state.progress.succeeded + (text ? 1 : 0),
-          failed: state.progress.failed + (text ? 0 : 1),
-        };
+        if (isComic) {
+          const ok = await ensureComicEpisodeOffline(
+            bookId,
+            ch,
+            sourceRecord,
+            () => state.cancelled,
+            (doneImg, totalImg) => {
+              if (state.cancelled) return;
+              state.progress = {
+                ...state.progress,
+                detailText: `${ch.title} · ${doneImg}/${totalImg} 张`,
+              };
+              emitProgress(state.progress);
+            }
+          );
+          if (state.cancelled) break;
+          state.progress = {
+            ...state.progress,
+            completed: state.progress.completed + 1,
+            succeeded: state.progress.succeeded + (ok ? 1 : 0),
+            failed: state.progress.failed + (ok ? 0 : 1),
+          };
+        } else {
+          const text = await ensureChapterCached(bookId, ch, sourceRecord, { retryOnce: true });
+          if (state.cancelled) break;
+          state.progress = {
+            ...state.progress,
+            completed: state.progress.completed + 1,
+            succeeded: state.progress.succeeded + (text ? 1 : 0),
+            failed: state.progress.failed + (text ? 0 : 1),
+          };
+        }
       } catch {
         if (state.cancelled) break;
         state.progress = {
@@ -236,7 +350,7 @@ export function startBookCacheTask(params: {
     const current = activeTasks.get(bookId);
     if (!current || current.id !== taskId) return;
     if (!current.cancelled && current.progress.status === 'running') {
-      current.progress = { ...current.progress, status: 'done' };
+      current.progress = { ...current.progress, status: 'done', detailText: undefined };
       emitProgress(current.progress);
     }
   });

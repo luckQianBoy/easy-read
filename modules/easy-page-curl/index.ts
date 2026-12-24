@@ -26,6 +26,7 @@ export interface EasyPageCurlViewProps extends ViewProps {
   fontSize: number;
   lineHeight: number;
   horizontalPadding: number;
+  fontFamily?: string;
   hudOpen: boolean;
   onTurnNext?: () => void;
   onTurnPrev?: () => void;

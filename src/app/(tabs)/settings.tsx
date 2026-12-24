@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import * as Speech from 'expo-speech';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -301,6 +301,43 @@ export default function SettingsScreen() {
     <SafeAreaView style={[styles.safe, { backgroundColor: bg }]} edges={['top']}>
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <Text style={[styles.title, { color: textColor }]}>设置与净化</Text>
+
+        {/* Diana Study Statistics Entry */}
+        <Pressable
+          onPress={() => router.push('/stats')}
+          style={[
+            styles.card,
+            {
+              backgroundColor: cardBg,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: 4,
+            },
+          ]}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+            <View
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 10,
+                backgroundColor: 'rgba(124,58,237,0.14)',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}>
+              <Ionicons name="sparkles" size={18} color="#7C3AED" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: textColor, fontSize: 14, fontWeight: '700' }}>
+                魔法研习记录
+              </Text>
+              <Text style={{ color: subTextColor, fontSize: 11, marginTop: 2 }}>
+                查看今日 / 近 7 天看书与听书时长、连续打卡与戴安娜评语
+              </Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={subTextColor} />
+        </Pressable>
 
         {/* Default Page Turn Mode */}
         <Text style={[styles.sectionHeader, { color: subTextColor }]}>默认翻页方式</Text>

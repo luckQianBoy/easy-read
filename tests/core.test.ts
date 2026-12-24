@@ -22,9 +22,17 @@ import {
   splitLockScreenLyricLines,
 } from '../src/utils/lockScreenLyrics';
 import {
+  filterTocChapters,
   formatChapterProgressFooter,
   formatReaderClock,
 } from '../src/utils/readerChrome';
+import { resolveReaderFontFamily } from '../src/utils/readerFonts';
+import {
+  buildLastNDaysChart,
+  computeStreakDays,
+  formatStudyDuration,
+  pickDianaStudyQuote,
+} from '../src/utils/readingStats';
 import {
   clampSleepTimerMinutes,
   consumeChapterForSleepTimer,
@@ -37,6 +45,10 @@ import {
   pauseSleepTimer,
   resumeSleepTimer,
 } from '../src/utils/sleepTimer';
+import {
+  relocateChapterStorageUri,
+  relocateComicManifestUris,
+} from '../src/utils/storagePath';
 import { getSplashPeriod } from '../src/utils/splashTime';
 import {
   computeVerticalOverscroll,
@@ -746,5 +758,78 @@ describe('Reader chrome formatting (chapter progress & clock)', () => {
   it('formats 24-hour HH:MM clock string cleanly', () => {
     expect(formatReaderClock(new Date(2026, 11, 24, 9, 7))).toBe('09:07');
     expect(formatReaderClock(new Date(2026, 11, 24, 23, 59))).toBe('23:59');
+  });
+
+  it('filters TOC chapters by chapter number or title keyword and supports reverse order', () => {
+    const chaps = [
+      { id: 'c0', chapterIndex: 0, title: '第一章 绯红' },
+      { id: 'c13', chapterIndex: 13, title: '第14章 白帝城' },
+      { id: 'c787', chapterIndex: 787, title: '第788章 螳螂捕蝉' },
+    ];
+    expect(filterTocChapters(chaps, '788', false).map((c) => c.id)).toEqual(['c787']);
+    expect(filterTocChapters(chaps, '白帝', false).map((c) => c.id)).toEqual(['c13']);
+    expect(filterTocChapters(chaps, '', true).map((c) => c.id)).toEqual(['c787', 'c13', 'c0']);
+  });
+});
+
+describe('Reader fonts, comic cache planner, and Diana study stats', () => {
+  it('resolves platform-specific reader font families cleanly', () => {
+    expect(resolveReaderFontFamily('system', 'ios')).toBeUndefined();
+    expect(resolveReaderFontFamily('serif', 'ios')).toBe('Songti SC');
+    expect(resolveReaderFontFamily('kai', 'ios')).toBe('Kaiti SC');
+    expect(resolveReaderFontFamily('round', 'android')).toBe('sans-serif');
+  });
+
+  it('supports ahead10 and selected chapter modes for comic offline caching', () => {
+    const eps = Array.from({ length: 15 }, (_, i) => ({
+      id: `ep_${i}`,
+      bookId: 'comic1',
+      chapterIndex: i,
+      title: `第 ${i + 1} 话`,
+      url: `https://example.com/${i}`,
+      localPath: null,
+      wordCount: 0,
+      isCached: i === 2,
+    }));
+    const ahead10 = buildCacheOrder(eps, 0, 'ahead10');
+    expect(ahead10).toHaveLength(10); // 0..10 minus already-cached index 2
+    const selected = buildCacheOrder(eps, 0, 'selected', [5, 8, 5]);
+    expect(selected.map((c) => c.chapterIndex)).toEqual([5, 8]);
+  });
+
+  it('computes reading streak days, 7-day chart buckets, and Diana study quotes', () => {
+    expect(computeStreakDays(['2026-12-22', '2026-12-23', '2026-12-24'], '2026-12-24')).toBe(3);
+    // Yesterday-ending streak still counts before today's first reading session
+    expect(computeStreakDays(['2026-12-22', '2026-12-23'], '2026-12-24')).toBe(2);
+    expect(computeStreakDays(['2026-12-20'], '2026-12-24')).toBe(0);
+
+    const daily = new Map<string, { readSeconds: number; ttsSeconds: number }>([
+      ['2026-12-24', { readSeconds: 1800, ttsSeconds: 2400 }],
+    ]);
+    const chart = buildLastNDaysChart(daily, '2026-12-24', 7);
+    expect(chart).toHaveLength(7);
+    expect(chart[6].label).toBe('今日');
+    expect(chart[6].readSeconds).toBe(1800);
+    expect(formatStudyDuration(4200)).toBe('1 小时 10 分');
+    expect(pickDianaStudyQuote(4200, 5)).toContain('相信的心就是你的魔法');
+  });
+
+  it('relocates stale iOS container UUID paths for local chapters and offline comic manifests', () => {
+    const newDocs = 'file:///var/mobile/Containers/Data/Application/NEW-UUID/Documents/';
+    const staleChapter =
+      'file:///var/mobile/Containers/Data/Application/OLD-UUID/Documents/easyread_chapters/demo-welcome-guide/ch_0.txt';
+    expect(relocateChapterStorageUri(staleChapter, newDocs)).toBe(
+      'file:///var/mobile/Containers/Data/Application/NEW-UUID/Documents/easyread_chapters/demo-welcome-guide/ch_0.txt'
+    );
+
+    const staleManifest =
+      '__EASYREAD_COMIC_IMAGES__\n' +
+      'file:///var/mobile/Containers/Data/Application/OLD-UUID/Documents/easyread_chapters/c1/comic_ch_0/p_0000.jpg\n' +
+      'https://cdn.example.com/p_0001.jpg';
+    const fixedManifest = relocateComicManifestUris(staleManifest, newDocs);
+    expect(fixedManifest).toContain(
+      'file:///var/mobile/Containers/Data/Application/NEW-UUID/Documents/easyread_chapters/c1/comic_ch_0/p_0000.jpg'
+    );
+    expect(fixedManifest).toContain('https://cdn.example.com/p_0001.jpg');
   });
 });

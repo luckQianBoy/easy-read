@@ -16,6 +16,7 @@ interface ReaderParagraphProps {
   fontSize: number;
   linePx: number;
   horizontalPadding: number;
+  fontFamily?: string;
   marginTop?: number;
   marginBottom?: number;
   highlight?: { start: number; end: number } | null;
@@ -30,6 +31,7 @@ export function ReaderParagraph({
   fontSize,
   linePx,
   horizontalPadding,
+  fontFamily,
   marginTop,
   marginBottom,
   highlight,
@@ -45,7 +47,7 @@ export function ReaderParagraph({
       onLayout={showButton ? undefined : onLayout}
       style={[
         styles.paragraph,
-        { color: theme.text, fontSize, lineHeight: linePx },
+        { color: theme.text, fontSize, lineHeight: linePx, fontFamily },
         !showButton && spacing,
       ]}>
       {highlight && highlight.end > highlight.start ? (
@@ -107,6 +109,7 @@ interface ReaderPageSheetProps {
   fontSize: number;
   lineHeight: number;
   horizontalPadding: number;
+  fontFamily?: string;
   width: number;
   height?: number;
   ttsHighlight?: TtsSegment | null;
@@ -119,6 +122,7 @@ export function ReaderPageSheet({
   fontSize,
   lineHeight,
   horizontalPadding,
+  fontFamily,
   width,
   height,
   ttsHighlight,
@@ -142,6 +146,7 @@ export function ReaderPageSheet({
               color: theme.text,
               fontSize: fontSize + 5,
               lineHeight: Math.round((fontSize + 5) * 1.4),
+              fontFamily,
             },
           ]}>
           {ttsHighlight?.isTitle ? (
@@ -167,6 +172,7 @@ export function ReaderPageSheet({
             fontSize={fontSize}
             linePx={linePx}
             horizontalPadding={horizontalPadding}
+            fontFamily={fontFamily}
             marginTop={index > 0 ? page.paraGapPx : 0}
             highlight={end > start ? { start, end } : null}
             paraIndex={getParagraphStartIndex(block)}

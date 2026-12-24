@@ -10,6 +10,7 @@ import type {
   ComicOrientation,
   ComicReadMode,
   PageTurnMode,
+  ReaderFontId,
   ReaderSettings,
   ReaderThemeId,
   ShelfLayout,
@@ -38,6 +39,10 @@ interface ReaderStore extends ReaderSettings {
   }) => void;
   setTtsSleepFinishSentence: (enabled: boolean) => void;
   setTtsSleepCustomMinutes: (minutes: number) => void;
+  setReaderBrightness: (brightness: number) => void;
+  setReaderBrightnessFollowSystem: (follow: boolean) => void;
+  setReaderFont: (font: ReaderFontId) => void;
+  setVolumeKeyPageTurn: (enabled: boolean) => void;
 }
 
 function extractSettings(state: ReaderStore): ReaderSettings {
@@ -60,6 +65,10 @@ function extractSettings(state: ReaderStore): ReaderSettings {
     azureStyle: state.azureStyle,
     ttsSleepFinishSentence: state.ttsSleepFinishSentence,
     ttsSleepCustomMinutes: state.ttsSleepCustomMinutes,
+    readerBrightness: state.readerBrightness,
+    readerBrightnessFollowSystem: state.readerBrightnessFollowSystem,
+    readerFont: state.readerFont,
+    volumeKeyPageTurn: state.volumeKeyPageTurn,
   };
 }
 
@@ -152,6 +161,27 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
   setTtsSleepCustomMinutes: (minutes) => {
     const clamped = clampSleepTimerMinutes(minutes);
     set({ ttsSleepCustomMinutes: clamped });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setReaderBrightness: (brightness) => {
+    const clamped = Math.max(0.15, Math.min(1, Number(brightness.toFixed(2))));
+    set({ readerBrightness: clamped, readerBrightnessFollowSystem: false });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setReaderBrightnessFollowSystem: (readerBrightnessFollowSystem) => {
+    set({ readerBrightnessFollowSystem });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setReaderFont: (readerFont) => {
+    set({ readerFont });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setVolumeKeyPageTurn: (volumeKeyPageTurn) => {
+    set({ volumeKeyPageTurn });
     void saveReaderSettings(extractSettings(get()));
   },
 }));

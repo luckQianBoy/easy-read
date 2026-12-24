@@ -26,3 +26,27 @@ export function formatChapterProgressFooter(
 
   return `${safeChapIdx + 1}/${safeTotal} 章 · ${pctStr}`;
 }
+
+export interface TocSearchChapterLike {
+  id: string;
+  chapterIndex: number;
+  title: string;
+}
+
+/**
+ * Filters and orders TOC chapters by chapter number or title substring.
+ */
+export function filterTocChapters<T extends TocSearchChapterLike>(
+  chapters: T[],
+  query: string,
+  reversed: boolean
+): T[] {
+  const q = query.trim().toLowerCase();
+  const matched = !q
+    ? [...chapters]
+    : chapters.filter(
+        (ch) =>
+          ch.title.toLowerCase().includes(q) || String(ch.chapterIndex + 1).includes(q)
+      );
+  return reversed ? matched.reverse() : matched;
+}

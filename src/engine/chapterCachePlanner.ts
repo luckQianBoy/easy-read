@@ -2,7 +2,7 @@ import type { Chapter } from '@/types/models';
 
 export const PREFETCH_AHEAD_CHAPTERS = 5;
 
-export type BookCacheMode = 'ahead50' | 'all';
+export type BookCacheMode = 'ahead10' | 'ahead50' | 'all' | 'selected';
 
 /**
  * Computes the uncached chapters to download for a given caching mode.
@@ -12,13 +12,30 @@ export type BookCacheMode = 'ahead50' | 'all';
 export function buildCacheOrder(
   chapters: Chapter[],
   startIndex: number,
-  mode: BookCacheMode
+  mode: BookCacheMode,
+  selectedIndexes?: number[]
 ): Chapter[] {
   if (chapters.length === 0) return [];
   const safeStart = Math.max(0, Math.min(startIndex, chapters.length - 1));
 
-  if (mode === 'ahead50') {
-    const end = Math.min(chapters.length - 1, safeStart + 50);
+  if (mode === 'selected') {
+    if (!selectedIndexes || selectedIndexes.length === 0) return [];
+    const seen = new Set<number>();
+    const list: Chapter[] = [];
+    for (const idx of selectedIndexes) {
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      const ch = chapters[idx];
+      if (ch && ch.url) {
+        list.push(ch);
+      }
+    }
+    return list;
+  }
+
+  if (mode === 'ahead10' || mode === 'ahead50') {
+    const span = mode === 'ahead10' ? 10 : 50;
+    const end = Math.min(chapters.length - 1, safeStart + span);
     const list: Chapter[] = [];
     for (let i = safeStart; i <= end; i++) {
       const ch = chapters[i];

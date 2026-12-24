@@ -149,6 +149,7 @@ export interface SkiaPageCurlStageProps {
   fontSize: number;
   lineHeight: number;
   horizontalPadding: number;
+  fontFamily?: string;
   width: number;
   height: number;
   chapterTitle: string;
@@ -171,6 +172,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     fontSize,
     lineHeight,
     horizontalPadding,
+    fontFamily,
     width,
     height,
     chapterTitle,
@@ -638,6 +640,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
               fontSize={fontSize}
               lineHeight={lineHeight}
               horizontalPadding={horizontalPadding}
+              fontFamily={fontFamily}
               width={width}
               height={height}
             />
@@ -656,6 +659,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
               fontSize={fontSize}
               lineHeight={lineHeight}
               horizontalPadding={horizontalPadding}
+              fontFamily={fontFamily}
               width={width}
               height={height}
             />
@@ -673,6 +677,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
             fontSize={fontSize}
             lineHeight={lineHeight}
             horizontalPadding={horizontalPadding}
+            fontFamily={fontFamily}
             width={width}
             height={height}
             ttsHighlight={ttsHighlight}

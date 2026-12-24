@@ -257,6 +257,12 @@ export default function BookshelfScreen() {
           </Text>
           <View style={styles.headerActions}>
             <Pressable
+              onPress={() => router.push('/stats')}
+              style={[styles.iconButton, { backgroundColor: cardBg }]}
+              accessibilityLabel="魔法研习统计">
+              <Ionicons name="stats-chart-outline" size={17} color="#7C3AED" />
+            </Pressable>
+            <Pressable
               onPress={() => router.push('/history')}
               style={[styles.iconButton, { backgroundColor: cardBg }]}
               accessibilityLabel="阅读历史">

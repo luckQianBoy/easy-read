@@ -25,6 +25,7 @@ struct CurlStyleConfig: Equatable {
   var fontSize: CGFloat = 18
   var lineHeight: CGFloat = 1.8
   var horizontalPadding: CGFloat = 20
+  var fontFamily: String = ""
 }
 
 private final class CurlPageViewController: UIViewController {
@@ -95,12 +96,37 @@ private final class CurlPageViewController: UIViewController {
     view.setNeedsLayout()
   }
 
+  private func resolveFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+    let family = style.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !family.isEmpty {
+      if weight == .bold {
+        let desc = UIFontDescriptor(fontAttributes: [
+          .family: family,
+          .traits: [UIFontDescriptor.TraitKey.weight: UIFont.Weight.bold],
+        ])
+        let boldFont = UIFont(descriptor: desc, size: size)
+        if boldFont.familyName.lowercased().contains(family.lowercased()) || boldFont.fontName.lowercased().contains(family.lowercased()) {
+          return boldFont
+        }
+      }
+      if let named = UIFont(name: family, size: size) {
+        return named
+      }
+      let desc = UIFontDescriptor(fontAttributes: [.family: family])
+      let candidate = UIFont(descriptor: desc, size: size)
+      if candidate.familyName != UIFont.systemFont(ofSize: size).familyName {
+        return candidate
+      }
+    }
+    return UIFont.systemFont(ofSize: size, weight: weight)
+  }
+
   private func buildAttributedText() -> NSAttributedString {
     paragraphOffsets.removeAll(keepingCapacity: true)
     let result = NSMutableAttributedString()
 
     if content.showTitle && !content.title.isEmpty {
-      let titleFont = UIFont.systemFont(ofSize: style.fontSize + 5, weight: .bold)
+      let titleFont = resolveFont(size: style.fontSize + 5, weight: .bold)
       let titlePara = NSMutableParagraphStyle()
       titlePara.minimumLineHeight = round((style.fontSize + 5) * 1.4)
       titlePara.paragraphSpacing = 16
@@ -128,7 +154,7 @@ private final class CurlPageViewController: UIViewController {
       }
     }
 
-    let bodyFont = UIFont.systemFont(ofSize: style.fontSize, weight: .regular)
+    let bodyFont = resolveFont(size: style.fontSize, weight: .regular)
     let linePx = round(style.fontSize * style.lineHeight)
 
     let bodyPara = NSMutableParagraphStyle()
@@ -432,6 +458,10 @@ public final class EasyPageCurlView: ExpoView,
 
   func setHorizontalPadding(_ padding: CGFloat) {
     styleConfig.horizontalPadding = padding
+  }
+
+  func setFontFamily(_ family: String) {
+    styleConfig.fontFamily = family
   }
 
   func commitPropsUpdate() {

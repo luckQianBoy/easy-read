@@ -80,6 +80,9 @@ public final class EasyPageCurlModule: Module {
       Prop("horizontalPadding") { (view: EasyPageCurlView, value: Double) in
         view.setHorizontalPadding(CGFloat(value))
       }
+      Prop("fontFamily") { (view: EasyPageCurlView, value: String) in
+        view.setFontFamily(value)
+      }
       Prop("hudOpen") { (view: EasyPageCurlView, value: Bool) in
         view.hudOpen = value
       }

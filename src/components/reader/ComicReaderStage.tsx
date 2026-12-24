@@ -137,11 +137,14 @@ const ComicPanelItem = memo(function ComicPanelItem({
   const effectiveDescramble =
     descrambleState.key === descrambleKey ? descrambleState : { key: '', resolvedUri: null, error: false };
   const isFailed = failed || (needsDescramble && effectiveDescramble.error);
+  const isLocalFile = uri.startsWith('file://');
   const resolvedSource = needsDescramble
     ? effectiveDescramble.resolvedUri
       ? { uri: effectiveDescramble.resolvedUri }
       : null
-    : { uri, headers };
+    : isLocalFile
+      ? { uri }
+      : { uri, headers };
 
   const showTopBanner = !isHorizontal && index === 0;
 

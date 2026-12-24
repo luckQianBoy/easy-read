@@ -22,7 +22,9 @@ export type EasyRemoteCommandEvent =
   | { type: 'seek'; positionSeconds: number }
   | { type: 'interruptionBegan' }
   | { type: 'interruptionEnded'; shouldResume: boolean }
-  | { type: 'mediaServicesReset' };
+  | { type: 'mediaServicesReset' }
+  | { type: 'volumeUp' }
+  | { type: 'volumeDown' };
 
 export interface EasyBatteryInfo {
   level: number; // 0.0..1.0, or negative when unavailable (e.g. Simulator)
@@ -35,6 +37,7 @@ interface NativeEasyNowPlayingModule {
   clearNowPlaying(): void;
   getBatteryInfo?: () => EasyBatteryInfo;
   supportsViewControllerStatusBar?: () => boolean;
+  setVolumeKeyTurnEnabled?: (enabled: boolean) => void;
   addListener(
     eventName: 'onRemoteCommand',
     listener: (event: EasyRemoteCommandEvent) => void
@@ -63,6 +66,10 @@ export function updateEasyNowPlaying(payload: EasyNowPlayingPayload): void {
 
 export function setEasyNowPlayingKeepAlive(active: boolean): void {
   nativeModule?.setKeepAlive(active);
+}
+
+export function setEasyVolumeKeyTurnEnabled(enabled: boolean): void {
+  nativeModule?.setVolumeKeyTurnEnabled?.(enabled);
 }
 
 export function clearEasyNowPlaying(): void {
