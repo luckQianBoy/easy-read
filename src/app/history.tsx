@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BookCover } from '@/components/BookCover';
 import { useLibraryStore } from '@/store/useLibraryStore';
+import { useReaderStore } from '@/store/useReaderStore';
 import type { Book, BookSourceRecord } from '@/types/models';
 
 type HistoryFilter = 'all' | 'novel' | 'comic';
@@ -42,6 +43,7 @@ export default function ReadingHistoryScreen() {
   const addBookToShelf = useLibraryStore((s) => s.addBookToShelf);
   const removeFromHistory = useLibraryStore((s) => s.removeFromHistory);
   const clearHistory = useLibraryStore((s) => s.clearHistory);
+  const hideShelfCovers = useReaderStore((s) => s.hideShelfCovers);
 
   const [filter, setFilter] = useState<HistoryFilter>('all');
 
@@ -136,10 +138,13 @@ export default function ReadingHistoryScreen() {
         onLongPress={() => handleLongPressItem(item)}
         style={({ pressed }) => [
           styles.card,
+          hideShelfCovers && styles.cardCompact,
           { backgroundColor: cardBg },
           pressed && { opacity: 0.82 },
         ]}>
-        <BookCover book={item} sourceRecord={srcRecord} variant="list" />
+        {!hideShelfCovers && (
+          <BookCover book={item} sourceRecord={srcRecord} variant="list" />
+        )}
 
         <View style={styles.infoCol}>
           <View style={styles.titleRow}>
@@ -157,16 +162,34 @@ export default function ReadingHistoryScreen() {
                 {isComic ? '漫画' : '小说'}
               </Text>
             </View>
-            <Text style={[styles.bookTitle, { color: textColor }]} numberOfLines={1}>
+            <Text
+              style={[
+                styles.bookTitle,
+                hideShelfCovers && styles.bookTitleCompact,
+                { color: textColor },
+              ]}
+              numberOfLines={1}>
               {item.title}
             </Text>
           </View>
 
-          <Text style={[styles.metaLine, { color: subTextColor }]} numberOfLines={1}>
+          <Text
+            style={[
+              styles.metaLine,
+              hideShelfCovers && styles.metaLineCompact,
+              { color: subTextColor },
+            ]}
+            numberOfLines={1}>
             {item.author} · {item.sourceName}
           </Text>
 
-          <Text style={[styles.progressLine, { color: subTextColor }]} numberOfLines={1}>
+          <Text
+            style={[
+              styles.progressLine,
+              hideShelfCovers && styles.progressLineCompact,
+              { color: subTextColor },
+            ]}
+            numberOfLines={1}>
             已读至 {progressText} · {formatRelativeTime(item.lastOpenedAt || item.lastReadAt)}
           </Text>
         </View>
@@ -311,6 +334,10 @@ const styles = StyleSheet.create({
     gap: 12,
     marginBottom: 10,
   },
+  cardCompact: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
   infoCol: { flex: 1 },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   typeTag: {
@@ -320,8 +347,11 @@ const styles = StyleSheet.create({
   },
   typeTagText: { fontSize: 10, fontWeight: '700' },
   bookTitle: { fontSize: 15, fontWeight: '600', flex: 1 },
+  bookTitleCompact: { fontSize: 13, fontWeight: '500' },
   metaLine: { fontSize: 12, marginTop: 4 },
+  metaLineCompact: { fontSize: 11, marginTop: 3 },
   progressLine: { fontSize: 11, marginTop: 4 },
+  progressLineCompact: { fontSize: 10, marginTop: 2 },
   addBtn: {
     backgroundColor: '#007AFF',
     paddingHorizontal: 10,

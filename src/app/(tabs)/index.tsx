@@ -40,6 +40,7 @@ export default function BookshelfScreen() {
   const checkingUpdates = useLibraryStore((s) => s.checkingShelfUpdates);
   const shelfLayout = useReaderStore((s) => s.shelfLayout);
   const setShelfLayout = useReaderStore((s) => s.setShelfLayout);
+  const hideShelfCovers = useReaderStore((s) => s.hideShelfCovers);
   const [importing, setImporting] = useState(false);
   const [filter, setFilter] = useState<ShelfFilter>('all');
   const [checkStatus, setCheckStatus] = useState('');
@@ -95,6 +96,7 @@ export default function BookshelfScreen() {
   const bg = isDark ? '#000000' : '#F5F5F7';
   const cardBg = isDark ? '#1C1C1E' : '#FFFFFF';
   const segmentBg = isDark ? '#2C2C2E' : '#E5E5EA';
+  const cardBorder = isDark ? '#2C2C2E' : '#E5E5EA';
   const textColor = isDark ? '#FFFFFF' : '#1C1C1E';
   const subTextColor = isDark ? '#8E8E93' : '#6E6E73';
   const updateColor = isDark ? '#FFAAA0' : '#AE3025';
@@ -181,7 +183,45 @@ export default function BookshelfScreen() {
   const renderGridItem = ({ item }: { item: Book }) => {
     const progress = calcProgressPercent(item);
     const unit = item.bookType === 'comic' ? '话' : '章';
+    const isComic = item.bookType === 'comic';
     const srcRecord = item.sourceId ? sourceMap.get(item.sourceId) : undefined;
+
+    if (hideShelfCovers) {
+      const tagLabel = isComic ? '漫画' : item.origin === 'local' ? '本地' : '小说';
+      const tagBg = isComic
+        ? 'rgba(255, 107, 0, 0.14)'
+        : item.origin === 'local'
+          ? isDark
+            ? 'rgba(255, 255, 255, 0.12)'
+            : 'rgba(60, 60, 67, 0.08)'
+          : 'rgba(0, 122, 255, 0.12)';
+      const tagColor = isComic ? '#FF6B00' : item.origin === 'local' ? subTextColor : '#007AFF';
+
+      return (
+        <View style={styles.gridCard}>
+          <Pressable
+            onPress={() => handleOpenBook(item)}
+            onLongPress={() => handleLongPressBook(item)}
+            style={({ pressed }) => [
+              styles.gridCompactCard,
+              { backgroundColor: cardBg, borderColor: cardBorder },
+              pressed && { opacity: 0.78 },
+            ]}>
+            <View style={[styles.gridCompactTag, { backgroundColor: tagBg }]}>
+              <Text style={[styles.gridCompactTagText, { color: tagColor }]}>{tagLabel}</Text>
+            </View>
+            <Text style={[styles.gridTitleCompact, { color: textColor }]} numberOfLines={2}>
+              {item.title}
+            </Text>
+            <Text style={[styles.gridSubCompact, { color: subTextColor }]} numberOfLines={1}>
+              {progress > 0 ? `已读 ${progress}%` : `共 ${item.totalChapters} ${unit}`}
+            </Text>
+          </Pressable>
+          {renderUpdateBadge(item, 'grid')}
+        </View>
+      );
+    }
+
     return (
       <View style={styles.gridCard}>
         <Pressable
@@ -215,8 +255,14 @@ export default function BookshelfScreen() {
         <Pressable
           onPress={() => handleOpenBook(item)}
           onLongPress={() => handleLongPressBook(item)}
-          style={({ pressed }) => [styles.listPressable, pressed && { opacity: 0.8 }]}>
-          <BookCover book={item} sourceRecord={srcRecord} variant="list" />
+          style={({ pressed }) => [
+            styles.listPressable,
+            hideShelfCovers && styles.listPressableCompact,
+            pressed && { opacity: 0.8 },
+          ]}>
+          {!hideShelfCovers && (
+            <BookCover book={item} sourceRecord={srcRecord} variant="list" />
+          )}
           <View style={styles.listInfo}>
             <View style={styles.listRowTop}>
               <View
@@ -228,16 +274,39 @@ export default function BookshelfScreen() {
                   {isComic ? '漫画' : '小说'}
                 </Text>
               </View>
-              <Text style={[styles.listTitle, { color: textColor }]} numberOfLines={1}>
+              <Text
+                style={[
+                  styles.listTitle,
+                  hideShelfCovers && styles.listTitleCompact,
+                  { color: textColor },
+                ]}
+                numberOfLines={1}>
                 {item.title}
               </Text>
-              <Text style={[styles.listPercent, { color: subTextColor }]}>{progress}%</Text>
+              <Text
+                style={[
+                  styles.listPercent,
+                  hideShelfCovers && styles.listPercentCompact,
+                  { color: subTextColor },
+                ]}>
+                {progress}%
+              </Text>
             </View>
-            <Text style={[styles.listMeta, { color: subTextColor }]} numberOfLines={1}>
+            <Text
+              style={[
+                styles.listMeta,
+                hideShelfCovers && styles.listMetaCompact,
+                { color: subTextColor },
+              ]}
+              numberOfLines={1}>
               {item.author} · {item.sourceName}
             </Text>
             <Text
-              style={[styles.listLatest, { color: item.unreadCount > 0 ? updateColor : subTextColor }]}
+              style={[
+                styles.listLatest,
+                hideShelfCovers && styles.listLatestCompact,
+                { color: item.unreadCount > 0 ? updateColor : subTextColor },
+              ]}
               numberOfLines={1}>
               {item.latestChapterTitle}
             </Text>
@@ -294,7 +363,7 @@ export default function BookshelfScreen() {
           </View>
         </View>
         <Text style={[styles.headerSubtitle, { color: subTextColor }]} numberOfLines={1}>
-          小说 {novelCount} 本 · 漫画 {comicCount} 本 · 长按封面可管理
+          小说 {novelCount} 本 · 漫画 {comicCount} 本 · {hideShelfCovers ? '长按书籍可管理' : '长按封面可管理'}
         </Text>
       </View>
 
@@ -380,7 +449,13 @@ export default function BookshelfScreen() {
           keyExtractor={(item) => item.id}
           numColumns={shelfLayout === 'grid' ? 3 : 1}
           renderItem={shelfLayout === 'grid' ? renderGridItem : renderListItem}
-          columnWrapperStyle={shelfLayout === 'grid' ? styles.gridRow : undefined}
+          columnWrapperStyle={
+            shelfLayout === 'grid'
+              ? hideShelfCovers
+                ? styles.gridRowCompact
+                : styles.gridRow
+              : undefined
+          }
           contentContainerStyle={styles.listContainer}
           showsVerticalScrollIndicator={false}
         />
@@ -507,9 +582,26 @@ const styles = StyleSheet.create({
   segmentText: { fontSize: 13, fontWeight: '600' },
   listContainer: { paddingHorizontal: 16, paddingBottom: 28 },
   gridRow: { gap: 12, marginBottom: 18 },
+  gridRowCompact: { gap: 10, marginBottom: 10 },
   gridCard: { flex: 1, maxWidth: '31.5%' },
   gridTitle: { fontSize: 13, fontWeight: '600', marginTop: 7 },
   gridSub: { fontSize: 11, marginTop: 2 },
+  gridCompactCard: {
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: 10,
+    minHeight: 84,
+    justifyContent: 'space-between',
+  },
+  gridCompactTag: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+  },
+  gridCompactTagText: { fontSize: 9, fontWeight: '700' },
+  gridTitleCompact: { fontSize: 11, fontWeight: '500', lineHeight: 15, marginTop: 6 },
+  gridSubCompact: { fontSize: 10, marginTop: 4 },
   listCard: {
     borderRadius: 16,
     marginBottom: 10,
@@ -524,6 +616,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
   },
+  listPressableCompact: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
   listInfo: { flex: 1 },
   listRowTop: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   listTypeTag: {
@@ -533,9 +629,13 @@ const styles = StyleSheet.create({
   },
   listTypeTagText: { fontSize: 10, fontWeight: '700' },
   listTitle: { fontSize: 15, fontWeight: '600', flex: 1 },
+  listTitleCompact: { fontSize: 13, fontWeight: '500' },
   listPercent: { fontSize: 12 },
+  listPercentCompact: { fontSize: 11 },
   listMeta: { fontSize: 12, marginTop: 4 },
+  listMetaCompact: { fontSize: 11, marginTop: 3 },
   listLatest: { fontSize: 12, marginTop: 4 },
+  listLatestCompact: { fontSize: 11, marginTop: 2 },
   emptyBox: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
   emptyTitle: { fontSize: 16, fontWeight: '600', marginTop: 12 },
   emptySub: { fontSize: 13, textAlign: 'center', marginTop: 6, lineHeight: 20 },

@@ -98,6 +98,7 @@ export interface ReaderSettings {
   comicOrientation: ComicOrientation;
   comicReadMode: ComicReadMode;
   shelfLayout: ShelfLayout;
+  hideShelfCovers: boolean;
   ttsRate: number;
   ttsEngine: TtsEngineId;
   ttsSystemVoice: string;

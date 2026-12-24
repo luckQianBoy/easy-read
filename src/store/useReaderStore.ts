@@ -27,6 +27,7 @@ interface ReaderStore extends ReaderSettings {
   setComicOrientation: (orientation: ComicOrientation) => void;
   setComicReadMode: (mode: ComicReadMode) => void;
   setShelfLayout: (layout: ShelfLayout) => void;
+  setHideShelfCovers: (hide: boolean) => void;
   setTtsRate: (rate: number) => void;
   setTtsEngine: (engine: TtsEngineId) => void;
   setTtsSystemVoice: (voiceId: string) => void;
@@ -55,6 +56,7 @@ function extractSettings(state: ReaderStore): ReaderSettings {
     comicOrientation: state.comicOrientation,
     comicReadMode: state.comicReadMode,
     shelfLayout: state.shelfLayout,
+    hideShelfCovers: state.hideShelfCovers,
     ttsRate: state.ttsRate,
     ttsEngine: state.ttsEngine,
     ttsSystemVoice: state.ttsSystemVoice,
@@ -115,6 +117,11 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   setShelfLayout: (shelfLayout) => {
     set({ shelfLayout });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setHideShelfCovers: (hideShelfCovers) => {
+    set({ hideShelfCovers });
     void saveReaderSettings(extractSettings(get()));
   },
 

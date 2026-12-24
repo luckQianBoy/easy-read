@@ -53,6 +53,8 @@ export default function SettingsScreen() {
   const addRule = useLibraryStore((s) => s.addRule);
   const pageTurnMode = useReaderStore((s) => s.pageTurnMode);
   const setPageTurnMode = useReaderStore((s) => s.setPageTurnMode);
+  const hideShelfCovers = useReaderStore((s) => s.hideShelfCovers);
+  const setHideShelfCovers = useReaderStore((s) => s.setHideShelfCovers);
   const ttsEngine = useReaderStore((s) => s.ttsEngine);
   const setTtsEngine = useReaderStore((s) => s.setTtsEngine);
   const ttsSystemVoice = useReaderStore((s) => s.ttsSystemVoice);
@@ -338,6 +340,26 @@ export default function SettingsScreen() {
           </View>
           <Ionicons name="chevron-forward" size={18} color={subTextColor} />
         </Pressable>
+
+        {/* Shelf & Privacy */}
+        <Text style={[styles.sectionHeader, { color: subTextColor }]}>书架与隐私</Text>
+        <View style={[styles.card, { backgroundColor: cardBg, paddingVertical: 4 }]}>
+          <View style={styles.ruleRow}>
+            <View style={{ flex: 1, marginRight: 10 }}>
+              <Text style={[styles.infoLabel, { color: textColor, fontWeight: '600' }]}>
+                隐藏书架与历史封面
+              </Text>
+              <Text style={[styles.cacheSub, { color: subTextColor }]}>
+                书架与阅读历史不加载封面图，书名改为小字精简排版
+              </Text>
+            </View>
+            <Switch
+              value={hideShelfCovers}
+              onValueChange={setHideShelfCovers}
+              trackColor={{ false: isDark ? '#3A3A3C' : '#E5E5EA', true: '#34C759' }}
+            />
+          </View>
+        </View>
 
         {/* Default Page Turn Mode */}
         <Text style={[styles.sectionHeader, { color: subTextColor }]}>默认翻页方式</Text>

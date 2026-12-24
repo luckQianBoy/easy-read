@@ -43,6 +43,7 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   comicOrientation: 'portrait',
   comicReadMode: 'vertical',
   shelfLayout: 'grid',
+  hideShelfCovers: false,
   ttsRate: 1.0,
   ttsEngine: 'edge',
   ttsSystemVoice: '',
