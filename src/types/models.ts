@@ -105,4 +105,6 @@ export interface ReaderSettings {
   azureSpeechRegion: string;
   azureVoice: string;
   azureStyle: string;
+  ttsSleepFinishSentence: boolean;
+  ttsSleepCustomMinutes: number;
 }

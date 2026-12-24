@@ -9,6 +9,7 @@ import { LaunchSplashOverlay } from '@/components/LaunchSplashOverlay';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
 import { applyScreenOrientation } from '@/utils/orientation';
+import { isViewControllerStatusBarSupported } from '../../modules/easy-now-playing';
 
 SplashScreen.preventAutoHideAsync();
 
@@ -42,6 +43,9 @@ export default function RootLayout() {
               animation: 'fade',
               gestureEnabled: true,
               autoHideHomeIndicator: true,
+              ...(isViewControllerStatusBarSupported
+                ? { statusBarHidden: true, statusBarAnimation: 'fade' as const }
+                : {}),
             }}
           />
         </Stack>

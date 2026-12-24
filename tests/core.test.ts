@@ -21,6 +21,22 @@ import {
   pickLockScreenLyricAtProgress,
   splitLockScreenLyricLines,
 } from '../src/utils/lockScreenLyrics';
+import {
+  formatChapterProgressFooter,
+  formatReaderClock,
+} from '../src/utils/readerChrome';
+import {
+  clampSleepTimerMinutes,
+  consumeChapterForSleepTimer,
+  createChapterSleepTimer,
+  createTimeSleepTimer,
+  extendTimeSleepTimer,
+  formatSleepTimerShortLabel,
+  getSleepTimerRemainingMs,
+  markSleepTimerWaitingSentenceEnd,
+  pauseSleepTimer,
+  resumeSleepTimer,
+} from '../src/utils/sleepTimer';
 import { getSplashPeriod } from '../src/utils/splashTime';
 import {
   computeVerticalOverscroll,
@@ -676,5 +692,59 @@ describe('JMComic image descrambler & source consolidation', () => {
     expect(rec.toUpdate).toHaveLength(1);
     expect(rec.toUpdate[0].lastSourceCount).toBe(1);
     expect(rec.keptSubscriptions).toHaveLength(1);
+  });
+});
+
+describe('TTS sleep timer utilities', () => {
+  it('handles timed countdown, pause/resume freeze, +10m extend, and waiting-sentence state', () => {
+    const t0 = 1_750_000_000_000;
+    const timer = createTimeSleepTimer(15, '15m', t0, true);
+    expect(getSleepTimerRemainingMs(timer, t0 + 60_000)).toBe(14 * 60_000);
+    expect(formatSleepTimerShortLabel(timer, t0 + 60_000)).toBe('14:00');
+
+    const paused = pauseSleepTimer(timer, t0 + 5 * 60_000);
+    expect(getSleepTimerRemainingMs(paused, t0 + 20 * 60_000)).toBe(10 * 60_000);
+
+    const resumed = resumeSleepTimer(paused, t0 + 20 * 60_000);
+    expect(getSleepTimerRemainingMs(resumed, t0 + 21 * 60_000)).toBe(9 * 60_000);
+
+    const waiting = markSleepTimerWaitingSentenceEnd(resumed);
+    expect(formatSleepTimerShortLabel(waiting, t0 + 40 * 60_000)).toBe('本句完停');
+
+    const extended = extendTimeSleepTimer(waiting, 10, t0 + 40 * 60_000);
+    expect(getSleepTimerRemainingMs(extended, t0 + 40 * 60_000)).toBe(10 * 60_000);
+    expect(formatSleepTimerShortLabel(extended, t0 + 40 * 60_000)).toBe('10:00');
+  });
+
+  it('decrements chapter-based sleep timer and stops cleanly at end of target chapter', () => {
+    const chTimer = createChapterSleepTimer(2, 'ch2');
+    expect(formatSleepTimerShortLabel(chTimer)).toBe('剩 2 章');
+
+    const step1 = consumeChapterForSleepTimer(chTimer);
+    expect(step1.shouldStopNow).toBe(false);
+    expect(formatSleepTimerShortLabel(step1.nextState)).toBe('播完本章');
+
+    const step2 = consumeChapterForSleepTimer(step1.nextState);
+    expect(step2.shouldStopNow).toBe(true);
+    expect(step2.nextState.mode).toBe('off');
+  });
+
+  it('clamps and snaps custom sleep timer minutes to 5-120 min in 5-min steps', () => {
+    expect(clampSleepTimerMinutes(2)).toBe(5);
+    expect(clampSleepTimerMinutes(23)).toBe(25);
+    expect(clampSleepTimerMinutes(200)).toBe(120);
+  });
+});
+
+describe('Reader chrome formatting (chapter progress & clock)', () => {
+  it('formats chapter progress with smooth intra-chapter percentage', () => {
+    expect(formatChapterProgressFooter(13, 428, 2, 9)).toBe('14/428 章 · 3.1%');
+    expect(formatChapterProgressFooter(427, 428, 8, 9)).toBe('428/428 章 · 100%');
+    expect(formatChapterProgressFooter(0, 100, 0, 5)).toBe('1/100 章 · 0.2%');
+  });
+
+  it('formats 24-hour HH:MM clock string cleanly', () => {
+    expect(formatReaderClock(new Date(2026, 11, 24, 9, 7))).toBe('09:07');
+    expect(formatReaderClock(new Date(2026, 11, 24, 23, 59))).toBe('23:59');
   });
 });

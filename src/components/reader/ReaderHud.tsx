@@ -77,6 +77,8 @@ export interface ReaderHudProps {
   azureVoice: string;
   azureStyle: string;
   ttsNotice: string | null;
+  sleepTimerLabel: string;
+  sleepTimerWaitingSentence: boolean;
   cacheProgress: BookCacheProgress | null;
   sourceCandidates: SearchBookCandidate[];
   searchingSources: boolean;
@@ -102,6 +104,7 @@ export interface ReaderHudProps {
   onSelectEdgeVoice: (voiceId: string) => void;
   onSelectAzureVoice: (voiceId: string) => void;
   onOpenTtsSettings: () => void;
+  onOpenSleepTimer: () => void;
   onStartCache: (mode: BookCacheMode) => void;
   onCancelCache: () => void;
   onClearBookCache: () => void;
@@ -146,6 +149,8 @@ export function ReaderHud(props: ReaderHudProps) {
     azureVoice,
     azureStyle,
     ttsNotice,
+    sleepTimerLabel,
+    sleepTimerWaitingSentence,
     cacheProgress,
     sourceCandidates,
     searchingSources,
@@ -171,6 +176,7 @@ export function ReaderHud(props: ReaderHudProps) {
     onSelectEdgeVoice,
     onSelectAzureVoice,
     onOpenTtsSettings,
+    onOpenSleepTimer,
     onStartCache,
     onCancelCache,
     onClearBookCache,
@@ -226,7 +232,7 @@ export function ReaderHud(props: ReaderHudProps) {
           style={[
             styles.floatingTtsBar,
             {
-              bottom: Math.max(20, bottomInset + 12),
+              bottom: Math.max(42, bottomInset + 32),
               right: Math.max(16, rightInset + 12),
               backgroundColor: theme.hudBackground,
               borderColor: theme.border,
@@ -242,6 +248,18 @@ export function ReaderHud(props: ReaderHudProps) {
               {ttsStatus === 'playing' ? '朗读中' : '已暂停'} · {currentPageIndex + 1}/{Math.max(1, totalPages)}
             </Text>
           </Pressable>
+          {Boolean(sleepTimerLabel) && (
+            <Pressable
+              onPress={onOpenSleepTimer}
+              style={[styles.floatingTimerPill, { backgroundColor: 'rgba(0,122,255,0.14)' }]}
+              hitSlop={6}
+              accessibilityLabel="听书定时关闭">
+              <Ionicons name="moon-outline" size={12} color={theme.accent} />
+              <Text style={[styles.floatingTimerText, { color: theme.accent }]}>
+                {sleepTimerLabel}
+              </Text>
+            </Pressable>
+          )}
           <Pressable
             onPress={onToggleTtsPlayPause}
             style={[styles.floatingTtsIconBtn, { backgroundColor: theme.accent }]}
@@ -312,6 +330,21 @@ export function ReaderHud(props: ReaderHudProps) {
           </Text>
         </View>
         <View style={styles.topRightActions}>
+          {!isComicBook && Boolean(sleepTimerLabel) && (
+            <Pressable
+              onPress={onOpenSleepTimer}
+              style={[
+                styles.switchSourcePill,
+                styles.topTimerPill,
+                { backgroundColor: 'rgba(0,122,255,0.14)' },
+              ]}
+              hitSlop={8}>
+              <Ionicons name="moon-outline" size={12} color={theme.accent} />
+              <Text style={[styles.topTimerText, { color: theme.accent }]}>
+                {sleepTimerLabel}
+              </Text>
+            </Pressable>
+          )}
           {!inShelf && (
             <Pressable
               onPress={onAddToShelf}
@@ -833,11 +866,17 @@ export function ReaderHud(props: ReaderHudProps) {
                 <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }} numberOfLines={2}>
                   {ttsNotice
                     ? ttsNotice
-                    : ttsStatus === 'playing'
-                      ? `正在朗读 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
-                      : ttsStatus === 'paused'
-                        ? `已暂停 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
-                        : `从当前页（第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页）开始朗读`}
+                    : sleepTimerWaitingSentence
+                      ? '定时已到 · 播完当前句自动停止'
+                      : ttsStatus === 'playing'
+                        ? sleepTimerLabel
+                          ? `正在朗读 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页 · 定时 ${sleepTimerLabel}`
+                          : `正在朗读 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
+                        : ttsStatus === 'paused'
+                          ? sleepTimerLabel
+                            ? `已暂停 · 定时 ${sleepTimerLabel}（继续后恢复）`
+                            : `已暂停 · 第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页`
+                          : `从当前页（第 ${currentPageIndex + 1} / ${Math.max(1, totalPages)} 页）开始朗读`}
                 </Text>
               </View>
               <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -926,6 +965,29 @@ export function ReaderHud(props: ReaderHudProps) {
                 </Text>
               </Pressable>
               <View style={{ flex: 1 }} />
+              <Pressable
+                onPress={onOpenSleepTimer}
+                hitSlop={6}
+                style={[
+                  styles.ttsTimerPill,
+                  {
+                    borderColor: sleepTimerLabel ? theme.accent : theme.border,
+                    backgroundColor: sleepTimerLabel ? 'rgba(0,122,255,0.14)' : 'transparent',
+                  },
+                ]}>
+                <Ionicons
+                  name="moon-outline"
+                  size={12}
+                  color={sleepTimerLabel ? theme.accent : theme.text}
+                />
+                <Text
+                  style={[
+                    styles.ttsTimerPillText,
+                    { color: sleepTimerLabel ? theme.accent : theme.text },
+                  ]}>
+                  {sleepTimerLabel || '定时'}
+                </Text>
+              </Pressable>
               <Pressable onPress={onOpenTtsSettings} style={styles.ttsConfigLink} hitSlop={6}>
                 <Ionicons name="settings-outline" size={13} color={theme.accent} />
                 <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>设置</Text>
@@ -1149,11 +1211,13 @@ export function ReaderHud(props: ReaderHudProps) {
                   styles.actionLabel,
                   { color: activePanel === 'tts' || ttsActive ? theme.accent : theme.text },
                 ]}>
-                {ttsStatus === 'playing'
-                  ? '朗读中'
-                  : ttsStatus === 'paused'
-                    ? '已暂停'
-                    : '听书'}
+                {sleepTimerLabel
+                  ? sleepTimerLabel
+                  : ttsStatus === 'playing'
+                    ? '朗读中'
+                    : ttsStatus === 'paused'
+                      ? '已暂停'
+                      : '听书'}
               </Text>
             </Pressable>
           )}
@@ -1309,7 +1373,7 @@ const styles = StyleSheet.create({
   ttsEngineRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
   },
   ttsEnginePill: {
     height: 26,
@@ -1318,6 +1382,43 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  ttsTimerPill: {
+    height: 26,
+    paddingHorizontal: 9,
+    borderRadius: 13,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  ttsTimerPillText: {
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  topTimerPill: {
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: 9,
+  },
+  topTimerText: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  floatingTimerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    height: 24,
+    borderRadius: 12,
+  },
+  floatingTimerText: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   ttsConfigLink: {
     flexDirection: 'row',

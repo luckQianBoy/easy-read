@@ -5,6 +5,7 @@ import {
   loadReaderSettings,
   saveReaderSettings,
 } from '@/db/database';
+import { clampSleepTimerMinutes } from '@/utils/sleepTimer';
 import type {
   ComicOrientation,
   ComicReadMode,
@@ -35,6 +36,8 @@ interface ReaderStore extends ReaderSettings {
     azureVoice?: string;
     azureStyle?: string;
   }) => void;
+  setTtsSleepFinishSentence: (enabled: boolean) => void;
+  setTtsSleepCustomMinutes: (minutes: number) => void;
 }
 
 function extractSettings(state: ReaderStore): ReaderSettings {
@@ -55,6 +58,8 @@ function extractSettings(state: ReaderStore): ReaderSettings {
     azureSpeechRegion: state.azureSpeechRegion,
     azureVoice: state.azureVoice,
     azureStyle: state.azureStyle,
+    ttsSleepFinishSentence: state.ttsSleepFinishSentence,
+    ttsSleepCustomMinutes: state.ttsSleepCustomMinutes,
   };
 }
 
@@ -136,6 +141,17 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
       azureVoice: patch.azureVoice !== undefined ? patch.azureVoice : prev.azureVoice,
       azureStyle: patch.azureStyle !== undefined ? patch.azureStyle : prev.azureStyle,
     }));
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setTtsSleepFinishSentence: (ttsSleepFinishSentence) => {
+    set({ ttsSleepFinishSentence });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setTtsSleepCustomMinutes: (minutes) => {
+    const clamped = clampSleepTimerMinutes(minutes);
+    set({ ttsSleepCustomMinutes: clamped });
     void saveReaderSettings(extractSettings(get()));
   },
 }));

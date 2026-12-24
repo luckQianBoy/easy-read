@@ -50,6 +50,7 @@ export interface PageTurnStageProps {
   nextPage: ReaderPage | null;
   hasPrevChapter: boolean;
   hasNextChapter: boolean;
+  scrollInitialAnchor?: 'top' | 'bottom';
   hudOpen: boolean;
   ttsHighlight?: TtsSegment | null;
   onNextPage: (steps?: number) => void;
@@ -97,6 +98,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     fullText,
     hasPrevChapter,
     hasNextChapter,
+    scrollInitialAnchor = 'top',
     hudOpen,
     ttsHighlight,
     onPrevChapter,
@@ -110,6 +112,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const paraYRef = useRef<Record<number, number>>({});
   const lastReportedParaRef = useRef(-1);
+  const pendingScrollToBottomRef = useRef(false);
   const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
 
   const { pullState, onScrollBeginDrag, onScroll, onScrollEndDrag } =
@@ -122,15 +125,29 @@ function VerticalScrollStage(props: PageTurnStageProps) {
       onNextChapter,
     });
 
-  useEffect(() => {
-    paraYRef.current = {};
-    lastReportedParaRef.current = 0;
-    onVisibleParagraphChange?.(0);
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [chapterResetKey, onVisibleParagraphChange]);
-
   const paragraphs = useMemo(() => splitParagraphs(fullText), [fullText]);
   const linePx = Math.round(fontSize * lineHeight);
+
+  useEffect(() => {
+    paraYRef.current = {};
+    if (scrollInitialAnchor === 'bottom') {
+      pendingScrollToBottomRef.current = true;
+      const lastIdx = Math.max(0, paragraphs.length - 1);
+      lastReportedParaRef.current = lastIdx;
+      onVisibleParagraphChange?.(lastIdx);
+      // Immediate attempt when content is already laid out; onContentSizeChange handles async layout
+      requestAnimationFrame(() => {
+        if (pendingScrollToBottomRef.current) {
+          scrollRef.current?.scrollToEnd({ animated: false });
+        }
+      });
+    } else {
+      pendingScrollToBottomRef.current = false;
+      lastReportedParaRef.current = 0;
+      onVisibleParagraphChange?.(0);
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+    }
+  }, [chapterResetKey, scrollInitialAnchor, paragraphs.length, onVisibleParagraphChange]);
 
   const activeMatch = (() => {
     if (!ttsHighlight || ttsHighlight.isTitle) return null;
@@ -218,7 +235,17 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         bounces
         alwaysBounceVertical
         scrollEventThrottle={16}
+        onContentSizeChange={(_w, contentH) => {
+          if (pendingScrollToBottomRef.current && contentH > 0) {
+            pendingScrollToBottomRef.current = false;
+            scrollRef.current?.scrollTo({
+              y: Math.max(0, contentH - height),
+              animated: false,
+            });
+          }
+        }}
         onScrollBeginDrag={(e) => {
+          pendingScrollToBottomRef.current = false;
           onScrollBeginDrag(e);
           if (hudOpen) onCloseHud();
         }}

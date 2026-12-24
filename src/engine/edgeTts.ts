@@ -19,11 +19,14 @@ export interface EdgeSynthRequest {
 }
 
 const EDGE_CACHE_DIR = 'easyread_edge_tts';
-const MAX_CACHED_CLIPS = 80;
+const MAX_CACHED_CLIPS = 120;
 const EDGE_CONNECT_TIMEOUT_MS = 5_500;
 const EDGE_TURN_TIMEOUT_MS = 9_000;
 const EDGE_MAX_ATTEMPTS = 4;
 const EDGE_IDLE_WS_MAX_MS = 20_000;
+// Proactively rotate the shared WebSocket every 4 min (before Microsoft's 5-min Sec-MS-GEC
+// window or cellular NAT timeout silently half-opens the socket during multi-chapter playback).
+const EDGE_MAX_WS_LIFETIME_MS = 4 * 60_000;
 const EDGE_CLOCK_SYNC_TTL_MS = 5 * 60_000;
 
 const clipCache = new Map<string, string>();
@@ -179,6 +182,7 @@ interface QueuedJob {
 
 let sharedWs: WebSocket | null = null;
 let sharedWsReady = false;
+let sharedWsOpenedAt = 0;
 let lastWsActivityAt = 0;
 let activeTurn: ActiveTurn | null = null;
 const pendingJobs: QueuedJob[] = [];
@@ -189,6 +193,7 @@ function teardownSharedWs(reason?: string) {
   const ws = sharedWs;
   sharedWs = null;
   sharedWsReady = false;
+  sharedWsOpenedAt = 0;
   if (ws) {
     ws.onopen = null;
     ws.onmessage = null;
@@ -213,11 +218,13 @@ function teardownSharedWs(reason?: string) {
 }
 
 function openSharedWs(): Promise<WebSocket> {
+  const now = Date.now();
   if (
     sharedWs &&
     sharedWsReady &&
     sharedWs.readyState === WebSocket.OPEN &&
-    Date.now() - lastWsActivityAt <= EDGE_IDLE_WS_MAX_MS
+    now - lastWsActivityAt <= EDGE_IDLE_WS_MAX_MS &&
+    now - sharedWsOpenedAt <= EDGE_MAX_WS_LIFETIME_MS
   ) {
     return Promise.resolve(sharedWs);
   }
@@ -282,7 +289,9 @@ function openSharedWs(): Promise<WebSocket> {
       clearTimeout(openTimer);
       openSettled = true;
       sharedWsReady = true;
-      lastWsActivityAt = Date.now();
+      const openedNow = Date.now();
+      sharedWsOpenedAt = openedNow;
+      lastWsActivityAt = openedNow;
       resolve(ws);
     };
 

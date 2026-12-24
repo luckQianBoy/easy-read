@@ -19,11 +19,22 @@ export type EasyRemoteCommandEvent =
   | { type: 'togglePlayPause' }
   | { type: 'nextTrack' }
   | { type: 'previousTrack' }
-  | { type: 'seek'; positionSeconds: number };
+  | { type: 'seek'; positionSeconds: number }
+  | { type: 'interruptionBegan' }
+  | { type: 'interruptionEnded'; shouldResume: boolean }
+  | { type: 'mediaServicesReset' };
+
+export interface EasyBatteryInfo {
+  level: number; // 0.0..1.0, or negative when unavailable (e.g. Simulator)
+  isCharging: boolean;
+}
 
 interface NativeEasyNowPlayingModule {
   updateNowPlaying(payload: EasyNowPlayingPayload): void;
+  setKeepAlive(active: boolean): void;
   clearNowPlaying(): void;
+  getBatteryInfo?: () => EasyBatteryInfo;
+  supportsViewControllerStatusBar?: () => boolean;
   addListener(
     eventName: 'onRemoteCommand',
     listener: (event: EasyRemoteCommandEvent) => void
@@ -37,12 +48,40 @@ const nativeModule: NativeEasyNowPlayingModule | null =
 
 export const isEasyNowPlayingAvailable: boolean = nativeModule != null;
 
+export const isViewControllerStatusBarSupported: boolean = (() => {
+  if (Platform.OS !== 'ios') return true;
+  try {
+    return Boolean(nativeModule?.supportsViewControllerStatusBar?.());
+  } catch {
+    return false;
+  }
+})();
+
 export function updateEasyNowPlaying(payload: EasyNowPlayingPayload): void {
   nativeModule?.updateNowPlaying(payload);
 }
 
+export function setEasyNowPlayingKeepAlive(active: boolean): void {
+  nativeModule?.setKeepAlive(active);
+}
+
 export function clearEasyNowPlaying(): void {
   nativeModule?.clearNowPlaying();
+}
+
+export function getEasyBatteryInfo(): EasyBatteryInfo | null {
+  try {
+    const info = nativeModule?.getBatteryInfo?.();
+    if (!info || typeof info.level !== 'number' || !Number.isFinite(info.level) || info.level < 0) {
+      return null;
+    }
+    return {
+      level: Math.max(0, Math.min(1, info.level)),
+      isCharging: Boolean(info.isCharging),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function addEasyNowPlayingListener(

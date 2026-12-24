@@ -1,3 +1,4 @@
+import AVFoundation
 import ExpoModulesCore
 import Foundation
 import MediaPlayer
@@ -17,7 +18,10 @@ struct NowPlayingPayload: Record {
 
 public final class EasyNowPlayingModule: Module {
   private var isActive = false
+  private var keepAliveWanted = false
+  private var keepAlivePlayer: AVAudioPlayer?
   private var commandTargets: [(MPRemoteCommand, Any)] = []
+  private var audioObservers: [NSObjectProtocol] = []
   private var cachedArtworkUrl: String?
   private var cachedArtwork: MPMediaItemArtwork?
   private var artworkTask: URLSessionDataTask?
@@ -33,10 +37,40 @@ public final class EasyNowPlayingModule: Module {
       }
     }
 
+    Function("setKeepAlive") { (active: Bool) in
+      DispatchQueue.main.async { [weak self] in
+        self?.setKeepAliveOnMain(active)
+      }
+    }
+
     Function("clearNowPlaying") {
       DispatchQueue.main.async { [weak self] in
         self?.clearNowPlayingOnMain()
       }
+    }
+
+    Function("getBatteryInfo") { () -> [String: Any] in
+      let readBattery: () -> [String: Any] = {
+        let device = UIDevice.current
+        if !device.isBatteryMonitoringEnabled {
+          device.isBatteryMonitoringEnabled = true
+        }
+        let level = Double(device.batteryLevel)
+        let state = device.batteryState
+        let isCharging = state == .charging || state == .full
+        return [
+          "level": level,
+          "isCharging": isCharging,
+        ]
+      }
+      if Thread.isMainThread {
+        return readBattery()
+      }
+      return DispatchQueue.main.sync(execute: readBattery)
+    }
+
+    Function("supportsViewControllerStatusBar") { () -> Bool in
+      return (Bundle.main.object(forInfoDictionaryKey: "UIViewControllerBasedStatusBarAppearance") as? Bool) ?? false
     }
 
     OnDestroy {
@@ -46,11 +80,153 @@ public final class EasyNowPlayingModule: Module {
     }
   }
 
+  private static func makeSilentWavData() -> Data {
+    // 1 second of 8kHz 16-bit mono PCM all-zero samples (~16 KB in memory)
+    let sampleRate: UInt32 = 8000
+    let channels: UInt16 = 1
+    let bitsPerSample: UInt16 = 16
+    let dataSize: UInt32 = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+    let byteRate: UInt32 = dataSize
+    let blockAlign: UInt16 = channels * (bitsPerSample / 8)
+    let chunkSize: UInt32 = 36 + dataSize
+
+    var data = Data(capacity: Int(44 + dataSize))
+    func appendLE<T: FixedWidthInteger>(_ value: T) {
+      var le = value.littleEndian
+      withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    data.append(contentsOf: [0x52, 0x49, 0x46, 0x46]) // "RIFF"
+    appendLE(chunkSize)
+    data.append(contentsOf: [0x57, 0x41, 0x56, 0x45]) // "WAVE"
+    data.append(contentsOf: [0x66, 0x6D, 0x74, 0x20]) // "fmt "
+    appendLE(UInt32(16))
+    appendLE(UInt16(1)) // PCM
+    appendLE(channels)
+    appendLE(sampleRate)
+    appendLE(byteRate)
+    appendLE(blockAlign)
+    appendLE(bitsPerSample)
+    data.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
+    appendLE(dataSize)
+    data.append(Data(count: Int(dataSize)))
+    return data
+  }
+
+  private func ensurePlaybackAudioSession() {
+    let session = AVAudioSession.sharedInstance()
+    do {
+      if session.category != .playback {
+        try session.setCategory(.playback, mode: .default)
+      }
+      try session.setActive(true)
+    } catch {
+      // Non-fatal: expo-audio or iOS may already own the session
+    }
+  }
+
+  private func setKeepAliveOnMain(_ active: Bool) {
+    keepAliveWanted = active
+    if active {
+      registerAudioObserversIfNeeded()
+      ensurePlaybackAudioSession()
+      if keepAlivePlayer == nil {
+        do {
+          let player = try AVAudioPlayer(data: Self.makeSilentWavData(), fileTypeHint: AVFileType.wav.rawValue)
+          player.numberOfLoops = -1
+          // All-zero PCM samples with tiny non-zero gain avoids CoreAudio zero-volume suspension shortcuts
+          player.volume = 0.01
+          player.prepareToPlay()
+          keepAlivePlayer = player
+        } catch {
+          keepAlivePlayer = nil
+        }
+      }
+      if let player = keepAlivePlayer, !player.isPlaying {
+        player.play()
+      }
+    } else {
+      keepAlivePlayer?.stop()
+    }
+  }
+
+  private func registerAudioObserversIfNeeded() {
+    guard audioObservers.isEmpty else { return }
+    let nc = NotificationCenter.default
+    let session = AVAudioSession.sharedInstance()
+
+    let intObs = nc.addObserver(
+      forName: AVAudioSession.interruptionNotification,
+      object: session,
+      queue: .main
+    ) { [weak self] notification in
+      self?.handleAudioInterruption(notification)
+    }
+    audioObservers.append(intObs)
+
+    let resetObs = nc.addObserver(
+      forName: AVAudioSession.mediaServicesWereResetNotification,
+      object: session,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self else { return }
+      self.keepAlivePlayer?.stop()
+      self.keepAlivePlayer = nil
+      if self.keepAliveWanted {
+        self.setKeepAliveOnMain(true)
+      }
+      if self.isActive || self.keepAliveWanted {
+        self.sendEvent("onRemoteCommand", ["type": "mediaServicesReset"])
+      }
+    }
+    audioObservers.append(resetObs)
+  }
+
+  private func unregisterAudioObservers() {
+    let nc = NotificationCenter.default
+    for obs in audioObservers {
+      nc.removeObserver(obs)
+    }
+    audioObservers.removeAll()
+  }
+
+  private func handleAudioInterruption(_ notification: Notification) {
+    guard let userInfo = notification.userInfo,
+      let typeRaw = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+      return
+    }
+    switch type {
+    case .began:
+      keepAlivePlayer?.pause()
+      if isActive || keepAliveWanted {
+        sendEvent("onRemoteCommand", ["type": "interruptionBegan"])
+      }
+    case .ended:
+      let optionsRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+      let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+      let shouldResume = options.contains(.shouldResume)
+      if keepAliveWanted {
+        ensurePlaybackAudioSession()
+        keepAlivePlayer?.play()
+      }
+      if isActive || keepAliveWanted {
+        sendEvent("onRemoteCommand", [
+          "type": "interruptionEnded",
+          "shouldResume": shouldResume,
+        ])
+      }
+    @unknown default:
+      break
+    }
+  }
+
   private func applyNowPlayingOnMain(_ payload: NowPlayingPayload) {
     if !isActive {
       isActive = true
       UIApplication.shared.beginReceivingRemoteControlEvents()
       registerRemoteCommands()
+      registerAudioObserversIfNeeded()
     }
 
     let center = MPRemoteCommandCenter.shared()
@@ -181,6 +357,10 @@ public final class EasyNowPlayingModule: Module {
   }
 
   private func clearNowPlayingOnMain() {
+    keepAliveWanted = false
+    keepAlivePlayer?.stop()
+    keepAlivePlayer = nil
+    unregisterAudioObservers()
     artworkTask?.cancel()
     artworkTask = nil
     cachedArtworkUrl = nil

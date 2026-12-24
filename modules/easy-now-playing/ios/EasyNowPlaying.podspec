@@ -15,7 +15,7 @@ Pod::Spec.new do |s|
   }
   s.source         = { :git => '' }
   s.static_framework = true
-  s.frameworks     = 'MediaPlayer', 'UIKit'
+  s.frameworks     = 'AVFoundation', 'MediaPlayer', 'UIKit'
 
   s.dependency 'ExpoModulesCore'
 

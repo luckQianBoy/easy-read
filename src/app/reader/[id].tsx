@@ -20,11 +20,16 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ComicReaderStage } from '@/components/reader/ComicReaderStage';
 import { PageTurnStage } from '@/components/reader/PageTurnStage';
 import {
+  ReaderBottomStatusFooter,
+  ReaderTopChapterHeader,
+} from '@/components/reader/ReaderChromeBars';
+import {
   type ActiveHudPanel,
   ReaderHud,
   type SystemVoiceOption,
   type TtsStatus,
 } from '@/components/reader/ReaderHud';
+import { TtsSleepTimerSheet } from '@/components/reader/TtsSleepTimerSheet';
 import { READER_THEMES } from '@/constants/reader-themes';
 import { clearOnlineBookCache, getBookById, getChaptersByBookId } from '@/db/database';
 import { readChapterContent } from '@/db/storage';
@@ -95,9 +100,25 @@ import {
 } from '@/utils/lockScreenLyrics';
 import { applyScreenOrientation } from '@/utils/orientation';
 import {
+  consumeChapterForSleepTimer,
+  createChapterSleepTimer,
+  createTimeSleepTimer,
+  extendTimeSleepTimer,
+  formatSleepTimerShortLabel,
+  markSleepTimerWaitingSentenceEnd,
+  pauseSleepTimer,
+  resumeSleepTimer,
+  SLEEP_TIMER_OFF,
+  type SleepTimerChapterPresetId,
+  type SleepTimerState,
+  type SleepTimerTimePresetId,
+} from '@/utils/sleepTimer';
+import {
   addEasyNowPlayingListener,
   clearEasyNowPlaying,
   isEasyNowPlayingAvailable,
+  isViewControllerStatusBarSupported,
+  setEasyNowPlayingKeepAlive,
   updateEasyNowPlaying,
 } from '../../../modules/easy-now-playing';
 
@@ -255,6 +276,8 @@ export default function ReaderScreen() {
   const azureSpeechRegion = useReaderStore((s) => s.azureSpeechRegion);
   const azureVoice = useReaderStore((s) => s.azureVoice);
   const azureStyle = useReaderStore((s) => s.azureStyle);
+  const ttsSleepFinishSentence = useReaderStore((s) => s.ttsSleepFinishSentence);
+  const ttsSleepCustomMinutes = useReaderStore((s) => s.ttsSleepCustomMinutes);
   const setTheme = useReaderStore((s) => s.setTheme);
   const setFontSize = useReaderStore((s) => s.setFontSize);
   const setLineHeight = useReaderStore((s) => s.setLineHeight);
@@ -266,6 +289,8 @@ export default function ReaderScreen() {
   const setTtsSystemVoice = useReaderStore((s) => s.setTtsSystemVoice);
   const setEdgeVoice = useReaderStore((s) => s.setEdgeVoice);
   const setAzureConfig = useReaderStore((s) => s.setAzureConfig);
+  const setTtsSleepFinishSentence = useReaderStore((s) => s.setTtsSleepFinishSentence);
+  const setTtsSleepCustomMinutes = useReaderStore((s) => s.setTtsSleepCustomMinutes);
 
   const theme = READER_THEMES[themeId];
 
@@ -273,6 +298,7 @@ export default function ReaderScreen() {
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [chapterIndex, setChapterIndex] = useState(0);
   const [pageIndex, setPageIndex] = useState(0);
+  const [scrollChapterAnchor, setScrollChapterAnchor] = useState<'top' | 'bottom'>('top');
   const [rawContent, setRawContent] = useState('');
   const [prevChapterRaw, setPrevChapterRaw] = useState('');
   const [nextChapterRaw, setNextChapterRaw] = useState('');
@@ -294,6 +320,11 @@ export default function ReaderScreen() {
   const [ttsStatus, setTtsStatus] = useState<TtsStatus>('idle');
   const [activeTtsSegment, setActiveTtsSegment] = useState<ChapterTtsSegment | null>(null);
   const [ttsNotice, setTtsNotice] = useState<string | null>(null);
+  const [sleepTimer, setSleepTimer] = useState<SleepTimerState>(SLEEP_TIMER_OFF);
+  const sleepTimerRef = useRef<SleepTimerState>(SLEEP_TIMER_OFF);
+  const [sleepTimerSheetVisible, setSleepTimerSheetVisible] = useState(false);
+  const [sleepTimerNowMs, setSleepTimerNowMs] = useState(() => Date.now());
+  const ttsSleepFinishSentenceRef = useRef(ttsSleepFinishSentence);
   const [systemVoices, setSystemVoices] = useState<SystemVoiceOption[]>([]);
   const systemVoicesRef = useRef<SystemVoiceOption[]>([]);
   const ttsSessionIdRef = useRef(0);
@@ -325,6 +356,10 @@ export default function ReaderScreen() {
   const lastAudioProgressAtRef = useRef(0);
   const ttsWatchdogTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ttsSynthesizingRef = useRef(false);
+  const ttsInterruptedWhilePlayingRef = useRef(false);
+  const ttsInterruptedAtRef = useRef(0);
+  const chapterRetryCountRef = useRef(0);
+  const nextChapterRetrySegRef = useRef(-1);
   const bookRef = useRef<Book | null>(null);
   const ttsConfigRef = useRef({
     ttsEngine,
@@ -379,6 +414,12 @@ export default function ReaderScreen() {
     setTtsNavigation(null);
   }, []);
 
+  const applySleepTimer = useCallback((next: SleepTimerState) => {
+    sleepTimerRef.current = next;
+    setSleepTimer(next);
+    setSleepTimerNowMs(Date.now());
+  }, []);
+
   const queueTtsNavigation = useCallback(
     (chapterIndex: number, pageIndex: number, delayMs = TTS_PAGE_TURN_DELAY_MS) => {
       const previous = ttsNavigationRef.current;
@@ -413,6 +454,7 @@ export default function ReaderScreen() {
     azurePlayerSubRef.current?.remove();
     azurePlayerSubRef.current = null;
     if (isEasyNowPlayingAvailable) {
+      setEasyNowPlayingKeepAlive(false);
       clearEasyNowPlaying();
     }
     const player = azurePlayerRef.current;
@@ -601,19 +643,56 @@ export default function ReaderScreen() {
     clearTtsNavigation();
     ttsNativePausedRef.current = false;
     ttsSynthesizingRef.current = false;
+    ttsInterruptedWhilePlayingRef.current = false;
+    chapterRetryCountRef.current = 0;
     nextChapterAudioPrefetchedKeyRef.current = '';
     nextChapterRetryingForRef.current = null;
+    nextChapterRetrySegRef.current = -1;
     activeTtsBackendRef.current = 'none';
     ttsSegmentIndexRef.current = 0;
     ttsStatusRef.current = 'idle';
     setTtsStatus('idle');
     setActiveTtsSegment(null);
     setTtsNotice(null);
+    applySleepTimer(SLEEP_TIMER_OFF);
+    setSleepTimerSheetVisible(false);
+    if (isEasyNowPlayingAvailable) {
+      setEasyNowPlayingKeepAlive(false);
+    }
     clearEdgePlaybackQueue();
     destroyAzurePlayer();
     void Speech.stop();
     void releaseTtsAudioSession();
-  }, [clearTtsNavigation, destroyAzurePlayer]);
+  }, [clearTtsNavigation, applySleepTimer, destroyAzurePlayer]);
+
+  const pauseForSleepTimer = useCallback(
+    (noticeMessage: string) => {
+      ttsSessionIdRef.current += 1;
+      clearTtsNavigation();
+      ttsSynthesizingRef.current = false;
+      ttsInterruptedWhilePlayingRef.current = false;
+      ttsNativePausedRef.current = false;
+      applySleepTimer(SLEEP_TIMER_OFF);
+      if (isEasyNowPlayingAvailable) {
+        setEasyNowPlayingKeepAlive(false);
+      }
+      clearEdgePlaybackQueue();
+      pauseAzurePlayer();
+      void Speech.stop();
+      ttsStatusRef.current = 'paused';
+      setTtsStatus('paused');
+      setTtsNotice(noticeMessage);
+      syncLockScreenMetadata(
+        azurePlayerRef.current,
+        activeLyricLineRef.current,
+        lastSegProgressRef.current,
+        false,
+        true
+      );
+      void releaseTtsAudioSession();
+    },
+    [clearTtsNavigation, applySleepTimer, pauseAzurePlayer, syncLockScreenMetadata]
+  );
 
   // Discover usable iOS/system Chinese voices (excluding super-compact catalog IDs)
   useEffect(() => {
@@ -835,6 +914,7 @@ export default function ReaderScreen() {
       if (!isCurrentChapter()) return;
 
       if (curCached) {
+        chapterRetryCountRef.current = 0;
         if (rawContentRef.current !== curCached) {
           rawContentRef.current = curCached;
           setRawContent(curCached);
@@ -859,6 +939,7 @@ export default function ReaderScreen() {
             }
           }
           if (!isCurrentChapter()) return;
+          chapterRetryCountRef.current = 0;
           rawContentRef.current = fetched;
           setRawContent(fetched);
         } catch (err) {
@@ -1061,6 +1142,7 @@ export default function ReaderScreen() {
         setPrevChapterRaw('');
         setNextChapterRaw('');
         setMeasuredMap({});
+        setScrollChapterAnchor('top');
         setChapterIndex(matchedIdx);
         setPageIndex(0);
         setActivePanel(null);
@@ -1300,6 +1382,7 @@ export default function ReaderScreen() {
     chapterIndexRef.current = chapterIndex;
     ttsRateRef.current = ttsRate;
     ttsStatusRef.current = ttsStatus;
+    ttsSleepFinishSentenceRef.current = ttsSleepFinishSentence;
     ttsConfigRef.current = {
       ttsEngine,
       ttsSystemVoice,
@@ -1324,6 +1407,7 @@ export default function ReaderScreen() {
     chapterIndex,
     ttsRate,
     ttsStatus,
+    ttsSleepFinishSentence,
     ttsEngine,
     ttsSystemVoice,
     edgeVoice,
@@ -1375,7 +1459,7 @@ export default function ReaderScreen() {
     ttsRate,
   ]);
 
-  // Proactively pre-buffer opening 3 audio clips of the next chapter on disk while listening
+  // Proactively pre-buffer opening 5 audio clips of the next chapter on disk while listening
   // so chapter-to-chapter handoff has ZERO network latency even on spotty 5G/Wi-Fi.
   useEffect(() => {
     if (
@@ -1391,7 +1475,7 @@ export default function ReaderScreen() {
     if (nextChapterAudioPrefetchedKeyRef.current === key) return;
     nextChapterAudioPrefetchedKeyRef.current = key;
 
-    const openingTexts = nextChapterTtsSegments.slice(0, 3).map((s) => s.text);
+    const openingTexts = nextChapterTtsSegments.slice(0, 5).map((s) => s.text);
     if (ttsEngine === 'edge') {
       prefetchEdgeSentences(
         openingTexts.map((t) => ({
@@ -1433,23 +1517,102 @@ export default function ReaderScreen() {
     ttsRate,
   ]);
 
-  // Sync in-app TTS status with native audio player when returning from Lock Screen / background
+  // Keep iOS background audio pipeline continuously alive while listening (including
+  // chapter transitions and Edge reconnects) so iOS never suspends the app mid-session.
+  useEffect(() => {
+    if (!isEasyNowPlayingAvailable) return;
+    setEasyNowPlayingKeepAlive(ttsStatus === 'playing');
+  }, [ttsStatus]);
+
+  // 1-second sleep timer tick & accurate expiration check (works even while screen is locked)
+  useEffect(() => {
+    if (
+      sleepTimer.mode !== 'time' ||
+      sleepTimer.pausedRemainingMs !== null ||
+      sleepTimer.waitingSentenceEnd
+    ) {
+      return;
+    }
+    const tick = () => {
+      const now = Date.now();
+      setSleepTimerNowMs(now);
+      const current = sleepTimerRef.current;
+      if (current.mode !== 'time' || current.pausedRemainingMs !== null || current.waitingSentenceEnd) {
+        return;
+      }
+      if (now < current.endAtMs) return;
+      if (
+        ttsSleepFinishSentenceRef.current &&
+        ttsStatusRef.current === 'playing' &&
+        !ttsNavigationRef.current &&
+        !ttsSynthesizingRef.current
+      ) {
+        applySleepTimer(markSleepTimerWaitingSentenceEnd(current));
+        setTtsNotice('🌙 定时已到，正在播完当前这一句...');
+        return;
+      }
+      pauseForSleepTimer('🌙 定时时间到，已为你自动暂停听书');
+    };
+    tick();
+    const timer = setInterval(tick, 1_000);
+    return () => clearInterval(timer);
+  }, [sleepTimer, applySleepTimer, pauseForSleepTimer]);
+
+  // Auto-retry transient chapter fetch errors during background TTS instead of stalling forever.
+  useEffect(() => {
+    if (!chapterError || ttsStatus !== 'playing' || isComicBook || chapterLoading) return;
+    const retryDelaysMs = [2_000, 4_000, 6_000, 10_000, 15_000];
+    const attempt = chapterRetryCountRef.current;
+    if (attempt >= retryDelaysMs.length) return;
+    chapterRetryCountRef.current = attempt + 1;
+    const delay = retryDelaysMs[attempt];
+    setTtsNotice(`章节网络波动，${Math.round(delay / 1000)} 秒后自动重试（${attempt + 1}/${retryDelaysMs.length}）...`);
+    const timer = setTimeout(() => {
+      if (ttsStatusRef.current === 'playing') {
+        setRetryToken((t) => t + 1);
+      }
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [chapterError, ttsStatus, isComicBook, chapterLoading]);
+
+  // Sync in-app TTS status with native audio player when returning from Lock Screen / background.
+  // Because explicit Lock Screen pauses already update ttsStatusRef via EasyNowPlaying, an unexpected
+  // paused AVPlayer while ttsStatusRef is still 'playing' indicates a background stall — gently nudge it!
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') return;
       if (
         activeTtsBackendRef.current !== 'audio' ||
         ttsSynthesizingRef.current ||
-        ttsNavigationRef.current !== null
+        ttsNavigationRef.current !== null ||
+        ttsInterruptedWhilePlayingRef.current
       ) {
         return;
       }
       const player = azurePlayerRef.current;
       if (!player) return;
       if (ttsStatusRef.current === 'playing' && player.paused && !player.isBuffering) {
-        ttsNativePausedRef.current = true;
-        ttsStatusRef.current = 'paused';
-        setTtsStatus('paused');
+        if (!isEasyNowPlayingAvailable) {
+          ttsNativePausedRef.current = true;
+          ttsStatusRef.current = 'paused';
+          setTtsStatus('paused');
+        } else if (Date.now() - lastAudioProgressAtRef.current >= 1_500) {
+          void ensureTtsAudioMode().then(() => {
+            if (
+              ttsStatusRef.current === 'playing' &&
+              !ttsNativePausedRef.current &&
+              !ttsSynthesizingRef.current &&
+              azurePlayerRef.current === player &&
+              player.paused
+            ) {
+              try {
+                player.play();
+              } catch {
+                // Watchdog will recover if play() cannot resume
+              }
+            }
+          });
+        }
       } else if (ttsStatusRef.current === 'paused' && player.playing) {
         ttsNativePausedRef.current = false;
         ttsStatusRef.current = 'playing';
@@ -1613,9 +1776,13 @@ export default function ReaderScreen() {
         setNextChapterRaw('');
       }
       chapterIndexRef.current = targetIndex;
-      const targetPage = startAtEnd && !keepListening ? Number.MAX_SAFE_INTEGER : 0;
+      const shouldStartAtEnd = startAtEnd && !keepListening;
+      const targetPage = shouldStartAtEnd ? Number.MAX_SAFE_INTEGER : 0;
       pageIndexRef.current = targetPage;
       nextChapterRetryingForRef.current = null;
+      nextChapterRetrySegRef.current = -1;
+      chapterRetryCountRef.current = 0;
+      setScrollChapterAnchor(shouldStartAtEnd ? 'bottom' : 'top');
       setChapterIndex(targetIndex);
       setPageIndex(targetPage);
     },
@@ -1632,9 +1799,13 @@ export default function ReaderScreen() {
     nextChapterRetryingForRef.current = nextIdx;
     void loadOrFetchChapter(curBook, nextCh, true)
       .then((fetched) => {
-        if (chapterIndexRef.current + 1 !== nextIdx || !fetched) return;
-        nextChapterRawRef.current = fetched;
-        setNextChapterRaw(fetched);
+        if (chapterIndexRef.current + 1 !== nextIdx) return;
+        if (fetched) {
+          nextChapterRawRef.current = fetched;
+          setNextChapterRaw(fetched);
+        } else {
+          nextChapterRetryingForRef.current = null;
+        }
       })
       .catch(() => {
         if (nextChapterRetryingForRef.current === nextIdx) {
@@ -1658,6 +1829,14 @@ export default function ReaderScreen() {
       }
 
       const handoffToNextChapter = () => {
+        if (sleepTimerRef.current.mode === 'chapters') {
+          const { nextState, shouldStopNow } = consumeChapterForSleepTimer(sleepTimerRef.current);
+          if (shouldStopNow) {
+            pauseForSleepTimer('🌙 本章已播完，已为你自动暂停听书');
+            return;
+          }
+          applySleepTimer(nextState);
+        }
         if (chapterIndexRef.current >= chaptersRef.current.length - 1) {
           stopTts();
           return;
@@ -1688,18 +1867,27 @@ export default function ReaderScreen() {
       const safeSegIdx = Math.max(0, Math.min(segmentIndex, segments.length - 1));
       const seg = segments[safeSegIdx];
 
-      // Once we reach the second half or final 8 segments, retry fetching next chapter text if missing
+      // Proactively retry fetching next chapter text early (from segment 3 onward, retrying every 6 segments)
+      // so the next chapter's text & opening 5 audio clips are cached on disk well before chapter end.
       if (
         !nextChapterRawRef.current &&
-        (safeSegIdx >= Math.floor(segments.length * 0.5) || segments.length - safeSegIdx <= 8)
+        (safeSegIdx >= 2 || segments.length - safeSegIdx <= 6) &&
+        (nextChapterRetrySegRef.current < 0 ||
+          safeSegIdx - nextChapterRetrySegRef.current >= 6 ||
+          segments.length - safeSegIdx <= 4)
       ) {
+        nextChapterRetrySegRef.current = safeSegIdx;
         ensureNextChapterPreloaded();
       }
 
       const sessionId = ++ttsSessionIdRef.current;
       ttsNativePausedRef.current = false;
+      ttsInterruptedWhilePlayingRef.current = false;
       ttsSegmentIndexRef.current = safeSegIdx;
       ttsStatusRef.current = 'playing';
+      if (isEasyNowPlayingAvailable) {
+        setEasyNowPlayingKeepAlive(true);
+      }
       setTtsStatus('playing');
       setActiveTtsSegment(seg);
 
@@ -1713,6 +1901,15 @@ export default function ReaderScreen() {
 
       const advanceAfterSegment = () => {
         if (ttsSessionIdRef.current !== sessionId) return;
+        const curTimer = sleepTimerRef.current;
+        if (
+          curTimer.mode === 'time' &&
+          (curTimer.waitingSentenceEnd ||
+            (curTimer.pausedRemainingMs === null && Date.now() >= curTimer.endAtMs))
+        ) {
+          pauseForSleepTimer('🌙 当前句已播完，定时已为你自动暂停听书');
+          return;
+        }
         const nextSegIdx = safeSegIdx + 1;
         if (nextSegIdx < chapterTtsSegmentsRef.current.length) {
           void speakSegment(nextSegIdx, ttsRateRef.current, false);
@@ -1885,6 +2082,7 @@ export default function ReaderScreen() {
         return undefined;
       })();
 
+      const isFallbackSystem = useEdge || useAzure;
       Speech.speak(seg.text, {
         language: 'zh-CN',
         ...(chosenVoice ? { voice: chosenVoice } : {}),
@@ -1893,6 +2091,21 @@ export default function ReaderScreen() {
         onDone: advanceAfterSegment,
         onStopped: () => {
           if (ttsSessionIdRef.current !== sessionId) return;
+          // In iOS background, AVSpeechSynthesizer occasionally fires spurious onStopped when
+          // temporarily falling back from Edge/Azure. Advance to the next segment (retrying Edge)
+          // instead of permanently killing the multi-chapter listening session!
+          if (isFallbackSystem && ttsStatusRef.current === 'playing' && !ttsNativePausedRef.current) {
+            setTimeout(() => {
+              if (
+                ttsSessionIdRef.current === sessionId &&
+                ttsStatusRef.current === 'playing' &&
+                !ttsNativePausedRef.current
+              ) {
+                advanceAfterSegment();
+              }
+            }, 500);
+            return;
+          }
           ttsNativePausedRef.current = false;
           activeTtsBackendRef.current = 'none';
           ttsStatusRef.current = 'idle';
@@ -1914,6 +2127,8 @@ export default function ReaderScreen() {
       goToChapter,
       ensureNextChapterPreloaded,
       stopTts,
+      pauseForSleepTimer,
+      applySleepTimer,
       interruptTtsPlayback,
       destroyAzurePlayer,
       getOrCreateAzurePlayer,
@@ -2061,6 +2276,13 @@ export default function ReaderScreen() {
 
   const handlePauseTts = useCallback(async () => {
     if (ttsStatusRef.current !== 'playing') return;
+    ttsInterruptedWhilePlayingRef.current = false;
+    if (sleepTimerRef.current.mode === 'time') {
+      applySleepTimer(pauseSleepTimer(sleepTimerRef.current, Date.now()));
+    }
+    if (isEasyNowPlayingAvailable) {
+      setEasyNowPlayingKeepAlive(false);
+    }
     if (ttsNavigationRef.current || ttsSynthesizingRef.current) {
       if (ttsSynthesizingRef.current) {
         ttsSessionIdRef.current += 1;
@@ -2112,10 +2334,13 @@ export default function ReaderScreen() {
     setTtsStatus('paused');
     syncLockScreenMetadata(null, activeLyricLineRef.current, lastSegProgressRef.current, false, true);
     void Speech.stop();
-  }, [syncLockScreenMetadata, clearTtsWatchdog]);
+  }, [syncLockScreenMetadata, clearTtsWatchdog, applySleepTimer]);
 
   const handleResumeTts = useCallback(async () => {
     if (ttsStatusRef.current !== 'paused') return;
+    if (sleepTimerRef.current.mode === 'time') {
+      applySleepTimer(resumeSleepTimer(sleepTimerRef.current, Date.now()));
+    }
     if (ttsNavigationRef.current) {
       ttsStatusRef.current = 'playing';
       setTtsStatus('playing');
@@ -2132,9 +2357,18 @@ export default function ReaderScreen() {
         await ensureTtsAudioMode();
         if (ttsSessionIdRef.current !== sessionId || ttsStatusRef.current !== 'paused') return;
         ttsNativePausedRef.current = false;
+        ttsInterruptedWhilePlayingRef.current = false;
         ttsStatusRef.current = 'playing';
+        if (isEasyNowPlayingAvailable) {
+          setEasyNowPlayingKeepAlive(true);
+        }
         setTtsStatus('playing');
         azurePlayerRef.current.play();
+        armPlaybackWatchdog(sessionId, azurePlayerRef.current, () => {
+          if (ttsSessionIdRef.current === sessionId && ttsStatusRef.current === 'playing') {
+            void speakSegmentAt(ttsSegmentIndexRef.current + 1, ttsRateRef.current, false);
+          }
+        });
         syncLockScreenMetadata(
           azurePlayerRef.current,
           activeLyricLineRef.current,
@@ -2166,7 +2400,14 @@ export default function ReaderScreen() {
     }
     if (ttsSessionIdRef.current !== sessionId) return;
     void speakSegmentAt(ttsSegmentIndexRef.current, ttsRateRef.current, true);
-  }, [safePageIndex, speakFromPage, speakSegmentAt, syncLockScreenMetadata]);
+  }, [
+    safePageIndex,
+    speakFromPage,
+    speakSegmentAt,
+    syncLockScreenMetadata,
+    armPlaybackWatchdog,
+    applySleepTimer,
+  ]);
 
   const handleToggleTtsPlayPause = useCallback(() => {
     if (ttsStatusRef.current === 'playing') {
@@ -2312,12 +2553,87 @@ export default function ReaderScreen() {
           ev.positionSeconds
         );
         void speakSegmentAt(targetSegIdx, ttsRateRef.current, true);
+        return;
+      }
+      if (ev.type === 'interruptionBegan') {
+        if (ttsStatusRef.current === 'playing') {
+          ttsInterruptedWhilePlayingRef.current = true;
+          ttsInterruptedAtRef.current = Date.now();
+          clearTtsWatchdog();
+          try {
+            azurePlayerRef.current?.pause();
+          } catch {
+            // Ignore pause during system interruption
+          }
+        }
+        return;
+      }
+      if (ev.type === 'interruptionEnded') {
+        const wasPlaying = ttsInterruptedWhilePlayingRef.current;
+        const interruptedDurationMs = Date.now() - ttsInterruptedAtRef.current;
+        ttsInterruptedWhilePlayingRef.current = false;
+        if (!wasPlaying || ttsStatusRef.current !== 'playing') return;
+        // If iOS explicitly declined auto-resume after a long interruption (e.g. user played
+        // another media app for >15s), honor that and transition cleanly to paused instead of hijacking.
+        if (!ev.shouldResume && interruptedDurationMs > 15_000) {
+          ttsNativePausedRef.current = true;
+          ttsStatusRef.current = 'paused';
+          setEasyNowPlayingKeepAlive(false);
+          setTtsStatus('paused');
+          syncLockScreenMetadata(
+            azurePlayerRef.current,
+            activeLyricLineRef.current,
+            lastSegProgressRef.current,
+            false,
+            true
+          );
+          return;
+        }
+        // Re-activate audio session and resume seamlessly even if the interruption landed
+        // between sentences or lacked iOS's `.shouldResume` flag (e.g. brief notification/Siri).
+        void ensureTtsAudioMode().then(() => {
+          if (ttsStatusRef.current !== 'playing' || ttsNativePausedRef.current) return;
+          if (ttsSynthesizingRef.current || ttsNavigationRef.current) return;
+          const player = azurePlayerRef.current;
+          if (activeTtsBackendRef.current === 'audio' && player) {
+            try {
+              const curSession = ttsSessionIdRef.current;
+              player.play();
+              armPlaybackWatchdog(curSession, player, () => {
+                if (ttsSessionIdRef.current === curSession && ttsStatusRef.current === 'playing') {
+                  void speakSegmentAt(ttsSegmentIndexRef.current + 1, ttsRateRef.current, false);
+                }
+              });
+              return;
+            } catch {
+              // Fall through to cleanly re-speak current segment
+            }
+          }
+          void speakSegmentAt(ttsSegmentIndexRef.current, ttsRateRef.current, true);
+        });
+        return;
+      }
+      if (ev.type === 'mediaServicesReset') {
+        if (ttsStatusRef.current === 'playing') {
+          destroyAzurePlayer();
+          void speakSegmentAt(ttsSegmentIndexRef.current, ttsRateRef.current, true);
+        }
       }
     });
     return () => {
       sub.remove();
     };
-  }, [handlePauseTts, handleResumeTts, handleToggleTtsPlayPause, speakSegmentAt, goToChapter]);
+  }, [
+    handlePauseTts,
+    handleResumeTts,
+    handleToggleTtsPlayPause,
+    speakSegmentAt,
+    goToChapter,
+    clearTtsWatchdog,
+    armPlaybackWatchdog,
+    destroyAzurePlayer,
+    syncLockScreenMetadata,
+  ]);
 
   const handleOpenTtsSettings = useCallback(() => {
     stopTts();
@@ -2325,6 +2641,62 @@ export default function ReaderScreen() {
     setHudOpen(false);
     router.push('/(tabs)/settings');
   }, [stopTts]);
+
+  const ensurePlayingForSleepTimer = useCallback(() => {
+    if (ttsStatusRef.current === 'idle') {
+      handleToggleTtsPlayPause();
+    } else if (ttsStatusRef.current === 'paused') {
+      void handleResumeTts();
+    }
+  }, [handleToggleTtsPlayPause, handleResumeTts]);
+
+  const handleSelectSleepTimePreset = useCallback(
+    (minutes: number, presetId: 'off' | SleepTimerTimePresetId) => {
+      if (presetId === 'off' || minutes <= 0) {
+        applySleepTimer(SLEEP_TIMER_OFF);
+        setTtsNotice(null);
+        return;
+      }
+      applySleepTimer(createTimeSleepTimer(minutes, presetId, Date.now(), true));
+      setTtsNotice(null);
+      ensurePlayingForSleepTimer();
+    },
+    [applySleepTimer, ensurePlayingForSleepTimer]
+  );
+
+  const handleSelectSleepChapterPreset = useCallback(
+    (count: number, presetId: SleepTimerChapterPresetId) => {
+      applySleepTimer(createChapterSleepTimer(count, presetId));
+      setTtsNotice(null);
+      ensurePlayingForSleepTimer();
+    },
+    [applySleepTimer, ensurePlayingForSleepTimer]
+  );
+
+  const handleCommitCustomSleepMinutes = useCallback(
+    (minutes: number) => {
+      setTtsSleepCustomMinutes(minutes);
+      applySleepTimer(createTimeSleepTimer(minutes, 'custom', Date.now(), true));
+      setTtsNotice(null);
+      ensurePlayingForSleepTimer();
+    },
+    [setTtsSleepCustomMinutes, applySleepTimer, ensurePlayingForSleepTimer]
+  );
+
+  const handleExtendSleepTimer10Min = useCallback(() => {
+    if (sleepTimerRef.current.mode !== 'time') return;
+    applySleepTimer(extendTimeSleepTimer(sleepTimerRef.current, 10, Date.now()));
+    setTtsNotice(null);
+  }, [applySleepTimer]);
+
+  const handleClearSleepTimer = useCallback(() => {
+    applySleepTimer(SLEEP_TIMER_OFF);
+    setTtsNotice(null);
+  }, [applySleepTimer]);
+
+  const sleepTimerLabel = formatSleepTimerShortLabel(sleepTimer, sleepTimerNowMs);
+  const sleepTimerWaitingSentence =
+    sleepTimer.mode === 'time' && sleepTimer.waitingSentenceEnd;
 
   if (loading || !book) {
     return (
@@ -2334,16 +2706,6 @@ export default function ReaderScreen() {
     );
   }
 
-  const statusBarScrimColor = isComicBook
-    ? 'rgba(12, 12, 14, 0.82)'
-    : theme.id === 'dark'
-      ? 'rgba(18, 18, 20, 0.75)'
-      : theme.id === 'sepia'
-        ? 'rgba(247, 241, 227, 0.78)'
-        : theme.id === 'green'
-          ? 'rgba(227, 237, 224, 0.78)'
-          : 'rgba(255, 255, 255, 0.82)';
-
   return (
     <View
       style={[
@@ -2351,10 +2713,21 @@ export default function ReaderScreen() {
         { backgroundColor: isComicBook ? (theme.isDark ? '#000000' : '#111113') : theme.background },
         !isComicBook && {
           paddingTop: Math.max(14, insets.top),
-          paddingBottom: Math.max(12, insets.bottom),
+          paddingBottom: Math.max(8, insets.bottom > 0 ? insets.bottom - 6 : 8),
         },
       ]}>
-      <Stack.Screen options={{ gestureEnabled: !hudOpen }} />
+      <Stack.Screen
+        options={{
+          gestureEnabled: !hudOpen,
+          ...(isViewControllerStatusBarSupported
+            ? {
+                statusBarHidden: !hudOpen,
+                statusBarAnimation: 'fade' as const,
+                statusBarStyle: hudOpen ? (theme.isDark ? 'light' : 'dark') : undefined,
+              }
+            : {}),
+        }}
+      />
       <StatusBar
         style={statusBarStyle}
         hidden={!hudOpen}
@@ -2410,6 +2783,15 @@ export default function ReaderScreen() {
           </Text>
         )}
       </View>
+
+      {/* Persistent top-left chapter title (blends seamlessly into page background) */}
+      {!isComicBook && (
+        <ReaderTopChapterHeader
+          chapterTitle={currentChapter?.title ?? book.title}
+          horizontalPadding={horizontalPadding}
+          theme={theme}
+        />
+      )}
 
       {/* Main Content Stage (immersive full-screen; exact inner layout measured via onLayout) */}
       <View style={styles.stageWrap} onLayout={handleStageLayout}>
@@ -2506,13 +2888,14 @@ export default function ReaderScreen() {
             nextPage={nextPage}
             hasPrevChapter={chapterIndex > 0}
             hasNextChapter={chapterIndex < chapters.length - 1}
+            scrollInitialAnchor={scrollChapterAnchor}
             hudOpen={hudOpen}
             ttsHighlight={ttsHighlight}
             onSpeakParagraph={ttsStatus === 'idle' ? undefined : handleSpeakParagraph}
             onNextPage={handleNextPage}
             onPrevPage={handlePrevPage}
             onNextChapter={() => goToChapter(chapterIndex + 1, false)}
-            onPrevChapter={() => goToChapter(chapterIndex - 1, false)}
+            onPrevChapter={() => goToChapter(chapterIndex - 1, true)}
             onVisibleParagraphChange={handleVisibleParagraphChange}
             onCloseHud={closeReaderHud}
             onToggleHud={() => {
@@ -2525,14 +2908,16 @@ export default function ReaderScreen() {
         )}
       </View>
 
-      {/* Subtle semi-transparent top veil to soften the status-bar / notch zone during reading */}
-      {!hudOpen && insets.top > 0 && (
-        <View
-          pointerEvents="none"
-          style={[
-            styles.statusBarScrim,
-            { height: insets.top, backgroundColor: statusBarScrimColor },
-          ]}
+      {/* Persistent bottom-left chapter progress + bottom-right clock & real battery */}
+      {!isComicBook && (
+        <ReaderBottomStatusFooter
+          chapterIndex={chapterIndex}
+          totalChapters={chapters.length}
+          pageIndex={safePageIndex}
+          totalPages={pages.length}
+          isScrollMode={pageTurnMode === 'scroll'}
+          horizontalPadding={horizontalPadding}
+          theme={theme}
         />
       )}
 
@@ -2570,6 +2955,8 @@ export default function ReaderScreen() {
         azureVoice={azureVoice}
         azureStyle={azureStyle}
         ttsNotice={ttsNotice}
+        sleepTimerLabel={sleepTimerLabel}
+        sleepTimerWaitingSentence={sleepTimerWaitingSentence}
         cacheProgress={cacheProgress}
         sourceCandidates={sourceCandidates}
         searchingSources={searchingSources}
@@ -2607,6 +2994,7 @@ export default function ReaderScreen() {
         onSelectEdgeVoice={handleSelectEdgeVoice}
         onSelectAzureVoice={handleSelectAzureVoice}
         onOpenTtsSettings={handleOpenTtsSettings}
+        onOpenSleepTimer={() => setSleepTimerSheetVisible(true)}
         onStartCache={handleStartCache}
         onCancelCache={handleCancelCache}
         onClearBookCache={handleClearBookCache}
@@ -2614,6 +3002,25 @@ export default function ReaderScreen() {
         onRefreshSources={handleRefreshSourceCandidates}
         onSelectSourceCandidate={(candidate) => void handleSelectSourceCandidate(candidate)}
       />
+
+      {!isComicBook && (
+        <TtsSleepTimerSheet
+          visible={sleepTimerSheetVisible}
+          bottomInset={insets.bottom}
+          theme={theme}
+          sleepTimer={sleepTimer}
+          nowMs={sleepTimerNowMs}
+          customMinutes={ttsSleepCustomMinutes}
+          finishSentence={ttsSleepFinishSentence}
+          onClose={() => setSleepTimerSheetVisible(false)}
+          onSelectTimePreset={handleSelectSleepTimePreset}
+          onSelectChapterPreset={handleSelectSleepChapterPreset}
+          onCommitCustomMinutes={handleCommitCustomSleepMinutes}
+          onExtend10Minutes={handleExtendSleepTimer10Min}
+          onClearTimer={handleClearSleepTimer}
+          onToggleFinishSentence={setTtsSleepFinishSentence}
+        />
+      )}
     </View>
   );
 }
@@ -2646,12 +3053,5 @@ const styles = StyleSheet.create({
     left: -9999,
     top: 0,
     opacity: 0,
-  },
-  statusBarScrim: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    zIndex: 15,
   },
 });

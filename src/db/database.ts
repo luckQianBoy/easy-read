@@ -42,6 +42,8 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   azureSpeechRegion: 'eastasia',
   azureVoice: 'zh-CN-XiaoxiaoNeural',
   azureStyle: 'narration-relaxed',
+  ttsSleepFinishSentence: true,
+  ttsSleepCustomMinutes: 25,
 };
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
