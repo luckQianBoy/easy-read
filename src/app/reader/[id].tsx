@@ -1,4 +1,9 @@
-import { type AudioPlayer, createAudioPlayer } from 'expo-audio';
+import {
+  type AudioPlayer,
+  clearAllPreloadedSources,
+  createAudioPlayer,
+  preload as preloadAudioSource,
+} from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { router, Stack, useLocalSearchParams, usePreventRemove } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -375,6 +380,9 @@ export default function ReaderScreen() {
   const lastSegProgressRef = useRef(0);
   const lastAudioCurrentTimeRef = useRef(-1);
   const lastAudioProgressAtRef = useRef(0);
+  const awaitingAudioPlayStartRef = useRef(false);
+  const lastAutoKickAtRef = useRef(0);
+  const preloadedUrisRef = useRef<Set<string>>(new Set());
   const ttsWatchdogTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ttsSynthesizingRef = useRef(false);
   const ttsInterruptedWhilePlayingRef = useRef(false);
@@ -409,8 +417,23 @@ export default function ReaderScreen() {
     }
   }, []);
 
+  const preloadAudioUri = useCallback((uri: string) => {
+    if (Platform.OS === 'web' || !uri) return;
+    const set = preloadedUrisRef.current;
+    if (set.has(uri)) return;
+    if (set.size >= 6) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+    set.add(uri);
+    void preloadAudioSource({ uri }).catch(() => {
+      preloadedUrisRef.current.delete(uri);
+    });
+  }, []);
+
   const pauseAzurePlayer = useCallback(() => {
     clearTtsWatchdog();
+    awaitingAudioPlayStartRef.current = false;
     azureFinishHandlerRef.current = null;
     azureErrorHandlerRef.current = null;
     try {
@@ -466,6 +489,13 @@ export default function ReaderScreen() {
 
   const destroyAzurePlayer = useCallback(() => {
     clearTtsWatchdog();
+    awaitingAudioPlayStartRef.current = false;
+    preloadedUrisRef.current.clear();
+    if (Platform.OS !== 'web') {
+      void clearAllPreloadedSources().catch(() => {
+        // Ignore preload cache cleanup errors
+      });
+    }
     azureFinishHandlerRef.current = null;
     azureErrorHandlerRef.current = null;
     lockScreenMetaKeyRef.current = '';
@@ -582,6 +612,7 @@ export default function ReaderScreen() {
     });
     azurePlayerSubRef.current = player.addListener('playbackStatusUpdate', (status) => {
       if (status.didJustFinish) {
+        awaitingAudioPlayStartRef.current = false;
         clearTtsWatchdog();
         lastSegProgressRef.current = 1;
         const handler = azureFinishHandlerRef.current;
@@ -591,12 +622,35 @@ export default function ReaderScreen() {
         return;
       }
       if (status.error) {
+        awaitingAudioPlayStartRef.current = false;
         clearTtsWatchdog();
         const errHandler = azureErrorHandlerRef.current;
         azureFinishHandlerRef.current = null;
         azureErrorHandlerRef.current = null;
         errHandler?.(status.error);
         return;
+      }
+      if (status.playing) {
+        awaitingAudioPlayStartRef.current = false;
+      } else if (
+        awaitingAudioPlayStartRef.current &&
+        status.isLoaded &&
+        ttsStatusRef.current === 'playing' &&
+        !ttsNativePausedRef.current &&
+        !ttsSynthesizingRef.current &&
+        !ttsInterruptedWhilePlayingRef.current
+      ) {
+        // On iOS AVPlayer, calling play() right after replace() on a paused item can be swallowed
+        // before AVPlayerItem reaches .readyToPlay. Kick playback immediately upon isLoaded!
+        const now = Date.now();
+        if (now - lastAutoKickAtRef.current >= 160) {
+          lastAutoKickAtRef.current = now;
+          try {
+            player.play();
+          } catch {
+            // Watchdog below remains as fallback
+          }
+        }
       }
       if (status.playing && status.duration > 0) {
         if (Math.abs(status.currentTime - lastAudioCurrentTimeRef.current) > 0.05) {
@@ -623,7 +677,7 @@ export default function ReaderScreen() {
       const startedAt = Date.now();
       lastAudioCurrentTimeRef.current = -1;
       lastAudioProgressAtRef.current = startedAt;
-      let nudgedPlay = false;
+      let playKickCount = 0;
 
       ttsWatchdogTimerRef.current = setInterval(() => {
         if (
@@ -637,9 +691,17 @@ export default function ReaderScreen() {
         }
         const now = Date.now();
         const stalledMs = now - lastAudioProgressAtRef.current;
-        // If AVPlayer missed initial play() right after replace(), gently nudge play() once
-        if (!nudgedPlay && stalledMs >= 3_000 && player.paused && !player.isBuffering) {
-          nudgedPlay = true;
+        // If AVPlayer missed initial play() right after replace(), nudge play() quickly (~500ms)
+        // instead of waiting 3+ seconds in silence.
+        const kickThresholds = [500, 1_200, 2_200];
+        if (
+          playKickCount < kickThresholds.length &&
+          stalledMs >= kickThresholds[playKickCount] &&
+          player.paused &&
+          !player.isBuffering
+        ) {
+          playKickCount += 1;
+          lastAutoKickAtRef.current = now;
           try {
             player.play();
           } catch {
@@ -649,12 +711,13 @@ export default function ReaderScreen() {
         }
         // If no playback progress for 12s (e.g. dropped didJustFinish or wedged item), recover automatically
         if (stalledMs >= 12_000) {
+          awaitingAudioPlayStartRef.current = false;
           clearTtsWatchdog();
           azureFinishHandlerRef.current = null;
           azureErrorHandlerRef.current = null;
           onStuckRecover();
         }
-      }, 1_500);
+      }, 500);
     },
     [clearTtsWatchdog]
   );
@@ -2076,13 +2139,32 @@ export default function ReaderScreen() {
         );
 
         const upcomingTexts = collectUpcomingTexts(8);
-        prefetchEdgeSentences(
-          upcomingTexts.map((t) => ({
-            text: t,
-            voice: cfg.edgeVoice,
-            rate,
-          }))
-        );
+        upcomingTexts.forEach((text, idx) => {
+          if (!text.trim()) return;
+          const reqPromise = synthesizeEdgeSentenceToFile(
+            {
+              text,
+              voice: cfg.edgeVoice,
+              rate,
+            },
+            'low'
+          );
+          if (idx < 2) {
+            void reqPromise
+              .then((nextUri) => {
+                if (ttsStatusRef.current === 'playing') {
+                  preloadAudioUri(nextUri);
+                }
+              })
+              .catch(() => {
+                // Ignore background prefetch errors
+              });
+          } else {
+            void reqPromise.catch(() => {
+              // Ignore background prefetch errors
+            });
+          }
+        });
 
         try {
           const [uri] = await Promise.all([currentPromise, ensureTtsAudioMode()]);
@@ -2101,6 +2183,9 @@ export default function ReaderScreen() {
               advanceAfterSegment();
             }
           };
+          preloadedUrisRef.current.delete(uri);
+          awaitingAudioPlayStartRef.current = true;
+          lastAutoKickAtRef.current = Date.now();
           player.replace({ uri });
           player.play();
           armPlaybackWatchdog(sessionId, player, advanceAfterSegment);
@@ -2145,12 +2230,31 @@ export default function ReaderScreen() {
               advanceAfterSegment();
             }
           };
+          preloadedUrisRef.current.delete(uri);
+          awaitingAudioPlayStartRef.current = true;
+          lastAutoKickAtRef.current = Date.now();
           player.replace({ uri });
           player.play();
           armPlaybackWatchdog(sessionId, player, advanceAfterSegment);
-          prefetchAzureSentences(
-            collectUpcomingTexts(5).map((text) => ({ text, ...voiceOptions }))
-          );
+          collectUpcomingTexts(5).forEach((text, idx) => {
+            if (!text.trim()) return;
+            const reqPromise = synthesizeAzureSentenceToFile({ text, ...voiceOptions });
+            if (idx < 2) {
+              void reqPromise
+                .then((nextUri) => {
+                  if (ttsStatusRef.current === 'playing') {
+                    preloadAudioUri(nextUri);
+                  }
+                })
+                .catch(() => {
+                  // Ignore background prefetch errors
+                });
+            } else {
+              void reqPromise.catch(() => {
+                // Ignore background prefetch errors
+              });
+            }
+          });
           return;
         } catch (err) {
           if (ttsSessionIdRef.current === sessionId) {
@@ -2251,6 +2355,7 @@ export default function ReaderScreen() {
       interruptTtsPlayback,
       destroyAzurePlayer,
       getOrCreateAzurePlayer,
+      preloadAudioUri,
       syncLockScreenMetadata,
       armPlaybackWatchdog,
     ]
@@ -2420,6 +2525,7 @@ export default function ReaderScreen() {
         // Ignore pause error
       }
       clearTtsWatchdog();
+      awaitingAudioPlayStartRef.current = false;
       ttsNativePausedRef.current = true;
       ttsStatusRef.current = 'paused';
       setTtsStatus('paused');

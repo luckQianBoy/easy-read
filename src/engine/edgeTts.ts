@@ -20,10 +20,14 @@ export interface EdgeSynthRequest {
 
 const EDGE_CACHE_DIR = 'easyread_edge_tts';
 const MAX_CACHED_CLIPS = 120;
-const EDGE_CONNECT_TIMEOUT_MS = 5_500;
-const EDGE_TURN_TIMEOUT_MS = 9_000;
+const EDGE_CONNECT_TIMEOUT_MS = 4_500;
+const EDGE_TURN_TIMEOUT_MS = 8_000;
+const EDGE_LOW_TURN_TIMEOUT_MS = 6_000;
 const EDGE_MAX_ATTEMPTS = 4;
-const EDGE_IDLE_WS_MAX_MS = 20_000;
+const EDGE_IDLE_WS_MAX_MS = 90_000;
+// Preempt a stalled low-priority prefetch job quickly when high-priority playback needs the socket.
+const EDGE_PREEMPT_GRACE_MS = 1_200;
+const EDGE_PREEMPT_IMMEDIATE_AGE_MS = 2_500;
 // Proactively rotate the shared WebSocket every 4 min (before Microsoft's 5-min Sec-MS-GEC
 // window or cellular NAT timeout silently half-opens the socket during multi-chapter playback).
 const EDGE_MAX_WS_LIFETIME_MS = 4 * 60_000;
@@ -188,8 +192,38 @@ let activeTurn: ActiveTurn | null = null;
 const pendingJobs: QueuedJob[] = [];
 let drainingQueue = false;
 let activeJob: QueuedJob | null = null;
+let activeJobStartedAt = 0;
+let preemptTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearPreemptTimer() {
+  if (preemptTimer) {
+    clearTimeout(preemptTimer);
+    preemptTimer = null;
+  }
+}
+
+function scheduleLowPriorityPreemption() {
+  const current = activeJob;
+  if (!current || current.priority !== 'low') return;
+  current.skipRetries = true;
+  const elapsed = Date.now() - activeJobStartedAt;
+  if (elapsed >= EDGE_PREEMPT_IMMEDIATE_AGE_MS) {
+    clearPreemptTimer();
+    teardownSharedWs('让出高优先级播放通道');
+    return;
+  }
+  if (preemptTimer) return;
+  const waitMs = Math.max(200, Math.min(EDGE_PREEMPT_GRACE_MS, EDGE_PREEMPT_IMMEDIATE_AGE_MS - elapsed));
+  preemptTimer = setTimeout(() => {
+    preemptTimer = null;
+    if (activeJob === current && current.priority === 'low') {
+      teardownSharedWs('让出高优先级播放通道');
+    }
+  }, waitMs);
+}
 
 function teardownSharedWs(reason?: string) {
+  clearPreemptTimer();
   const ws = sharedWs;
   sharedWs = null;
   sharedWsReady = false;
@@ -354,7 +388,10 @@ function openSharedWs(): Promise<WebSocket> {
   });
 }
 
-async function runSingleTurn(req: EdgeSynthRequest): Promise<Uint8Array> {
+async function runSingleTurn(
+  req: EdgeSynthRequest,
+  timeoutMs = EDGE_TURN_TIMEOUT_MS
+): Promise<Uint8Array> {
   const ws = await openSharedWs();
   return new Promise<Uint8Array>((resolve, reject) => {
     const reqId = generateRandomHex(16, false);
@@ -369,7 +406,7 @@ async function runSingleTurn(req: EdgeSynthRequest): Promise<Uint8Array> {
 
     const timer = setTimeout(() => {
       teardownSharedWs('Edge 语音合成超时');
-    }, EDGE_TURN_TIMEOUT_MS);
+    }, timeoutMs);
 
     activeTurn = { chunks: [], resolve, reject, timer };
     try {
@@ -386,15 +423,19 @@ async function fetchEdgeMp3Bytes(job: QueuedJob): Promise<Uint8Array> {
   }
 
   let lastErr: Error = new Error('无法连接微软 Edge 语音服务');
-  const retryDelaysMs = [250, 650, 1100];
+  const retryDelaysMs = [200, 550, 950];
   for (let attempt = 1; attempt <= EDGE_MAX_ATTEMPTS; attempt++) {
     if (job.skipRetries && attempt > 1) break;
     try {
-      return await runSingleTurn(job.req);
+      const turnTimeout =
+        job.priority === 'high' ? EDGE_TURN_TIMEOUT_MS : EDGE_LOW_TURN_TIMEOUT_MS;
+      return await runSingleTurn(job.req, turnTimeout);
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error('Edge 语音合成失败');
       teardownSharedWs();
-      const maxAttempts = job.priority === 'high' ? EDGE_MAX_ATTEMPTS : 2;
+      // Low-priority prefetch jobs fail fast (1 attempt) so they never stall playback with
+      // clock-sync / retry loops; high-priority playback jobs get full recovery retries.
+      const maxAttempts = job.priority === 'high' ? EDGE_MAX_ATTEMPTS : 1;
       if (job.skipRetries || attempt >= maxAttempts) break;
       // On iOS, 403 clock-skew / cold TLS resets surface as `code 1006` / `OSStatus` without "403".
       // Always warm HTTPS + sync server clock on first failure before retrying!
@@ -402,7 +443,7 @@ async function fetchEdgeMp3Bytes(job: QueuedJob): Promise<Uint8Array> {
         await syncEdgeClockFromServer(true);
       }
       if (!job.skipRetries) {
-        await sleep(retryDelaysMs[attempt - 1] ?? 1000);
+        await sleep(retryDelaysMs[attempt - 1] ?? 950);
       }
     }
   }
@@ -432,6 +473,7 @@ async function drainPriorityQueue() {
       const job = pendingJobs.splice(pickIdx, 1)[0];
       if (!job || job.cancelled) continue;
       activeJob = job;
+      activeJobStartedAt = Date.now();
 
       try {
         const cached = checkCachedClipUri(job.clipKey);
@@ -445,7 +487,9 @@ async function drainPriorityQueue() {
       } catch (err) {
         job.reject(err instanceof Error ? err : new Error('Edge 语音合成失败'));
       } finally {
+        clearPreemptTimer();
         activeJob = null;
+        activeJobStartedAt = 0;
         inFlightSynth.delete(job.clipKey);
       }
     }
@@ -488,8 +532,14 @@ export function clearEdgePrefetchQueue(): void {
 }
 
 export function clearEdgePlaybackQueue(): void {
-  // Let the current WebSocket turn finish so the connection and audio can be reused.
-  if (activeJob) activeJob.skipRetries = true;
+  if (activeJob) {
+    activeJob.skipRetries = true;
+    // If an in-flight prefetch or slow turn is holding the socket, tear it down immediately
+    // so the user's new playback position doesn't wait behind a stale request.
+    if (activeJob.priority === 'low' || Date.now() - activeJobStartedAt >= 1_500) {
+      teardownSharedWs('切换听书位置');
+    }
+  }
   clearQueuedEdgeJobs(true);
 }
 
@@ -512,10 +562,14 @@ export function synthesizeEdgeSentenceToFile(
     // Promote an already-queued prefetch job to high priority if playback needs it now!
     if (priority === 'high') {
       const queued = pendingJobs.find((j) => j.clipKey === clipKey && !j.cancelled);
-      if (queued) queued.priority = 'high';
+      if (queued) {
+        queued.priority = 'high';
+        scheduleLowPriorityPreemption();
+      }
       if (activeJob?.clipKey === clipKey) {
         activeJob.priority = 'high';
         activeJob.skipRetries = false;
+        clearPreemptTimer();
       }
     }
     return pending;
@@ -532,6 +586,7 @@ export function synthesizeEdgeSentenceToFile(
     };
     if (priority === 'high') {
       pendingJobs.unshift(job);
+      scheduleLowPriorityPreemption();
     } else {
       pendingJobs.push(job);
     }
