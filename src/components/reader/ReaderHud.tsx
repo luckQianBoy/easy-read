@@ -9,6 +9,7 @@ import {
   Switch,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 
@@ -73,6 +74,9 @@ export interface ReaderHudProps {
   pageTurnMode: PageTurnMode;
   comicOrientation: ComicOrientation;
   comicReadMode: ComicReadMode;
+  comicWebtoonWidthPct: number;
+  comicWebtoonGap: boolean;
+  comicCoverStandalone: boolean;
   readerBrightness: number;
   readerBrightnessFollowSystem: boolean;
   readerFont: ReaderFontId;
@@ -95,6 +99,7 @@ export interface ReaderHudProps {
   searchingSources: boolean;
   switchingSourceId: string | null;
   onBack: () => void;
+  onCloseHud: () => void;
   onAddToShelf: () => void;
   onSetPanel: (panel: ActiveHudPanel) => void;
   onOpenTtsPanel: () => void;
@@ -107,6 +112,9 @@ export interface ReaderHudProps {
   onSelectPageTurnMode: (mode: PageTurnMode) => void;
   onSelectComicOrientation: (orientation: ComicOrientation) => void;
   onSelectComicReadMode: (mode: ComicReadMode) => void;
+  onSelectComicWebtoonWidthPct: (pct: number) => void;
+  onToggleComicWebtoonGap: (gap: boolean) => void;
+  onToggleComicCoverStandalone: (standalone: boolean) => void;
   onChangeBrightness: (nextBrightness: number) => void;
   onToggleBrightnessFollowSystem: (follow: boolean) => void;
   onSelectReaderFont: (font: ReaderFontId) => void;
@@ -154,6 +162,9 @@ export function ReaderHud(props: ReaderHudProps) {
     pageTurnMode,
     comicOrientation,
     comicReadMode,
+    comicWebtoonWidthPct,
+    comicWebtoonGap,
+    comicCoverStandalone,
     readerBrightness,
     readerBrightnessFollowSystem,
     readerFont,
@@ -176,6 +187,7 @@ export function ReaderHud(props: ReaderHudProps) {
     searchingSources,
     switchingSourceId,
     onBack,
+    onCloseHud,
     onAddToShelf,
     onSetPanel,
     onOpenTtsPanel,
@@ -188,6 +200,9 @@ export function ReaderHud(props: ReaderHudProps) {
     onSelectPageTurnMode,
     onSelectComicOrientation,
     onSelectComicReadMode,
+    onSelectComicWebtoonWidthPct,
+    onToggleComicWebtoonGap,
+    onToggleComicCoverStandalone,
     onChangeBrightness,
     onToggleBrightnessFollowSystem,
     onSelectReaderFont,
@@ -208,6 +223,25 @@ export function ReaderHud(props: ReaderHudProps) {
     onRefreshSources,
     onSelectSourceCandidate,
   } = props;
+
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const isWideHud = windowWidth >= 700;
+  const isCompactLandscape = windowHeight < 520;
+  const hudContentStyle = isWideHud ? styles.hudCenteredInner : undefined;
+  const maxExpandablePanelHeight = isCompactLandscape
+    ? Math.max(130, Math.round(windowHeight * 0.44))
+    : Math.min(440, Math.round(windowHeight * 0.56));
+  const tocListHeight = isCompactLandscape
+    ? Math.max(92, maxExpandablePanelHeight - 86)
+    : isWideHud
+      ? Math.min(340, Math.round(windowHeight * 0.36))
+      : 220;
+  const sourceListHeight = isCompactLandscape
+    ? Math.max(92, maxExpandablePanelHeight - 44)
+    : 220;
+  const comicCacheListHeight = isCompactLandscape
+    ? Math.max(80, maxExpandablePanelHeight - 108)
+    : 168;
 
   const [tocReversed, setTocReversed] = useState(false);
   const [tocQuery, setTocQuery] = useState('');
@@ -370,18 +404,27 @@ export function ReaderHud(props: ReaderHudProps) {
 
   return (
     <>
+      {/* Full-screen transparent backdrop so tapping any gap outside HUD bars always closes HUD */}
+      <Pressable
+        accessible={false}
+        onPress={onCloseHud}
+        style={[StyleSheet.absoluteFill, styles.hudDismissBackdrop]}
+      />
+
       {/* Top Bar */}
       <View
         style={[
           styles.topBar,
           {
-            paddingTop: Math.max(12, topInset + 4),
+            paddingTop: isCompactLandscape ? Math.max(6, topInset + 2) : Math.max(12, topInset + 4),
+            paddingBottom: isCompactLandscape ? 6 : 10,
             paddingLeft: Math.max(14, leftInset + 8),
             paddingRight: Math.max(14, rightInset + 8),
             backgroundColor: theme.hudBackground,
             borderBottomColor: theme.border,
           },
         ]}>
+        <View style={[styles.topBarInner, hudContentStyle]}>
         <Pressable onPress={onBack} style={styles.backBtn} hitSlop={8}>
           <Ionicons name="chevron-back" size={22} color={theme.accent} />
           <Text style={[styles.backText, { color: theme.accent }]}>
@@ -464,6 +507,18 @@ export function ReaderHud(props: ReaderHudProps) {
               换源
             </Text>
           </Pressable>
+          <Pressable
+            onPress={onCloseHud}
+            accessibilityRole="button"
+            accessibilityLabel="收起菜单"
+            style={[
+              styles.closeHudBtn,
+              { backgroundColor: theme.isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.06)' },
+            ]}
+            hitSlop={8}>
+            <Ionicons name="close" size={16} color={theme.text} />
+          </Pressable>
+        </View>
         </View>
       </View>
 
@@ -472,13 +527,14 @@ export function ReaderHud(props: ReaderHudProps) {
         style={[
           styles.bottomBar,
           {
-            paddingBottom: Math.max(14, bottomInset + 6),
+            paddingBottom: isCompactLandscape ? Math.max(6, bottomInset + 2) : Math.max(14, bottomInset + 6),
             paddingLeft: leftInset,
             paddingRight: rightInset,
             backgroundColor: theme.hudBackground,
             borderTopColor: theme.border,
           },
         ]}>
+        <View style={hudContentStyle}>
         {/* Expandable Panel: TOC with Quick Search & Jump */}
         {activePanel === 'toc' && (
           <View style={[styles.panelBox, { borderBottomColor: theme.border }]}>
@@ -557,7 +613,7 @@ export function ReaderHud(props: ReaderHudProps) {
                 key={`${tocReversed ? 'desc' : 'asc'}:${tocQuery.trim() ? 'filtered' : 'all'}`}
                 data={orderedChapters}
                 keyExtractor={(item) => item.id}
-                style={styles.tocList}
+                style={[styles.tocList, { height: tocListHeight }]}
                 keyboardShouldPersistTaps="handled"
                 getItemLayout={(_, index) => ({
                   length: TOC_ITEM_HEIGHT,
@@ -611,7 +667,18 @@ export function ReaderHud(props: ReaderHudProps) {
 
         {/* Expandable Panel: Style, Brightness, Font, Volume-Key & Page Turn Mode */}
         {activePanel === 'style' && (
-          <View style={[styles.panelBox, { borderBottomColor: theme.border, gap: 12 }]}>
+          <ScrollView
+            style={[
+              styles.panelBoxScrollable,
+              { borderBottomColor: theme.border, maxHeight: maxExpandablePanelHeight },
+            ]}
+            contentContainerStyle={[
+              styles.panelBoxScrollContent,
+              isCompactLandscape && styles.panelBoxCompact,
+              { gap: isCompactLandscape ? 9 : 12 },
+            ]}
+            showsVerticalScrollIndicator={false}
+            bounces={false}>
             {/* In-App Soft Brightness Slider (shared by Novel & Comic) */}
             <ReaderBrightnessSlider
               brightness={readerBrightness}
@@ -623,12 +690,51 @@ export function ReaderHud(props: ReaderHudProps) {
 
             {isComicBook ? (
               <>
-                {/* Screen Orientation: Portrait vs Landscape */}
-                <View style={styles.controlRow}>
-                  <Text style={[styles.controlLabel, { color: theme.subText }]}>屏幕方向</Text>
+                {/* Comic Reading Mode: Webtoon / RTL Double Spread / RTL Single / LTR Single */}
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.controlLabel, { color: theme.subText }]}>阅读方式</Text>
                   <View style={styles.pillRow}>
                     {(
                       [
+                        { id: 'vertical', label: '条漫' },
+                        { id: 'double_rtl', label: '日漫双页' },
+                        { id: 'rtl', label: '日漫单页' },
+                        { id: 'horizontal', label: '左→右' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = comicReadMode === opt.id;
+                      return (
+                        <Pressable
+                          key={opt.id}
+                          onPress={() => onSelectComicReadMode(opt.id)}
+                          style={[
+                            styles.modeBtn,
+                            {
+                              borderColor: active ? theme.accent : theme.border,
+                              backgroundColor: active ? theme.accent : 'transparent',
+                            },
+                          ]}>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              fontWeight: '600',
+                              color: active ? '#FFFFFF' : theme.text,
+                            }}>
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {/* Screen Orientation: Auto / Portrait / Landscape */}
+                <View style={styles.controlRow}>
+                  <Text style={[styles.controlLabel, { color: theme.subText }]}>屏幕方向</Text>
+                  <View style={[styles.pillRow, { flex: 1, maxWidth: 240 }]}>
+                    {(
+                      [
+                        { id: 'auto', label: '自动' },
                         { id: 'portrait', label: '竖屏' },
                         { id: 'landscape', label: '横屏' },
                       ] as const
@@ -659,44 +765,81 @@ export function ReaderHud(props: ReaderHudProps) {
                   </View>
                 </View>
 
-                {/* Comic Reading Mode: Vertical Strip vs Horizontal Paging */}
-                <View style={styles.controlRow}>
-                  <Text style={[styles.controlLabel, { color: theme.subText }]}>阅读方式</Text>
-                  <View style={styles.pillRow}>
-                    {(
-                      [
-                        { id: 'vertical', label: '条漫竖滑' },
-                        { id: 'horizontal', label: '横向翻页' },
-                      ] as const
-                    ).map((opt) => {
-                      const active = comicReadMode === opt.id;
-                      return (
-                        <Pressable
-                          key={opt.id}
-                          onPress={() => onSelectComicReadMode(opt.id)}
-                          style={[
-                            styles.modeBtn,
-                            {
-                              borderColor: active ? theme.accent : theme.border,
-                              backgroundColor: active ? theme.accent : 'transparent',
-                            },
-                          ]}>
-                          <Text
-                            style={{
-                              fontSize: 12,
-                              fontWeight: '600',
-                              color: active ? '#FFFFFF' : theme.text,
-                            }}>
-                            {opt.label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </View>
+                {/* Webtoon-specific controls */}
+                {comicReadMode === 'vertical' && (
+                  <>
+                    <View style={{ gap: 6 }}>
+                      <Text style={[styles.controlLabel, { color: theme.subText }]}>条漫宽度</Text>
+                      <View style={styles.pillRow}>
+                        {(
+                          [
+                            { value: 0, label: '自动' },
+                            { value: 65, label: '65%' },
+                            { value: 80, label: '80%' },
+                            { value: 90, label: '90%' },
+                            { value: 100, label: '全宽' },
+                          ] as const
+                        ).map((opt) => {
+                          const active = comicWebtoonWidthPct === opt.value;
+                          return (
+                            <Pressable
+                              key={opt.value}
+                              onPress={() => onSelectComicWebtoonWidthPct(opt.value)}
+                              style={[
+                                styles.modeBtn,
+                                {
+                                  borderColor: active ? theme.accent : theme.border,
+                                  backgroundColor: active ? theme.accent : 'transparent',
+                                },
+                              ]}>
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: '600',
+                                  color: active ? '#FFFFFF' : theme.text,
+                                }}>
+                                {opt.label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                    <View style={styles.controlRow}>
+                      <Text style={[styles.controlLabel, { color: theme.subText }]}>
+                        页间留缝（关闭为无缝拼接）
+                      </Text>
+                      <Switch
+                        value={comicWebtoonGap}
+                        onValueChange={onToggleComicWebtoonGap}
+                        trackColor={{ false: theme.border, true: theme.accent }}
+                      />
+                    </View>
+                  </>
+                )}
 
-                <Text style={{ color: theme.subText, fontSize: 11 }}>
-                  支持双指捏合自由缩放（1x–3.8x）、双击快速放大 / 还原，放大后可自由拖动画面。
+                {/* Double-page spread controls */}
+                {comicReadMode === 'double_rtl' && (
+                  <View style={styles.controlRow}>
+                    <Text style={[styles.controlLabel, { color: theme.subText }]}>
+                      封面单页独立对齐
+                    </Text>
+                    <Switch
+                      value={comicCoverStandalone}
+                      onValueChange={onToggleComicCoverStandalone}
+                      trackColor={{ false: theme.border, true: theme.accent }}
+                    />
+                  </View>
+                )}
+
+                <Text style={{ color: theme.subText, fontSize: 11, lineHeight: 16 }}>
+                  {comicReadMode === 'vertical'
+                    ? '条漫模式：超长韩漫条图自动高清切片防模糊 · 支持双指缩放与双击放大。'
+                    : comicReadMode === 'double_rtl'
+                      ? '日漫双页：平板横屏自动双页并排，跨页宽图自动整屏铺满，点左边缘下一页。'
+                      : comicReadMode === 'rtl'
+                        ? '日漫单页：点左边缘翻下一页、右边缘回上一页，支持双指缩放。'
+                        : '普通单页：点右边缘翻下一页、左边缘回上一页，支持双指缩放。'}
                 </Text>
               </>
             ) : (
@@ -848,7 +991,7 @@ export function ReaderHud(props: ReaderHudProps) {
                 })}
               </View>
             </View>
-          </View>
+          </ScrollView>
         )}
 
         {/* Expandable Panel: Source Switcher */}
@@ -892,7 +1035,7 @@ export function ReaderHud(props: ReaderHudProps) {
                   index,
                 })}
                 onScrollToIndexFailed={() => undefined}
-                style={styles.sourceList}
+                style={[styles.sourceList, { maxHeight: sourceListHeight }]}
                 renderItem={({ item, index }) => {
                   const isCurrent = item.sourceId === sourceId;
                   const isSwitching = switchingSourceId === item.sourceId;
@@ -986,7 +1129,7 @@ export function ReaderHud(props: ReaderHudProps) {
               <FlatList
                 data={chapters}
                 keyExtractor={(item) => item.id}
-                style={styles.comicCacheList}
+                style={[styles.comicCacheList, { maxHeight: comicCacheListHeight }]}
                 initialScrollIndex={Math.max(0, Math.min(chapters.length - 1, currentChapterIndex))}
                 getItemLayout={(_, index) => ({
                   length: 38,
@@ -1416,12 +1559,16 @@ export function ReaderHud(props: ReaderHudProps) {
         )}
 
         {/* Chapter Progress Row */}
-        <View style={styles.chapterRow}>
+        <View style={[styles.chapterRow, isCompactLandscape && styles.chapterRowCompact]}>
           <Pressable
             accessibilityRole="button"
             onPress={onPrevChapter}
             disabled={!hasPreviousChapter}
-            style={[styles.chapterNavButton, !hasPreviousChapter && styles.chapterNavDisabled]}>
+            style={[
+              styles.chapterNavButton,
+              isCompactLandscape && styles.chapterNavButtonCompact,
+              !hasPreviousChapter && styles.chapterNavDisabled,
+            ]}>
             <Text style={[styles.chapterNavLabel, { color: theme.text }]}>上一章</Text>
           </Pressable>
           <View style={[styles.progressTrack, { backgroundColor: theme.border }]}>
@@ -1442,6 +1589,7 @@ export function ReaderHud(props: ReaderHudProps) {
             style={[
               styles.chapterNavButton,
               styles.nextChapterButton,
+              isCompactLandscape && styles.chapterNavButtonCompact,
               !hasNextChapter && styles.chapterNavDisabled,
             ]}>
             <Text style={[styles.chapterNavLabel, { color: theme.text }]}>下一章</Text>
@@ -1449,7 +1597,7 @@ export function ReaderHud(props: ReaderHudProps) {
         </View>
 
         {/* Action Toolbar */}
-        <View style={styles.actionRow}>
+        <View style={[styles.actionRow, isCompactLandscape && styles.actionRowCompact]}>
           <Pressable onPress={() => togglePanel('toc')} style={styles.actionBtn}>
             <Ionicons
               name="list-outline"
@@ -1547,12 +1695,16 @@ export function ReaderHud(props: ReaderHudProps) {
             </Text>
           </Pressable>
         </View>
+        </View>
       </View>
     </>
   );
 }
 
 const styles = StyleSheet.create({
+  hudDismissBackdrop: {
+    zIndex: 25,
+  },
   topBar: {
     position: 'absolute',
     top: 0,
@@ -1562,9 +1714,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingBottom: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  topBarInner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    width: '100%',
+  },
+  hudCenteredInner: {
+    maxWidth: 780,
+    width: '100%',
+    alignSelf: 'center',
   },
   backBtn: { flexDirection: 'row', alignItems: 'center', width: 64 },
   backText: { fontSize: 15, fontWeight: '500' },
@@ -1578,6 +1738,13 @@ const styles = StyleSheet.create({
   },
   switchSourcePill: {
     paddingHorizontal: 11,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  closeHudBtn: {
+    width: 28,
     height: 28,
     borderRadius: 14,
     alignItems: 'center',
@@ -1605,6 +1772,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 14,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  panelBoxScrollable: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  panelBoxScrollContent: {
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  panelBoxCompact: {
+    paddingVertical: 10,
   },
   panelTitle: { fontSize: 12, fontWeight: '600', marginBottom: 8 },
   tocHeaderRow: {
@@ -1854,11 +2031,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 6,
   },
+  chapterRowCompact: {
+    paddingTop: 4,
+    paddingBottom: 2,
+  },
   chapterNavButton: {
     minWidth: 56,
     minHeight: 48,
     alignItems: 'flex-start',
     justifyContent: 'center',
+  },
+  chapterNavButtonCompact: {
+    minHeight: 32,
   },
   nextChapterButton: { alignItems: 'flex-end' },
   chapterNavLabel: { fontSize: 15, fontWeight: '500' },
@@ -1870,6 +2054,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-around',
     paddingTop: 6,
+  },
+  actionRowCompact: {
+    paddingTop: 2,
   },
   actionBtn: { alignItems: 'center', gap: 3, paddingHorizontal: 12, paddingVertical: 4 },
   actionLabel: { fontSize: 11, fontWeight: '500' },

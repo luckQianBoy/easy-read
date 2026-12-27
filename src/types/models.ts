@@ -1,8 +1,8 @@
 export type BookType = 'novel' | 'comic' | 'audio';
 export type BookOrigin = 'local' | 'online';
 export type PageTurnMode = 'curl' | 'cover' | 'slide' | 'scroll' | 'none';
-export type ComicOrientation = 'portrait' | 'landscape';
-export type ComicReadMode = 'vertical' | 'horizontal';
+export type ComicOrientation = 'auto' | 'portrait' | 'landscape';
+export type ComicReadMode = 'vertical' | 'horizontal' | 'rtl' | 'double_rtl';
 export type ReaderThemeId = 'light' | 'sepia' | 'green' | 'dark';
 export type ShelfLayout = 'grid' | 'list';
 export type TtsEngineId = 'system' | 'edge' | 'azure';
@@ -97,6 +97,9 @@ export interface ReaderSettings {
   pageTurnMode: PageTurnMode;
   comicOrientation: ComicOrientation;
   comicReadMode: ComicReadMode;
+  comicWebtoonWidthPct: number; // 0 = auto (phone 100%, tablet 760dp), 55..100 = explicit %
+  comicWebtoonGap: boolean;
+  comicCoverStandalone: boolean;
   shelfLayout: ShelfLayout;
   hideShelfCovers: boolean;
   ttsRate: number;

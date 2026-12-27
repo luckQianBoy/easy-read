@@ -26,6 +26,9 @@ interface ReaderStore extends ReaderSettings {
   setPageTurnMode: (mode: PageTurnMode) => void;
   setComicOrientation: (orientation: ComicOrientation) => void;
   setComicReadMode: (mode: ComicReadMode) => void;
+  setComicWebtoonWidthPct: (pct: number) => void;
+  setComicWebtoonGap: (gap: boolean) => void;
+  setComicCoverStandalone: (standalone: boolean) => void;
   setShelfLayout: (layout: ShelfLayout) => void;
   setHideShelfCovers: (hide: boolean) => void;
   setTtsRate: (rate: number) => void;
@@ -55,6 +58,9 @@ function extractSettings(state: ReaderStore): ReaderSettings {
     pageTurnMode: state.pageTurnMode,
     comicOrientation: state.comicOrientation,
     comicReadMode: state.comicReadMode,
+    comicWebtoonWidthPct: state.comicWebtoonWidthPct,
+    comicWebtoonGap: state.comicWebtoonGap,
+    comicCoverStandalone: state.comicCoverStandalone,
     shelfLayout: state.shelfLayout,
     hideShelfCovers: state.hideShelfCovers,
     ttsRate: state.ttsRate,
@@ -112,6 +118,22 @@ export const useReaderStore = create<ReaderStore>((set, get) => ({
 
   setComicReadMode: (comicReadMode) => {
     set({ comicReadMode });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setComicWebtoonWidthPct: (pct) => {
+    const normalized = pct <= 0 ? 0 : Math.min(100, Math.max(55, Math.round(pct)));
+    set({ comicWebtoonWidthPct: normalized });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setComicWebtoonGap: (comicWebtoonGap) => {
+    set({ comicWebtoonGap });
+    void saveReaderSettings(extractSettings(get()));
+  },
+
+  setComicCoverStandalone: (comicCoverStandalone) => {
+    set({ comicCoverStandalone });
     void saveReaderSettings(extractSettings(get()));
   },
 

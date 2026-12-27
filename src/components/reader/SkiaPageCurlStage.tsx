@@ -23,6 +23,7 @@ import Animated, {
 import { ReaderPageSheet } from '@/components/reader/ReaderPageSheet';
 import type { ReaderThemeConfig } from '@/constants/reader-themes';
 import type { ReaderPage, TtsSegment } from '@/parsers/paginator';
+import { getReaderTapZone } from '@/utils/tabletLayout';
 
 const PAGE_CURL_SKSL = `
 uniform shader curPage;
@@ -230,6 +231,16 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
   const isAnimating = useSharedValue(false);
   const activeDirSV = useSharedValue(0); // 0 = idle, 1 = next, -1 = prev
   const modeDirSV = useSharedValue(1); // 1 = forward, -1 = backward
+
+  // Re-sync shader anchor coordinates cleanly when stage resizes (e.g. tablet rotation)
+  useEffect(() => {
+    if (!isAnimating.get() && activeDirSV.get() === 0) {
+      pointerX.set(width);
+      originX.set(width);
+      pointerY.set(height * 0.72);
+      originY.set(height * 0.72);
+    }
+  }, [width, height, isAnimating, activeDirSV, pointerX, originX, pointerY, originY]);
 
   const captureView = (
     ref: React.RefObject<ComponentRef<typeof View> | null>
@@ -457,15 +468,16 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
   };
 
   const handleTapAt = (x: number, y: number) => {
-    if (x >= width * 0.26 && x <= width * 0.74) {
-      onToggleHud();
-      return;
-    }
     if (hudOpen) {
       onToggleHud();
       return;
     }
-    if (x < width * 0.26) {
+    const zone = getReaderTapZone(x, width);
+    if (zone === 'center') {
+      onToggleHud();
+      return;
+    }
+    if (zone === 'prev') {
       triggerProgrammaticTurn('prev', y);
     } else {
       triggerProgrammaticTurn('next', y);
@@ -473,8 +485,8 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
   };
 
   const panGesture = Gesture.Pan()
-    .activeOffsetX([-12, 12])
-    .failOffsetY([-18, 18])
+    .activeOffsetX([-16, 16])
+    .failOffsetY([-24, 24])
     .onUpdate((e) => {
       if (isAnimating.get()) return;
 
@@ -597,7 +609,8 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
 
   const tapGesture = Gesture.Tap()
     .requireExternalGestureToFail(panGesture)
-    .maxDistance(10)
+    .maxDistance(24)
+    .maxDuration(350)
     .onEnd((e, success) => {
       if (success) {
         runOnJS(handleTapAt)(e.x, e.y);
@@ -625,7 +638,7 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
     <GestureDetector gesture={panGesture}>
       <View style={[styles.stage, { backgroundColor: theme.background }]}>
         <GestureDetector gesture={tapGesture}>
-          <View style={StyleSheet.absoluteFill} />
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.tapBackdrop]} />
         </GestureDetector>
 
         {prevPage && (
@@ -734,5 +747,8 @@ const styles = StyleSheet.create({
   stage: {
     flex: 1,
     overflow: 'hidden',
+  },
+  tapBackdrop: {
+    backgroundColor: 'transparent',
   },
 });

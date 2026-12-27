@@ -1,8 +1,6 @@
 import {
   type AudioPlayer,
-  clearAllPreloadedSources,
   createAudioPlayer,
-  preload as preloadAudioSource,
 } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { router, Stack, useLocalSearchParams, usePreventRemove } from 'expo-router';
@@ -99,7 +97,7 @@ import {
 } from '@/parsers/paginator';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
-import type { Book, Chapter, TtsEngineId } from '@/types/models';
+import type { Book, Chapter, ComicOrientation, ComicReadMode, TtsEngineId } from '@/types/models';
 import {
   buildChapterTtsTimeline,
   computeChapterElapsedSeconds,
@@ -108,7 +106,12 @@ import {
   splitLockScreenLyricLines,
   type ChapterTtsTimeline,
 } from '@/utils/lockScreenLyrics';
-import { applyScreenOrientation } from '@/utils/orientation';
+import {
+  applyDefaultAppOrientation,
+  applyScreenOrientation,
+  isTabletDevice,
+} from '@/utils/orientation';
+import { getReaderHorizontalPadding } from '@/utils/tabletLayout';
 import { resolveReaderFontFamily } from '@/utils/readerFonts';
 import { toLocalDateKey } from '@/utils/readingStats';
 import {
@@ -281,6 +284,9 @@ export default function ReaderScreen() {
   const pageTurnMode = useReaderStore((s) => s.pageTurnMode);
   const comicOrientation = useReaderStore((s) => s.comicOrientation);
   const comicReadMode = useReaderStore((s) => s.comicReadMode);
+  const comicWebtoonWidthPct = useReaderStore((s) => s.comicWebtoonWidthPct);
+  const comicWebtoonGap = useReaderStore((s) => s.comicWebtoonGap);
+  const comicCoverStandalone = useReaderStore((s) => s.comicCoverStandalone);
   const ttsRate = useReaderStore((s) => s.ttsRate);
   const ttsEngine = useReaderStore((s) => s.ttsEngine);
   const ttsSystemVoice = useReaderStore((s) => s.ttsSystemVoice);
@@ -301,6 +307,9 @@ export default function ReaderScreen() {
   const setPageTurnMode = useReaderStore((s) => s.setPageTurnMode);
   const setComicOrientation = useReaderStore((s) => s.setComicOrientation);
   const setComicReadMode = useReaderStore((s) => s.setComicReadMode);
+  const setComicWebtoonWidthPct = useReaderStore((s) => s.setComicWebtoonWidthPct);
+  const setComicWebtoonGap = useReaderStore((s) => s.setComicWebtoonGap);
+  const setComicCoverStandalone = useReaderStore((s) => s.setComicCoverStandalone);
   const setTtsRate = useReaderStore((s) => s.setTtsRate);
   const setTtsEngine = useReaderStore((s) => s.setTtsEngine);
   const setTtsSystemVoice = useReaderStore((s) => s.setTtsSystemVoice);
@@ -338,6 +347,8 @@ export default function ReaderScreen() {
   const [retryToken, setRetryToken] = useState(0);
   const [hudOpen, setHudOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<ActiveHudPanel>(null);
+  const [autoLandscapeForDouble, setAutoLandscapeForDouble] = useState(false);
+  const prevAutoLandscapeRef = useRef(false);
   const [sourceCandidates, setSourceCandidates] = useState<SearchBookCandidate[]>([]);
   const [searchingSources, setSearchingSources] = useState(false);
   const [switchingSourceId, setSwitchingSourceId] = useState<string | null>(null);
@@ -382,7 +393,6 @@ export default function ReaderScreen() {
   const lastAudioProgressAtRef = useRef(0);
   const awaitingAudioPlayStartRef = useRef(false);
   const lastAutoKickAtRef = useRef(0);
-  const preloadedUrisRef = useRef<Set<string>>(new Set());
   const ttsWatchdogTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ttsSynthesizingRef = useRef(false);
   const ttsInterruptedWhilePlayingRef = useRef(false);
@@ -415,20 +425,6 @@ export default function ReaderScreen() {
       clearInterval(ttsWatchdogTimerRef.current);
       ttsWatchdogTimerRef.current = null;
     }
-  }, []);
-
-  const preloadAudioUri = useCallback((uri: string) => {
-    if (Platform.OS === 'web' || !uri) return;
-    const set = preloadedUrisRef.current;
-    if (set.has(uri)) return;
-    if (set.size >= 6) {
-      const oldest = set.values().next().value;
-      if (oldest) set.delete(oldest);
-    }
-    set.add(uri);
-    void preloadAudioSource({ uri }).catch(() => {
-      preloadedUrisRef.current.delete(uri);
-    });
   }, []);
 
   const pauseAzurePlayer = useCallback(() => {
@@ -490,12 +486,6 @@ export default function ReaderScreen() {
   const destroyAzurePlayer = useCallback(() => {
     clearTtsWatchdog();
     awaitingAudioPlayStartRef.current = false;
-    preloadedUrisRef.current.clear();
-    if (Platform.OS !== 'web') {
-      void clearAllPreloadedSources().catch(() => {
-        // Ignore preload cache cleanup errors
-      });
-    }
     azureFinishHandlerRef.current = null;
     azureErrorHandlerRef.current = null;
     lockScreenMetaKeyRef.current = '';
@@ -848,6 +838,10 @@ export default function ReaderScreen() {
     () => (book?.sourceId ? sources.find((s) => s.id === book.sourceId) ?? null : null),
     [book, sources]
   );
+  const activeSourceRecordRef = useRef<typeof activeSourceRecord>(activeSourceRecord);
+  useEffect(() => {
+    activeSourceRecordRef.current = activeSourceRecord;
+  }, [activeSourceRecord]);
 
   // Subscribe to background caching progress & chapter-cached events for this book
   useEffect(() => {
@@ -890,13 +884,13 @@ export default function ReaderScreen() {
       if (targetBook.origin !== 'online') {
         return readChapterContent(targetBook.id, ch.chapterIndex, ch.localPath);
       }
-      return ensureChapterCached(targetBook.id, ch, activeSourceRecord, {
+      return ensureChapterCached(targetBook.id, ch, activeSourceRecordRef.current, {
         retryOnce,
         // Keep comic episodes marked cached only when panel images are actually downloaded offline
         skipPersistForComic: targetBook.bookType === 'comic',
       });
     },
-    [activeSourceRecord]
+    []
   );
 
   const handleStartCache = useCallback(
@@ -1056,8 +1050,10 @@ export default function ReaderScreen() {
           }
           if (!isCurrentChapter()) return;
           chapterRetryCountRef.current = 0;
-          rawContentRef.current = fetched;
-          setRawContent(fetched);
+          if (rawContentRef.current !== fetched) {
+            rawContentRef.current = fetched;
+            setRawContent(fetched);
+          }
         } catch (err) {
           if (!isCurrentChapter()) return;
           if (!alreadySwapped) {
@@ -1304,14 +1300,52 @@ export default function ReaderScreen() {
     };
   }, []);
 
-  // Sync physical screen orientation for comic reading (and restore portrait on exit)
+  const effectiveComicOrientation: ComicOrientation =
+    autoLandscapeForDouble && comicReadMode === 'double_rtl' ? 'landscape' : comicOrientation;
+
+  const handleSelectComicReadMode = useCallback(
+    (nextMode: ComicReadMode) => {
+      setComicReadMode(nextMode);
+      if (nextMode === 'double_rtl') {
+        if (
+          !isTabletDevice() &&
+          comicOrientation !== 'landscape' &&
+          windowDims.width < windowDims.height
+        ) {
+          setAutoLandscapeForDouble(true);
+        }
+      } else {
+        setAutoLandscapeForDouble(false);
+      }
+    },
+    [setComicReadMode, comicOrientation, windowDims.width, windowDims.height]
+  );
+
+  const handleSelectComicOrientation = useCallback(
+    (nextOrientation: ComicOrientation) => {
+      setAutoLandscapeForDouble(false);
+      setComicOrientation(nextOrientation);
+    },
+    [setComicOrientation]
+  );
+
+  // Sync physical screen orientation: tablets stay freely rotatable for novels,
+  // while comics honor the user's explicit preference or temporary double-page landscape.
   useEffect(() => {
-    void applyScreenOrientation(isComicBook ? comicOrientation : 'portrait');
-  }, [isComicBook, comicOrientation]);
+    const leavingAutoLandscape = prevAutoLandscapeRef.current && !autoLandscapeForDouble;
+    prevAutoLandscapeRef.current = autoLandscapeForDouble;
+    if (isComicBook) {
+      void applyScreenOrientation(effectiveComicOrientation, {
+        snapPortraitBeforeUnlock: leavingAutoLandscape && effectiveComicOrientation === 'auto',
+      });
+    } else {
+      void applyDefaultAppOrientation();
+    }
+  }, [isComicBook, effectiveComicOrientation, autoLandscapeForDouble]);
 
   useEffect(() => {
     return () => {
-      void applyScreenOrientation('portrait');
+      void applyDefaultAppOrientation();
     };
   }, []);
   const comicImageUrls = useMemo(
@@ -1319,24 +1353,26 @@ export default function ReaderScreen() {
     [isComicBook, rawContent]
   );
 
+  const activeSourceHeaderRaw = useMemo(() => {
+    if (!activeSourceRecord) return '';
+    return parseRawLegadoSource(activeSourceRecord)?.header ?? '';
+  }, [activeSourceRecord]);
+  const activeSourceCleanUrl = activeSourceRecord?.url ? cleanBaseUrl(activeSourceRecord.url) : '';
+
   const comicSourceHeaders = useMemo(() => {
     if (!isComicBook) return undefined;
     const chapterHeaders = parseComicImageHeaders(rawContent);
-    let sourceLvl: Record<string, string> | undefined;
-    if (activeSourceRecord) {
-      const rawSource = parseRawLegadoSource(activeSourceRecord);
-      if (rawSource?.header) {
-        sourceLvl = parseSourceHeaders(rawSource.header, cleanBaseUrl(activeSourceRecord.url));
-      }
-    }
+    const sourceLvl = activeSourceHeaderRaw
+      ? parseSourceHeaders(activeSourceHeaderRaw, activeSourceCleanUrl)
+      : undefined;
     if (sourceLvl && chapterHeaders) {
       return mergeHeadersCaseInsensitive(sourceLvl, chapterHeaders);
     }
     return chapterHeaders ?? sourceLvl;
-  }, [isComicBook, rawContent, activeSourceRecord]);
+  }, [isComicBook, rawContent, activeSourceHeaderRaw, activeSourceCleanUrl]);
 
   const comicRefererUrl = useMemo(() => {
-    const cleanSourceUrl = activeSourceRecord?.url ? cleanBaseUrl(activeSourceRecord.url) : '';
+    const cleanSourceUrl = activeSourceCleanUrl;
     const chapUrl = currentChapter?.url ?? '';
     // Never send internal `venera://` pseudo-URIs or GitHub CDN script URLs as HTTP Referer
     const isHttpChap = /^https?:\/\//i.test(chapUrl);
@@ -1348,7 +1384,7 @@ export default function ReaderScreen() {
     }
     if (isHttpChap) return chapUrl;
     return isHttpSource ? cleanSourceUrl : '';
-  }, [activeSourceRecord, currentChapter]);
+  }, [activeSourceCleanUrl, currentChapter]);
 
   const purifiedContent = useMemo(
     () => (isComicBook ? '' : purifyChapterContent(rawContent, rules, book?.id)),
@@ -1365,7 +1401,12 @@ export default function ReaderScreen() {
     [nextChapter, nextChapterRaw, rules, book?.id]
   );
 
-  const usableWidth = Math.max(160, stageSize.width - horizontalPadding * 2);
+  const effectiveHorizontalPadding = useMemo(
+    () => getReaderHorizontalPadding(stageSize.width, horizontalPadding),
+    [stageSize.width, horizontalPadding]
+  );
+
+  const usableWidth = Math.max(160, stageSize.width - effectiveHorizontalPadding * 2);
   const linePx = Math.round(fontSize * lineHeight);
   const layoutSig = `${usableWidth}:${fontSize}:${linePx}:${readerFont}`;
 
@@ -1383,9 +1424,9 @@ export default function ReaderScreen() {
       height: stageSize.height,
       fontSize,
       lineHeight,
-      horizontalPadding,
+      horizontalPadding: effectiveHorizontalPadding,
     }),
-    [stageSize.width, stageSize.height, fontSize, lineHeight, horizontalPadding]
+    [stageSize.width, stageSize.height, fontSize, lineHeight, effectiveHorizontalPadding]
   );
 
   const pages = useMemo(
@@ -2139,31 +2180,18 @@ export default function ReaderScreen() {
         );
 
         const upcomingTexts = collectUpcomingTexts(8);
-        upcomingTexts.forEach((text, idx) => {
+        upcomingTexts.forEach((text) => {
           if (!text.trim()) return;
-          const reqPromise = synthesizeEdgeSentenceToFile(
+          void synthesizeEdgeSentenceToFile(
             {
               text,
               voice: cfg.edgeVoice,
               rate,
             },
             'low'
-          );
-          if (idx < 2) {
-            void reqPromise
-              .then((nextUri) => {
-                if (ttsStatusRef.current === 'playing') {
-                  preloadAudioUri(nextUri);
-                }
-              })
-              .catch(() => {
-                // Ignore background prefetch errors
-              });
-          } else {
-            void reqPromise.catch(() => {
-              // Ignore background prefetch errors
-            });
-          }
+          ).catch(() => {
+            // Ignore background prefetch errors
+          });
         });
 
         try {
@@ -2172,7 +2200,7 @@ export default function ReaderScreen() {
           ttsSynthesizingRef.current = false;
           activeTtsBackendRef.current = 'audio';
           setTtsNotice(null);
-          const player = getOrCreateAzurePlayer();
+          let player = getOrCreateAzurePlayer();
           const lyricLines = splitLockScreenLyricLines(seg.text);
           activeLyricLinesRef.current = lyricLines;
           lastSegProgressRef.current = 0;
@@ -2183,11 +2211,27 @@ export default function ReaderScreen() {
               advanceAfterSegment();
             }
           };
-          preloadedUrisRef.current.delete(uri);
           awaitingAudioPlayStartRef.current = true;
           lastAutoKickAtRef.current = Date.now();
-          player.replace({ uri });
-          player.play();
+          try {
+            player.replace({ uri });
+            player.play();
+          } catch {
+            // Recreate native AVPlayer cleanly once if the existing instance entered a bad state
+            destroyAzurePlayer();
+            player = getOrCreateAzurePlayer();
+            syncLockScreenMetadata(player, lyricLines[0] ?? seg.text, 0, true, true);
+            azureFinishHandlerRef.current = advanceAfterSegment;
+            azureErrorHandlerRef.current = () => {
+              if (ttsSessionIdRef.current === sessionId) {
+                advanceAfterSegment();
+              }
+            };
+            awaitingAudioPlayStartRef.current = true;
+            lastAutoKickAtRef.current = Date.now();
+            player.replace({ uri });
+            player.play();
+          }
           armPlaybackWatchdog(sessionId, player, advanceAfterSegment);
           return;
         } catch (err) {
@@ -2219,7 +2263,7 @@ export default function ReaderScreen() {
           ttsSynthesizingRef.current = false;
           activeTtsBackendRef.current = 'audio';
           setTtsNotice(null);
-          const player = getOrCreateAzurePlayer();
+          let player = getOrCreateAzurePlayer();
           const lyricLines = splitLockScreenLyricLines(seg.text);
           activeLyricLinesRef.current = lyricLines;
           lastSegProgressRef.current = 0;
@@ -2230,30 +2274,32 @@ export default function ReaderScreen() {
               advanceAfterSegment();
             }
           };
-          preloadedUrisRef.current.delete(uri);
           awaitingAudioPlayStartRef.current = true;
           lastAutoKickAtRef.current = Date.now();
-          player.replace({ uri });
-          player.play();
+          try {
+            player.replace({ uri });
+            player.play();
+          } catch {
+            destroyAzurePlayer();
+            player = getOrCreateAzurePlayer();
+            syncLockScreenMetadata(player, lyricLines[0] ?? seg.text, 0, true, true);
+            azureFinishHandlerRef.current = advanceAfterSegment;
+            azureErrorHandlerRef.current = () => {
+              if (ttsSessionIdRef.current === sessionId) {
+                advanceAfterSegment();
+              }
+            };
+            awaitingAudioPlayStartRef.current = true;
+            lastAutoKickAtRef.current = Date.now();
+            player.replace({ uri });
+            player.play();
+          }
           armPlaybackWatchdog(sessionId, player, advanceAfterSegment);
-          collectUpcomingTexts(5).forEach((text, idx) => {
+          collectUpcomingTexts(5).forEach((text) => {
             if (!text.trim()) return;
-            const reqPromise = synthesizeAzureSentenceToFile({ text, ...voiceOptions });
-            if (idx < 2) {
-              void reqPromise
-                .then((nextUri) => {
-                  if (ttsStatusRef.current === 'playing') {
-                    preloadAudioUri(nextUri);
-                  }
-                })
-                .catch(() => {
-                  // Ignore background prefetch errors
-                });
-            } else {
-              void reqPromise.catch(() => {
-                // Ignore background prefetch errors
-              });
-            }
+            void synthesizeAzureSentenceToFile({ text, ...voiceOptions }).catch(() => {
+              // Ignore background prefetch errors
+            });
           });
           return;
         } catch (err) {
@@ -2355,7 +2401,6 @@ export default function ReaderScreen() {
       interruptTtsPlayback,
       destroyAzurePlayer,
       getOrCreateAzurePlayer,
-      preloadAudioUri,
       syncLockScreenMetadata,
       armPlaybackWatchdog,
     ]
@@ -2425,6 +2470,21 @@ export default function ReaderScreen() {
     setHudOpen(false);
     setActivePanel(null);
   }, []);
+
+  const toggleReaderHud = useCallback(() => {
+    setHudOpen((open) => {
+      if (open) setActivePanel(null);
+      return !open;
+    });
+  }, []);
+
+  const handleComicPrevChapter = useCallback(() => {
+    goToChapter(chapterIndexRef.current - 1, false);
+  }, [goToChapter]);
+
+  const handleComicNextChapter = useCallback(() => {
+    goToChapter(chapterIndexRef.current + 1, false);
+  }, [goToChapter]);
 
   const handleSpeakParagraph = useCallback(
     (paraIndex: number) => {
@@ -3034,7 +3094,7 @@ export default function ReaderScreen() {
       {!isComicBook && (
         <ReaderTopChapterHeader
           chapterTitle={currentChapter?.title ?? book.title}
-          horizontalPadding={horizontalPadding}
+          horizontalPadding={effectiveHorizontalPadding}
           theme={theme}
         />
       )}
@@ -3100,6 +3160,9 @@ export default function ReaderScreen() {
             width={stageSize.width}
             height={stageSize.height}
             readMode={comicReadMode}
+            webtoonWidthPct={comicWebtoonWidthPct}
+            webtoonGap={comicWebtoonGap}
+            coverStandalone={comicCoverStandalone}
             chapterKey={currentChapter?.id ?? book.id}
             chapterTitle={currentChapter?.title ?? book.title}
             initialPageIndex={safePageIndex}
@@ -3108,15 +3171,10 @@ export default function ReaderScreen() {
             imageUrls={comicImageUrls}
             hasPrevChapter={chapterIndex > 0}
             hasNextChapter={chapterIndex < chapters.length - 1}
-            onPrevChapter={() => goToChapter(chapterIndex - 1, false)}
-            onNextChapter={() => goToChapter(chapterIndex + 1, false)}
+            onPrevChapter={handleComicPrevChapter}
+            onNextChapter={handleComicNextChapter}
             onPageIndexChange={setPageIndex}
-            onToggleHud={() => {
-              setHudOpen((open) => {
-                if (open) setActivePanel(null);
-                return !open;
-              });
-            }}
+            onToggleHud={toggleReaderHud}
           />
         ) : (
           <PageTurnStage
@@ -3124,7 +3182,7 @@ export default function ReaderScreen() {
             theme={theme}
             fontSize={fontSize}
             lineHeight={lineHeight}
-            horizontalPadding={horizontalPadding}
+            horizontalPadding={effectiveHorizontalPadding}
             fontFamily={resolvedFontFamily}
             width={stageSize.width}
             height={stageSize.height}
@@ -3163,7 +3221,7 @@ export default function ReaderScreen() {
           pageIndex={safePageIndex}
           totalPages={pages.length}
           isScrollMode={pageTurnMode === 'scroll'}
-          horizontalPadding={horizontalPadding}
+          horizontalPadding={effectiveHorizontalPadding}
           theme={theme}
         />
       )}
@@ -3190,8 +3248,11 @@ export default function ReaderScreen() {
         fontSize={fontSize}
         lineHeight={lineHeight}
         pageTurnMode={pageTurnMode}
-        comicOrientation={comicOrientation}
+        comicOrientation={effectiveComicOrientation}
         comicReadMode={comicReadMode}
+        comicWebtoonWidthPct={comicWebtoonWidthPct}
+        comicWebtoonGap={comicWebtoonGap}
+        comicCoverStandalone={comicCoverStandalone}
         readerBrightness={readerBrightness}
         readerBrightnessFollowSystem={readerBrightnessFollowSystem}
         readerFont={readerFont}
@@ -3214,6 +3275,7 @@ export default function ReaderScreen() {
         searchingSources={searchingSources}
         switchingSourceId={switchingSourceId}
         onBack={handleExitReader}
+        onCloseHud={closeReaderHud}
         onAddToShelf={() => {
           void addBookToShelf(book.id).then(() => {
             setBook((prev) => (prev ? { ...prev, inShelf: true } : prev));
@@ -3236,8 +3298,11 @@ export default function ReaderScreen() {
         onLineHeightChange={(delta) => setLineHeight(lineHeight + delta)}
         onSelectTheme={setTheme}
         onSelectPageTurnMode={setPageTurnMode}
-        onSelectComicOrientation={setComicOrientation}
-        onSelectComicReadMode={setComicReadMode}
+        onSelectComicOrientation={handleSelectComicOrientation}
+        onSelectComicReadMode={handleSelectComicReadMode}
+        onSelectComicWebtoonWidthPct={setComicWebtoonWidthPct}
+        onToggleComicWebtoonGap={setComicWebtoonGap}
+        onToggleComicCoverStandalone={setComicCoverStandalone}
         onChangeBrightness={setReaderBrightness}
         onToggleBrightnessFollowSystem={setReaderBrightnessFollowSystem}
         onSelectReaderFont={setReaderFont}

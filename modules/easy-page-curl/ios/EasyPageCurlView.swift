@@ -539,18 +539,19 @@ public final class EasyPageCurlView: ExpoView,
 
     let width = max(1, bounds.width)
     let x = recognizer.location(in: self).x
-
-    if x >= width * 0.26 && x <= width * 0.74 {
-      onToggleHud([:])
-      return
-    }
+    let edgeWidth = min(width * 0.24, 150)
 
     if hudOpen {
       onToggleHud([:])
       return
     }
 
-    if x > width * 0.74 {
+    if x >= edgeWidth && x <= width - edgeWidth {
+      onToggleHud([:])
+      return
+    }
+
+    if x > width - edgeWidth {
       if hasNext {
         performAnimatedTurn(forward: true)
       } else {

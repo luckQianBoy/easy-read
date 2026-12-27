@@ -61,6 +61,10 @@ import type {
 import { fetchBookInfoAndToc } from '@/engine/sourceRunner';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import type { Book, BookSourceRecord } from '@/types/models';
+import {
+  getResponsiveGridCardWidth,
+  getResponsiveGridColumns,
+} from '@/utils/tabletLayout';
 
 type SubTabId = 'rank' | 'category' | 'blindbox';
 
@@ -1116,7 +1120,13 @@ export default function DiscoverScreen() {
   const textColor = isDark ? '#FFFFFF' : '#1C1C1E';
   const subTextColor = isDark ? '#8E8E93' : '#6E6E73';
 
-  const gridCardWidth = Math.floor((screenWidth - SCREEN_PADDING * 2 - GRID_GAP * 2) / 3);
+  const gridColumns = getResponsiveGridColumns(screenWidth);
+  const gridCardWidth = getResponsiveGridCardWidth(
+    screenWidth,
+    gridColumns,
+    SCREEN_PADDING,
+    GRID_GAP
+  );
   const gridCoverHeight = Math.round(gridCardWidth * 1.34);
 
   const renderGridItem = (item: DiscoverBookItem, idx: number) => (
@@ -2478,6 +2488,9 @@ const styles = StyleSheet.create({
     paddingTop: 18,
     paddingBottom: 34,
     gap: 14,
+    width: '100%',
+    maxWidth: 620,
+    alignSelf: 'center',
   },
   modalHeader: {
     flexDirection: 'row',

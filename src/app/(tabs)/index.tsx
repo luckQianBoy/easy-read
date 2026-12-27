@@ -12,6 +12,7 @@ import {
   StyleSheet,
   Text,
   useColorScheme,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -22,6 +23,10 @@ import { pickAndParseLocalTxtBook } from '@/parsers/localBookImporter';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
 import type { Book, BookSourceRecord, Chapter } from '@/types/models';
+import {
+  getResponsiveGridCardWidth,
+  getResponsiveGridColumns,
+} from '@/utils/tabletLayout';
 
 type ShelfFilter = 'all' | 'novel' | 'comic';
 
@@ -32,6 +37,7 @@ function calcProgressPercent(book: Book): number {
 
 export default function BookshelfScreen() {
   const isDark = useColorScheme() === 'dark';
+  const { width: screenWidth } = useWindowDimensions();
   const books = useLibraryStore((s) => s.books);
   const sources = useLibraryStore((s) => s.sources);
   const addLocalBook = useLibraryStore((s) => s.addLocalBook);
@@ -180,6 +186,10 @@ export default function BookshelfScreen() {
     setShelfLayout(shelfLayout === 'grid' ? 'list' : 'grid');
   };
 
+  const gridColumns = getResponsiveGridColumns(screenWidth);
+  const gridGap = hideShelfCovers ? 10 : 12;
+  const gridCardWidth = getResponsiveGridCardWidth(screenWidth, gridColumns, 16, gridGap);
+
   const renderGridItem = ({ item }: { item: Book }) => {
     const progress = calcProgressPercent(item);
     const unit = item.bookType === 'comic' ? '话' : '章';
@@ -198,7 +208,7 @@ export default function BookshelfScreen() {
       const tagColor = isComic ? '#FF6B00' : item.origin === 'local' ? subTextColor : '#007AFF';
 
       return (
-        <View style={styles.gridCard}>
+        <View style={[styles.gridCard, { width: gridCardWidth }]}>
           <Pressable
             onPress={() => handleOpenBook(item)}
             onLongPress={() => handleLongPressBook(item)}
@@ -223,7 +233,7 @@ export default function BookshelfScreen() {
     }
 
     return (
-      <View style={styles.gridCard}>
+      <View style={[styles.gridCard, { width: gridCardWidth }]}>
         <Pressable
           onPress={() => handleOpenBook(item)}
           onLongPress={() => handleLongPressBook(item)}
@@ -444,10 +454,10 @@ export default function BookshelfScreen() {
         </View>
       ) : (
         <FlatList
-          key={`${shelfLayout}:${filter}`}
+          key={`${shelfLayout}:${filter}:${gridColumns}`}
           data={visibleBooks}
           keyExtractor={(item) => item.id}
-          numColumns={shelfLayout === 'grid' ? 3 : 1}
+          numColumns={shelfLayout === 'grid' ? gridColumns : 1}
           renderItem={shelfLayout === 'grid' ? renderGridItem : renderListItem}
           columnWrapperStyle={
             shelfLayout === 'grid'
@@ -583,7 +593,7 @@ const styles = StyleSheet.create({
   listContainer: { paddingHorizontal: 16, paddingBottom: 28 },
   gridRow: { gap: 12, marginBottom: 18 },
   gridRowCompact: { gap: 10, marginBottom: 10 },
-  gridCard: { flex: 1, maxWidth: '31.5%' },
+  gridCard: {},
   gridTitle: { fontSize: 13, fontWeight: '600', marginTop: 7 },
   gridSub: { fontSize: 11, marginTop: 2 },
   gridCompactCard: {
@@ -646,7 +656,16 @@ const styles = StyleSheet.create({
   listUpdateTarget: { minWidth: 44, minHeight: 44, justifyContent: 'center', paddingRight: 12 },
   updateBadge: { backgroundColor: '#B7362B', color: '#FFFFFF', borderRadius: 6, paddingHorizontal: 5, paddingVertical: 3, fontSize: 10, fontWeight: '700', overflow: 'hidden' },
   updateOverlay: { justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.4)', zIndex: 5 },
-  updateSheet: { maxHeight: '75%', borderTopLeftRadius: 22, borderTopRightRadius: 22, paddingHorizontal: 18, paddingTop: 8 },
+  updateSheet: {
+    maxHeight: '75%',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingHorizontal: 18,
+    paddingTop: 8,
+    width: '100%',
+    maxWidth: 600,
+    alignSelf: 'center',
+  },
   sheetHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   sheetTitle: { flex: 1, fontSize: 19, fontWeight: '700' },
   closeSheet: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },

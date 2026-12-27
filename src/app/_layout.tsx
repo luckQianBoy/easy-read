@@ -8,7 +8,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { LaunchSplashOverlay } from '@/components/LaunchSplashOverlay';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
-import { applyScreenOrientation } from '@/utils/orientation';
+import { applyDefaultAppOrientation } from '@/utils/orientation';
 import { isViewControllerStatusBarSupported } from '../../modules/easy-now-playing';
 
 SplashScreen.preventAutoHideAsync();
@@ -21,7 +21,7 @@ export default function RootLayout() {
   const [showLaunchSplash, setShowLaunchSplash] = useState(true);
 
   useEffect(() => {
-    void applyScreenOrientation('portrait');
+    void applyDefaultAppOrientation();
     void Promise.all([bootstrapLibrary(), hydrateReader()]);
   }, [bootstrapLibrary, hydrateReader]);
 

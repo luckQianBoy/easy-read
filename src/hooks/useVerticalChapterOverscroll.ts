@@ -1,16 +1,25 @@
 import * as Haptics from 'expo-haptics';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type NativeScrollEvent, type NativeSyntheticEvent, Platform } from 'react-native';
+import {
+  type GestureResponderEvent,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  Platform,
+} from 'react-native';
 
 import {
   BOTTOM_PULL_TRIGGER_PX,
   computeVerticalOverscroll,
   evaluateOverscrollRelease,
+  evaluateTouchEdgePull,
   type OverscrollPullState,
   TOP_PULL_TRIGGER_PX,
 } from '@/utils/verticalOverscroll';
 
 const CHAPTER_JUMP_COOLDOWN_MS = 650;
+const DRAG_TAP_SUPPRESS_PX = 14;
+const DRAG_TAP_SUPPRESS_WINDOW_MS = 280;
 
 function triggerLightHaptic() {
   if (Platform.OS === 'web') return;
@@ -20,6 +29,9 @@ function triggerLightHaptic() {
 /**
  * Enables pull-past-bottom -> next chapter and pull-past-top -> previous chapter
  * for vertical `ScrollView` / `FlatList` readers (novels & comics).
+ *
+ * Works seamlessly on BOTH iOS (rubber-band contentOffset bounce) and Android
+ * (clamped ScrollView edges + short non-scrollable chapters via touch-delta tracking).
  */
 export function useVerticalChapterOverscroll(options: {
   enabled: boolean;
@@ -42,6 +54,22 @@ export function useVerticalChapterOverscroll(options: {
   const dragStartedAtBottomRef = useRef(false);
   const dragStartedAtTopRef = useRef(false);
   const lastJumpAtRef = useRef(0);
+  const lastDragEndAtRef = useRef(0);
+
+  // Live scroll viewport metrics for Android clamped-edge & short-chapter touch detection
+  const metricsRef = useRef({
+    offsetY: 0,
+    contentHeight: 0,
+    layoutHeight: 0,
+  });
+
+  // Touch-delta tracking state (non-intrusive; never steals ScrollView touches)
+  const touchActiveRef = useRef(false);
+  const touchStartXRef = useRef(0);
+  const touchStartYRef = useRef(0);
+  const bottomEdgeAnchorYRef = useRef<number | null>(null);
+  const topEdgeAnchorYRef = useRef<number | null>(null);
+  const touchMovedBeyondTapRef = useRef(false);
 
   const updatePullState = useCallback(
     (next: OverscrollPullState) => {
@@ -58,18 +86,53 @@ export function useVerticalChapterOverscroll(options: {
     [resetKey]
   );
 
+  const triggerChapterJump = useCallback(
+    (action: 'next' | 'prev') => {
+      const now = Date.now();
+      if (now - lastJumpAtRef.current < CHAPTER_JUMP_COOLDOWN_MS) return;
+      lastJumpAtRef.current = now;
+      lastDragEndAtRef.current = now;
+      if (action === 'next') onNextChapter();
+      else onPrevChapter();
+    },
+    [onNextChapter, onPrevChapter]
+  );
+
   useEffect(() => {
     draggingRef.current = false;
     dragStartedAtBottomRef.current = false;
     dragStartedAtTopRef.current = false;
+    touchActiveRef.current = false;
+    bottomEdgeAnchorYRef.current = null;
+    topEdgeAnchorYRef.current = null;
+    touchMovedBeyondTapRef.current = false;
     pullStateRef.current = 'idle';
+    metricsRef.current.offsetY = 0;
   }, [resetKey]);
+
+  const onViewportLayout = useCallback((e: LayoutChangeEvent) => {
+    const h = e.nativeEvent.layout.height;
+    if (h > 0) {
+      metricsRef.current.layoutHeight = h;
+    }
+  }, []);
+
+  const onContentHeightChange = useCallback((contentHeight: number) => {
+    if (contentHeight >= 0) {
+      metricsRef.current.contentHeight = contentHeight;
+    }
+  }, []);
 
   const onScrollBeginDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (!enabled) return;
       draggingRef.current = true;
       const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      metricsRef.current = {
+        offsetY: contentOffset.y,
+        contentHeight: contentSize.height,
+        layoutHeight: layoutMeasurement.height,
+      };
       const { isAtBottom, isAtTop } = computeVerticalOverscroll({
         offsetY: contentOffset.y,
         contentHeight: contentSize.height,
@@ -83,8 +146,13 @@ export function useVerticalChapterOverscroll(options: {
 
   const onScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-      if (!enabled || !draggingRef.current) return;
       const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+      metricsRef.current = {
+        offsetY: contentOffset.y,
+        contentHeight: contentSize.height,
+        layoutHeight: layoutMeasurement.height,
+      };
+      if (!enabled || !draggingRef.current) return;
       const { bottomOverscroll, topOverscroll } = computeVerticalOverscroll({
         offsetY: contentOffset.y,
         contentHeight: contentSize.height,
@@ -103,7 +171,7 @@ export function useVerticalChapterOverscroll(options: {
         return;
       }
 
-      if (pullStateRef.current !== 'idle') {
+      if (pullStateRef.current !== 'idle' && !touchActiveRef.current) {
         updatePullState('idle');
       }
     },
@@ -124,10 +192,12 @@ export function useVerticalChapterOverscroll(options: {
 
       if (!enabled || !wasDragging) return;
 
-      const now = Date.now();
-      if (now - lastJumpAtRef.current < CHAPTER_JUMP_COOLDOWN_MS) return;
-
       const { contentOffset, contentSize, layoutMeasurement, velocity } = e.nativeEvent;
+      metricsRef.current = {
+        offsetY: contentOffset.y,
+        contentHeight: contentSize.height,
+        layoutHeight: layoutMeasurement.height,
+      };
       const action = evaluateOverscrollRelease({
         metrics: {
           offsetY: contentOffset.y,
@@ -142,21 +212,172 @@ export function useVerticalChapterOverscroll(options: {
         hasPrevChapter,
       });
 
-      if (action === 'next') {
-        lastJumpAtRef.current = now;
-        onNextChapter();
-      } else if (action === 'prev') {
-        lastJumpAtRef.current = now;
-        onPrevChapter();
+      if (action) {
+        triggerChapterJump(action);
       }
     },
-    [enabled, hasNextChapter, hasPrevChapter, onNextChapter, onPrevChapter, updatePullState]
+    [enabled, hasNextChapter, hasPrevChapter, triggerChapterJump, updatePullState]
   );
+
+  const onTouchStart = useCallback(
+    (e: GestureResponderEvent) => {
+      if (!enabled) return;
+      if (e.nativeEvent.touches && e.nativeEvent.touches.length > 1) {
+        touchActiveRef.current = false;
+        return;
+      }
+      const { pageX, pageY } = e.nativeEvent;
+      touchActiveRef.current = true;
+      touchStartXRef.current = pageX;
+      touchStartYRef.current = pageY;
+      touchMovedBeyondTapRef.current = false;
+
+      const { isAtBottom, isAtTop } = computeVerticalOverscroll(metricsRef.current);
+      // If layout hasn't reported yet, assume short/top state safely
+      const layoutKnown = metricsRef.current.layoutHeight > 0;
+      bottomEdgeAnchorYRef.current =
+        isAtBottom || (!layoutKnown && metricsRef.current.offsetY <= 0) ? pageY : null;
+      topEdgeAnchorYRef.current = isAtTop ? pageY : null;
+    },
+    [enabled]
+  );
+
+  const onTouchMove = useCallback(
+    (e: GestureResponderEvent) => {
+      if (!enabled || !touchActiveRef.current) return;
+      if (e.nativeEvent.touches && e.nativeEvent.touches.length > 1) {
+        touchActiveRef.current = false;
+        updatePullState('idle');
+        return;
+      }
+      const { pageX, pageY } = e.nativeEvent;
+      const dx = Math.abs(pageX - touchStartXRef.current);
+      const dyTotal = Math.abs(pageY - touchStartYRef.current);
+      if (dx > DRAG_TAP_SUPPRESS_PX || dyTotal > DRAG_TAP_SUPPRESS_PX) {
+        touchMovedBeyondTapRef.current = true;
+      }
+
+      // iOS already provides native rubber-band overscroll via onScroll; let touch-delta handle
+      // Android (clamped ScrollView edges) and non-scrollable short chapters everywhere.
+      const { isAtBottom, isAtTop, maxOffset } = computeVerticalOverscroll(metricsRef.current);
+      const isShortNonScrollable = maxOffset <= 4;
+      if (Platform.OS === 'ios' && !isShortNonScrollable) {
+        return;
+      }
+
+      if (isAtBottom) {
+        if (bottomEdgeAnchorYRef.current === null) {
+          bottomEdgeAnchorYRef.current = pageY;
+        }
+      } else {
+        bottomEdgeAnchorYRef.current = null;
+      }
+
+      if (isAtTop) {
+        if (topEdgeAnchorYRef.current === null) {
+          topEdgeAnchorYRef.current = pageY;
+        }
+      } else {
+        topEdgeAnchorYRef.current = null;
+      }
+
+      const pullUpPx =
+        bottomEdgeAnchorYRef.current !== null
+          ? Math.max(0, bottomEdgeAnchorYRef.current - pageY)
+          : 0;
+      const pullDownPx =
+        topEdgeAnchorYRef.current !== null ? Math.max(0, pageY - topEdgeAnchorYRef.current) : 0;
+
+      const nextState = evaluateTouchEdgePull({
+        pullUpPx,
+        pullDownPx,
+        horizontalDriftPx: dx,
+        hasNextChapter,
+        hasPrevChapter,
+      });
+      updatePullState(nextState);
+    },
+    [enabled, hasNextChapter, hasPrevChapter, updatePullState]
+  );
+
+  const finishTouch = useCallback(
+    (e?: GestureResponderEvent, cancelled = false) => {
+      const wasActive = touchActiveRef.current;
+      const moved = touchMovedBeyondTapRef.current;
+      const armedState = pullStateRef.current;
+      const bottomAnchor = bottomEdgeAnchorYRef.current;
+      const topAnchor = topEdgeAnchorYRef.current;
+      const startX = touchStartXRef.current;
+
+      touchActiveRef.current = false;
+      bottomEdgeAnchorYRef.current = null;
+      topEdgeAnchorYRef.current = null;
+      touchMovedBeyondTapRef.current = false;
+
+      if (moved) {
+        lastDragEndAtRef.current = Date.now();
+      }
+
+      if (!enabled || !wasActive || cancelled) {
+        updatePullState('idle');
+        return;
+      }
+
+      let action: 'next' | 'prev' | null = null;
+      if (armedState === 'ready_next' && hasNextChapter) {
+        action = 'next';
+      } else if (armedState === 'ready_prev' && hasPrevChapter) {
+        action = 'prev';
+      } else if (e) {
+        const { pageX, pageY } = e.nativeEvent;
+        const dx = Math.abs(pageX - startX);
+        const pullUpPx = bottomAnchor !== null ? Math.max(0, bottomAnchor - pageY) : 0;
+        const pullDownPx = topAnchor !== null ? Math.max(0, pageY - topAnchor) : 0;
+        const finalState = evaluateTouchEdgePull({
+          pullUpPx,
+          pullDownPx,
+          horizontalDriftPx: dx,
+          hasNextChapter,
+          hasPrevChapter,
+        });
+        if (finalState === 'ready_next') action = 'next';
+        else if (finalState === 'ready_prev') action = 'prev';
+      }
+
+      updatePullState('idle');
+      if (action) {
+        triggerChapterJump(action);
+      }
+    },
+    [enabled, hasNextChapter, hasPrevChapter, triggerChapterJump, updatePullState]
+  );
+
+  const onTouchEnd = useCallback(
+    (e: GestureResponderEvent) => {
+      finishTouch(e, false);
+    },
+    [finishTouch]
+  );
+
+  const onTouchCancel = useCallback(() => {
+    finishTouch(undefined, true);
+  }, [finishTouch]);
+
+  const shouldIgnoreTap = useCallback(() => {
+    return Date.now() - lastDragEndAtRef.current < DRAG_TAP_SUPPRESS_WINDOW_MS;
+  }, []);
 
   return {
     pullState,
+    onViewportLayout,
+    onContentHeightChange,
     onScrollBeginDrag,
     onScroll,
     onScrollEndDrag,
+    onTouchStart,
+    onTouchMove,
+    onTouchEnd,
+    onTouchCancel,
+    shouldIgnoreTap,
   };
 }

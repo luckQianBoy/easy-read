@@ -141,6 +141,10 @@ export default function SourcesScreen() {
   // Group expand/collapse state (stores expanded group names)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
+  // Instant source search & quick filter state
+  const [sourceQuery, setSourceQuery] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'novel' | 'comic' | 'enabled' | 'disabled'>('all');
+
   // Multi-select batch management state
   const [editMode, setEditMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
@@ -164,10 +168,32 @@ export default function SourcesScreen() {
   const inputBg = isDark ? '#2C2C2E' : '#F2F2F7';
   const dividerColor = isDark ? '#2C2C2E' : '#ECECEF';
 
+  const trimmedSourceQuery = sourceQuery.trim().toLowerCase();
+  const isFilteringSources = trimmedSourceQuery.length > 0 || sourceFilter !== 'all';
+
+  const filteredSources = useMemo(() => {
+    if (!isFilteringSources) return sources;
+    return sources.filter((s) => {
+      if (sourceFilter === 'novel' && s.bookType !== 'novel') return false;
+      if (sourceFilter === 'comic' && s.bookType !== 'comic') return false;
+      if (sourceFilter === 'enabled' && !s.enabled) return false;
+      if (sourceFilter === 'disabled' && s.enabled) return false;
+      if (!trimmedSourceQuery) return true;
+      const gName = (s.groupName?.trim() || '默认分组').toLowerCase();
+      const typeWord = s.bookType === 'comic' ? '漫画 comic' : '小说 novel';
+      return (
+        s.name.toLowerCase().includes(trimmedSourceQuery) ||
+        gName.includes(trimmedSourceQuery) ||
+        s.url.toLowerCase().includes(trimmedSourceQuery) ||
+        typeWord.includes(trimmedSourceQuery)
+      );
+    });
+  }, [sources, isFilteringSources, sourceFilter, trimmedSourceQuery]);
+
   // Group sources by groupName, ordered by most recently updated group first
   const groups = useMemo<SourceGroup[]>(() => {
     const map = new Map<string, SourceGroup>();
-    for (const s of sources) {
+    for (const s of filteredSources) {
       const gName = s.groupName?.trim() || '默认分组';
       const existing = map.get(gName);
       if (!existing) {
@@ -186,15 +212,16 @@ export default function SourcesScreen() {
       }
     }
     return Array.from(map.values()).sort((a, b) => b.latestUpdatedAt - a.latestUpdatedAt);
-  }, [sources]);
+  }, [filteredSources]);
 
   const groupCountMap = useMemo(() => {
     const map = new Map<string, number>();
-    for (const g of groups) {
-      map.set(g.name, g.items.length);
+    for (const s of sources) {
+      const gName = s.groupName?.trim() || '默认分组';
+      map.set(gName, (map.get(gName) ?? 0) + 1);
     }
     return map;
-  }, [groups]);
+  }, [sources]);
 
   const totalEnabled = useMemo(
     () => sources.reduce((acc, s) => acc + (s.enabled ? 1 : 0), 0),
@@ -202,11 +229,15 @@ export default function SourcesScreen() {
   );
 
   // Flattened rows for smooth virtualized FlatList rendering
+  // Auto-expand matching groups while searching or filtering so switches are immediately reachable.
   const rows = useMemo<ListRow[]>(() => {
     const out: ListRow[] = [];
     for (const group of groups) {
       out.push({ kind: 'group', key: `grp::${group.name}`, group });
-      if (expandedGroups[group.name]) {
+      const isExpanded = isFilteringSources
+        ? expandedGroups[group.name] !== false
+        : Boolean(expandedGroups[group.name]);
+      if (isExpanded) {
         group.items.forEach((src, idx) => {
           out.push({
             kind: 'item',
@@ -218,7 +249,7 @@ export default function SourcesScreen() {
       }
     }
     return out;
-  }, [groups, expandedGroups]);
+  }, [groups, expandedGroups, isFilteringSources]);
 
   const selectedIdList = useMemo(
     () => sources.filter((s) => selectedIds[s.id]).map((s) => s.id),
@@ -226,7 +257,10 @@ export default function SourcesScreen() {
   );
 
   const toggleGroupExpand = (groupName: string) => {
-    setExpandedGroups((prev) => ({ ...prev, [groupName]: !prev[groupName] }));
+    setExpandedGroups((prev) => {
+      const current = isFilteringSources ? prev[groupName] !== false : Boolean(prev[groupName]);
+      return { ...prev, [groupName]: !current };
+    });
   };
 
   const toggleSelectOne = (id: string) => {
@@ -1076,27 +1110,120 @@ export default function SourcesScreen() {
         </View>
       )}
 
+      {/* Instant Source Search & Quick Filter Bar */}
+      {sources.length > 0 && (
+        <View style={styles.searchSection}>
+          <View
+            style={[
+              styles.sourceSearchBox,
+              { backgroundColor: cardBg, borderColor: dividerColor },
+            ]}>
+            <Ionicons name="search-outline" size={16} color={subTextColor} />
+            <TextInput
+              value={sourceQuery}
+              onChangeText={setSourceQuery}
+              placeholder="搜索书源名称、分组或网址（如 拷贝、包子、起点）"
+              placeholderTextColor={subTextColor}
+              returnKeyType="search"
+              autoCorrect={false}
+              autoCapitalize="none"
+              style={[styles.sourceSearchInput, { color: textColor }]}
+            />
+            {sourceQuery.length > 0 && (
+              <Pressable onPress={() => setSourceQuery('')} hitSlop={8}>
+                <Ionicons name="close-circle" size={17} color={subTextColor} />
+              </Pressable>
+            )}
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.filterChipsRow}>
+            {(
+              [
+                { id: 'all', label: `全部 (${sources.length})` },
+                { id: 'novel', label: '小说' },
+                { id: 'comic', label: '漫画' },
+                { id: 'enabled', label: `已启用 (${totalEnabled})` },
+                { id: 'disabled', label: `已停用 (${sources.length - totalEnabled})` },
+              ] as const
+            ).map((opt) => {
+              const active = sourceFilter === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => setSourceFilter(opt.id)}
+                  style={[
+                    styles.filterChipPill,
+                    {
+                      backgroundColor: active ? '#007AFF' : cardBg,
+                      borderColor: active ? '#007AFF' : dividerColor,
+                    },
+                  ]}>
+                  <Text
+                    style={[
+                      styles.filterChipText,
+                      { color: active ? '#FFFFFF' : subTextColor },
+                    ]}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {isFilteringSources && (
+              <View style={styles.filterMatchTag}>
+                <Text style={styles.filterMatchText}>
+                  匹配 {filteredSources.length} 条
+                </Text>
+              </View>
+            )}
+          </ScrollView>
+        </View>
+      )}
+
       {/* Collapsible Grouped List */}
       <FlatList
         data={rows}
         keyExtractor={(row) => row.key}
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={[
           styles.listContent,
           editMode && { paddingBottom: 88 },
         ]}
         ListEmptyComponent={
-          <View style={[styles.emptyCard, { backgroundColor: cardBg }]}>
-            <Ionicons name="link-outline" size={38} color={subTextColor} />
-            <Text style={[styles.emptyTitle, { color: textColor }]}>暂未导入任何书源</Text>
-            <Text style={[styles.emptySub, { color: subTextColor }]}>
-              点右上角「+ 导入」支持粘贴 Legado 3.0 订阅链接、JSON 或选择本地 `.json` 文件，同一次导入的书源会自动归为同一可折叠分组。
-            </Text>
-          </View>
+          isFilteringSources ? (
+            <View style={[styles.emptyCard, { backgroundColor: cardBg }]}>
+              <Ionicons name="search-outline" size={34} color={subTextColor} />
+              <Text style={[styles.emptyTitle, { color: textColor }]}>未找到匹配的书源</Text>
+              <Text style={[styles.emptySub, { color: subTextColor }]}>
+                没有符合当前关键词或筛选条件的书源，可尝试换个关键词或清空筛选。
+              </Text>
+              <Pressable
+                onPress={() => {
+                  setSourceQuery('');
+                  setSourceFilter('all');
+                }}
+                style={styles.clearFilterBtn}>
+                <Text style={styles.clearFilterBtnText}>清空筛选</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={[styles.emptyCard, { backgroundColor: cardBg }]}>
+              <Ionicons name="link-outline" size={38} color={subTextColor} />
+              <Text style={[styles.emptyTitle, { color: textColor }]}>暂未导入任何书源</Text>
+              <Text style={[styles.emptySub, { color: subTextColor }]}>
+                点右上角「+ 导入」支持粘贴 Legado 3.0 订阅链接、JSON 或选择本地 `.json` 文件，同一次导入的书源会自动归为同一可折叠分组。
+              </Text>
+            </View>
+          )
         }
         renderItem={({ item }) => {
           if (item.kind === 'group') {
             const { group } = item;
-            const expanded = Boolean(expandedGroups[group.name]);
+            const expanded = isFilteringSources
+              ? expandedGroups[group.name] !== false
+              : Boolean(expandedGroups[group.name]);
             const allGroupSelected =
               editMode && group.items.every((s) => selectedIds[s.id]);
             const someGroupSelected =
@@ -2454,5 +2581,68 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     fontFamily: 'monospace',
     marginBottom: 4,
+  },
+  searchSection: {
+    paddingHorizontal: 16,
+    paddingBottom: 10,
+    gap: 8,
+  },
+  sourceSearchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    height: 38,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 12,
+  },
+  sourceSearchInput: {
+    flex: 1,
+    fontSize: 13,
+    paddingVertical: 0,
+  },
+  filterChipsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  filterChipPill: {
+    height: 28,
+    paddingHorizontal: 11,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  filterMatchTag: {
+    paddingHorizontal: 8,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: 'rgba(0,122,255,0.12)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterMatchText: {
+    color: '#007AFF',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  clearFilterBtn: {
+    marginTop: 14,
+    height: 34,
+    paddingHorizontal: 18,
+    borderRadius: 17,
+    backgroundColor: '#007AFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  clearFilterBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
   },
 });

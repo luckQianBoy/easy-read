@@ -7,6 +7,7 @@ export type OverscrollPullState =
 
 export const BOTTOM_PULL_TRIGGER_PX = 52;
 export const TOP_PULL_TRIGGER_PX = 68;
+export const EDGE_PULL_PREVIEW_PX = 14;
 export const AT_BOTTOM_FLICK_OVERSCROLL_PX = 32;
 export const AT_BOTTOM_FLICK_VELOCITY = 0.55;
 export const AT_BOTTOM_TOLERANCE_PX = 24;
@@ -34,6 +35,32 @@ export function computeVerticalOverscroll(m: ScrollMetricsSnapshot): {
   const isAtBottom = m.layoutHeight > 0 && m.offsetY >= maxOffset - AT_BOTTOM_TOLERANCE_PX;
   const isAtTop = m.offsetY <= AT_BOTTOM_TOLERANCE_PX;
   return { maxOffset, topOverscroll, bottomOverscroll, isAtBottom, isAtTop };
+}
+
+/**
+ * Evaluates touch-delta edge pull distance (critical on Android where ScrollView clamps
+ * contentOffset to [0, maxOffset] with no iOS rubber-band bounce, and on short chapters
+ * that do not scroll at all).
+ */
+export function evaluateTouchEdgePull(params: {
+  pullUpPx: number;
+  pullDownPx: number;
+  horizontalDriftPx: number;
+  hasNextChapter: boolean;
+  hasPrevChapter: boolean;
+}): OverscrollPullState {
+  const { pullUpPx, pullDownPx, horizontalDriftPx, hasNextChapter, hasPrevChapter } = params;
+  const dominantVertical = Math.max(pullUpPx, pullDownPx);
+  if (dominantVertical <= EDGE_PULL_PREVIEW_PX || dominantVertical < horizontalDriftPx * 1.15) {
+    return 'idle';
+  }
+  if (hasNextChapter && pullUpPx >= pullDownPx && pullUpPx > EDGE_PULL_PREVIEW_PX) {
+    return pullUpPx >= BOTTOM_PULL_TRIGGER_PX ? 'ready_next' : 'pulling_next';
+  }
+  if (hasPrevChapter && pullDownPx > pullUpPx && pullDownPx > EDGE_PULL_PREVIEW_PX) {
+    return pullDownPx >= TOP_PULL_TRIGGER_PX ? 'ready_prev' : 'pulling_prev';
+  }
+  return 'idle';
 }
 
 /**

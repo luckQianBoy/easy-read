@@ -30,6 +30,7 @@ import type { ReaderThemeConfig } from '@/constants/reader-themes';
 import { useVerticalChapterOverscroll } from '@/hooks/useVerticalChapterOverscroll';
 import { splitParagraphs, type ReaderPage, type TtsSegment } from '@/parsers/paginator';
 import type { PageTurnMode } from '@/types/models';
+import { getReaderTapZone } from '@/utils/tabletLayout';
 import {
   EasyPageCurlView,
   isNativePageCurlAvailable,
@@ -117,15 +118,26 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   const pendingScrollToBottomRef = useRef(false);
   const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
 
-  const { pullState, onScrollBeginDrag, onScroll, onScrollEndDrag } =
-    useVerticalChapterOverscroll({
-      enabled: true,
-      resetKey: chapterResetKey,
-      hasPrevChapter,
-      hasNextChapter,
-      onPrevChapter,
-      onNextChapter,
-    });
+  const {
+    pullState,
+    onViewportLayout,
+    onContentHeightChange,
+    onScrollBeginDrag,
+    onScroll,
+    onScrollEndDrag,
+    onTouchStart,
+    onTouchMove,
+    onTouchEnd,
+    onTouchCancel,
+    shouldIgnoreTap,
+  } = useVerticalChapterOverscroll({
+    enabled: true,
+    resetKey: chapterResetKey,
+    hasPrevChapter,
+    hasNextChapter,
+    onPrevChapter,
+    onNextChapter,
+  });
 
   const paragraphs = useMemo(() => splitParagraphs(fullText), [fullText]);
   const linePx = Math.round(fontSize * lineHeight);
@@ -203,8 +215,21 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         : '往下拉可以回上一章喵 (ﾐⓛᆽⓛﾐ)'
       : null;
 
+  const bottomPullBanner =
+    hasNextChapter && (pullState === 'pulling_next' || pullState === 'ready_next')
+      ? pullState === 'ready_next'
+        ? '松手就翻到下一章喵 (=´∇｀=)'
+        : '继续上拉翻到下一章喵 (=^･ω･^=)'
+      : null;
+
   return (
-    <View style={[styles.scrollContainer, { backgroundColor: theme.background }]}>
+    <View
+      style={[styles.scrollContainer, { backgroundColor: theme.background }]}
+      onLayout={onViewportLayout}
+      onTouchStart={onTouchStart}
+      onTouchMove={onTouchMove}
+      onTouchEnd={onTouchEnd}
+      onTouchCancel={onTouchCancel}>
       {topPullHint && (
         <View
           pointerEvents="none"
@@ -226,18 +251,40 @@ function VerticalScrollStage(props: PageTurnStageProps) {
           </Text>
         </View>
       )}
+      {bottomPullBanner && (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.overscrollBannerBottom,
+            {
+              backgroundColor:
+                pullState === 'ready_next' ? theme.accent : theme.hudBackground,
+              borderColor: theme.border,
+            },
+          ]}>
+          <Text
+            style={{
+              color: pullState === 'ready_next' ? '#FFFFFF' : theme.subText,
+              fontSize: 12,
+              fontWeight: '600',
+            }}>
+            {bottomPullBanner}
+          </Text>
+        </View>
+      )}
       <ScrollView
         ref={scrollRef}
         style={[styles.scrollContainer, { backgroundColor: theme.background }]}
         contentContainerStyle={{
-          paddingHorizontal: horizontalPadding,
+          flexGrow: 1,
           paddingTop: 10,
-          paddingBottom: 64,
+          paddingBottom: 24,
         }}
         bounces
         alwaysBounceVertical
         scrollEventThrottle={16}
         onContentSizeChange={(_w, contentH) => {
+          onContentHeightChange(contentH);
           if (pendingScrollToBottomRef.current && contentH > 0) {
             pendingScrollToBottomRef.current = false;
             scrollRef.current?.scrollTo({
@@ -273,7 +320,16 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         }}
         onScrollEndDrag={onScrollEndDrag}
         showsVerticalScrollIndicator={false}>
-      <Pressable onPress={onToggleHud} accessible={onSpeakParagraph ? false : undefined}>
+      <Pressable
+        onPress={() => {
+          if (shouldIgnoreTap()) return;
+          onToggleHud();
+        }}
+        style={{
+          flexGrow: 1,
+          paddingHorizontal: horizontalPadding,
+        }}
+        accessible={onSpeakParagraph ? false : undefined}>
         <Text
           style={[
             styles.chapterTitle,
@@ -320,7 +376,11 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         })}
       </Pressable>
 
-      <View style={[styles.scrollPullHintRow, { borderTopColor: theme.border }]}>
+      <View
+        style={[
+          styles.scrollPullHintRow,
+          { borderTopColor: theme.border, paddingHorizontal: horizontalPadding },
+        ]}>
         <Text
           style={{
             color: pullState === 'ready_next' ? theme.accent : theme.subText,
@@ -329,6 +389,42 @@ function VerticalScrollStage(props: PageTurnStageProps) {
           }}>
           {bottomPullHint}
         </Text>
+        {(hasPrevChapter || hasNextChapter) && (
+          <View style={styles.scrollChapterBtnRow}>
+            <Pressable
+              disabled={!hasPrevChapter}
+              onPress={(e) => {
+                e.stopPropagation();
+                if (hasPrevChapter) onPrevChapter();
+              }}
+              style={[
+                styles.scrollChapterBtn,
+                { borderColor: theme.border, opacity: hasPrevChapter ? 1 : 0.4 },
+              ]}>
+              <Text style={[styles.scrollChapterBtnText, { color: theme.text }]}>上一章</Text>
+            </Pressable>
+            <Pressable
+              disabled={!hasNextChapter}
+              onPress={(e) => {
+                e.stopPropagation();
+                if (hasNextChapter) onNextChapter();
+              }}
+              style={[
+                styles.scrollChapterBtn,
+                hasNextChapter
+                  ? { backgroundColor: theme.accent, borderColor: theme.accent }
+                  : { borderColor: theme.border, opacity: 0.4 },
+              ]}>
+              <Text
+                style={[
+                  styles.scrollChapterBtnText,
+                  { color: hasNextChapter ? '#FFFFFF' : theme.text },
+                ]}>
+                下一章
+              </Text>
+            </Pressable>
+          </View>
+        )}
       </View>
       </ScrollView>
     </View>
@@ -400,15 +496,16 @@ function HorizontalPageStage(props: PageTurnStageProps) {
   };
 
   const handleTapAtX = (x: number) => {
-    if (x >= width * 0.26 && x <= width * 0.74) {
-      onToggleHud();
-      return;
-    }
     if (hudOpen) {
       onToggleHud();
       return;
     }
-    if (x < width * 0.26) {
+    const zone = getReaderTapZone(x, width);
+    if (zone === 'center') {
+      onToggleHud();
+      return;
+    }
+    if (zone === 'prev') {
       triggerProgrammaticTurn('prev');
     } else {
       triggerProgrammaticTurn('next');
@@ -416,7 +513,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
   };
 
   const panGesture = Gesture.Pan()
-    .activeOffsetX([-10, 10])
+    .activeOffsetX([-16, 16])
     .failOffsetY([-24, 24])
     .onUpdate((e) => {
       if (isAnimating.get()) return;
@@ -474,7 +571,8 @@ function HorizontalPageStage(props: PageTurnStageProps) {
 
   const tapGesture = Gesture.Tap()
     .requireExternalGestureToFail(panGesture)
-    .maxDistance(10)
+    .maxDistance(24)
+    .maxDuration(350)
     .onEnd((e, success) => {
       if (success) {
         runOnJS(handleTapAtX)(e.x);
@@ -593,7 +691,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
       <View style={[styles.stage, { backgroundColor: theme.background }]}>
         {/* Only touches outside the paragraph buttons reach the page tap handler. */}
         <GestureDetector gesture={tapGesture}>
-          <View style={StyleSheet.absoluteFill} />
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.tapBackdrop]} />
         </GestureDetector>
 
         {/* Layer 1: Next Page */}
@@ -797,6 +895,9 @@ const styles = StyleSheet.create({
     flex: 1,
     overflow: 'hidden',
   },
+  tapBackdrop: {
+    backgroundColor: 'transparent',
+  },
   clipLayer: {
     overflow: 'hidden',
   },
@@ -864,5 +965,35 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 16,
     borderWidth: StyleSheet.hairlineWidth,
+  },
+  overscrollBannerBottom: {
+    position: 'absolute',
+    bottom: 14,
+    alignSelf: 'center',
+    zIndex: 20,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  scrollChapterBtnRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    marginTop: 14,
+  },
+  scrollChapterBtn: {
+    minWidth: 104,
+    height: 36,
+    paddingHorizontal: 18,
+    borderRadius: 18,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scrollChapterBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
 });

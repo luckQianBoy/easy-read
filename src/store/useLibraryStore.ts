@@ -392,6 +392,8 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
   },
 
   updateSourceRawJson: async (id, rawJson) => {
+    const existing = get().sources.find((item) => item.id === id);
+    if (existing && existing.rawJson === rawJson) return;
     await updateBookSourceRawJson(id, rawJson);
     const now = Date.now();
     set((s) => ({
