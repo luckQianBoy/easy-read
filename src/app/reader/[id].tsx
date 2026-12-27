@@ -32,6 +32,7 @@ import {
   type SystemVoiceOption,
   type TtsStatus,
 } from '@/components/reader/ReaderHud';
+import { SmartPurifySheet } from '@/components/reader/SmartPurifySheet';
 import { TtsSleepTimerSheet } from '@/components/reader/TtsSleepTimerSheet';
 import { READER_THEMES } from '@/constants/reader-themes';
 import {
@@ -111,6 +112,7 @@ import {
   applyScreenOrientation,
   isTabletDevice,
 } from '@/utils/orientation';
+import { mergeStableSourceCandidates } from '@/utils/sourceCandidateMerge';
 import { getReaderHorizontalPadding } from '@/utils/tabletLayout';
 import { resolveReaderFontFamily } from '@/utils/readerFonts';
 import { toLocalDateKey } from '@/utils/readingStats';
@@ -149,7 +151,24 @@ interface TtsNavigation {
 }
 
 function normalizeTitleLoose(t: string): string {
-  return t.replace(/[\s\u3000《》【】()（）·:：\-_.,，。！？!?'"]/g, '').toLowerCase();
+  return String(t ?? '')
+    .replace(/[\s\u3000《》【】()（）·:：\-_.,，。！？!?'"]/g, '')
+    .toLowerCase();
+}
+
+function sanitizeSourceCandidate(cand: SearchBookCandidate): SearchBookCandidate {
+  return {
+    ...cand,
+    sourceId: String(cand.sourceId ?? ''),
+    sourceName: String(cand.sourceName ?? '未知书源'),
+    title: String(cand.title ?? ''),
+    author: String(cand.author ?? ''),
+    bookUrl: String(cand.bookUrl ?? ''),
+    latestChapter: String(cand.latestChapter ?? ''),
+    intro: String(cand.intro ?? ''),
+    kind: String(cand.kind ?? ''),
+    latencyMs: Number.isFinite(cand.latencyMs) ? cand.latencyMs : 0,
+  };
 }
 
 function extractMatchingSourceCandidates(
@@ -157,21 +176,24 @@ function extractMatchingSourceCandidates(
   bookTitle: string,
   allowFuzzyFallback: boolean
 ): SearchBookCandidate[] {
-  const normBook = normalizeTitleLoose(bookTitle);
+  const safeTitle = String(bookTitle ?? '');
+  const normBook = normalizeTitleLoose(safeTitle);
   const exactCandidates = aggregated
-    .filter((g) => g.title === bookTitle || normalizeTitleLoose(g.title) === normBook)
-    .flatMap((g) => g.candidates);
+    .filter((g) => g.title === safeTitle || normalizeTitleLoose(g.title) === normBook)
+    .flatMap((g) => (Array.isArray(g.candidates) ? g.candidates : []));
 
   const raw =
     exactCandidates.length > 0
       ? exactCandidates
       : allowFuzzyFallback
-        ? aggregated.flatMap((g) => g.candidates)
+        ? aggregated.flatMap((g) => (Array.isArray(g.candidates) ? g.candidates : []))
         : [];
 
   const seen = new Set<string>();
   const unique: SearchBookCandidate[] = [];
-  for (const cand of raw) {
+  for (const item of raw) {
+    if (!item || !item.sourceId || !item.bookUrl) continue;
+    const cand = sanitizeSourceCandidate(item);
     const key = `${cand.sourceId}:${cand.bookUrl}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -197,67 +219,6 @@ function buildCurrentSourceCandidate(book: Book): SearchBookCandidate | null {
   };
 }
 
-/**
- * Appends newly discovered source candidates strictly to the end of `prev`
- * without ever moving or re-sorting already-displayed rows.
- * If an incoming candidate matches an already-present `sourceId`, updates its
- * metadata (latestChapter / latencyMs) in-place without adding a duplicate row.
- */
-function mergeStableSourceCandidates(
-  prev: SearchBookCandidate[],
-  incoming: SearchBookCandidate[]
-): SearchBookCandidate[] {
-  if (incoming.length === 0) return prev;
-  const next = [...prev];
-  const indexBySourceId = new Map<string, number>();
-  const existingKeys = new Set<string>();
-  next.forEach((c, idx) => {
-    if (!indexBySourceId.has(c.sourceId)) {
-      indexBySourceId.set(c.sourceId, idx);
-    }
-    existingKeys.add(`${c.sourceId}:${c.bookUrl}`);
-  });
-
-  const additions: SearchBookCandidate[] = [];
-  let updatedInPlace = false;
-
-  for (const cand of incoming) {
-    const key = `${cand.sourceId}:${cand.bookUrl}`;
-    if (existingKeys.has(key)) {
-      const idx = indexBySourceId.get(cand.sourceId);
-      if (idx != null && next[idx].latencyMs === 0 && cand.latencyMs > 0) {
-        next[idx] = {
-          ...next[idx],
-          latestChapter: cand.latestChapter || next[idx].latestChapter,
-          latencyMs: cand.latencyMs,
-        };
-        updatedInPlace = true;
-      }
-      continue;
-    }
-    const sameSrcIdx = indexBySourceId.get(cand.sourceId);
-    if (sameSrcIdx != null && next[sameSrcIdx].latencyMs === 0) {
-      next[sameSrcIdx] = {
-        ...next[sameSrcIdx],
-        latestChapter: cand.latestChapter || next[sameSrcIdx].latestChapter,
-        latencyMs: cand.latencyMs,
-      };
-      existingKeys.add(key);
-      updatedInPlace = true;
-      continue;
-    }
-    existingKeys.add(key);
-    indexBySourceId.set(cand.sourceId, next.length + additions.length);
-    additions.push(cand);
-  }
-
-  if (additions.length === 0) {
-    return updatedInPlace ? next : prev;
-  }
-  additions.sort((a, b) => a.latencyMs - b.latencyMs);
-  return [...next, ...additions];
-}
-
 export default function ReaderScreen() {
   const { id, shelfChapterId } = useLocalSearchParams<{ id: string; shelfChapterId?: string }>();
   const preserveShelfPosition = Boolean(shelfChapterId);
@@ -271,6 +232,7 @@ export default function ReaderScreen() {
   const sourceCandidatesRef = useRef<SearchBookCandidate[]>([]);
 
   const rules = useLibraryStore((s) => s.rules);
+  const addRule = useLibraryStore((s) => s.addRule);
   const sources = useLibraryStore((s) => s.sources);
   const saveProgress = useLibraryStore((s) => s.saveProgress);
   const switchBookSource = useLibraryStore((s) => s.switchBookSource);
@@ -351,8 +313,13 @@ export default function ReaderScreen() {
   const prevAutoLandscapeRef = useRef(false);
   const [sourceCandidates, setSourceCandidates] = useState<SearchBookCandidate[]>([]);
   const [searchingSources, setSearchingSources] = useState(false);
+  const [sourceScanProgress, setSourceScanProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
   const [switchingSourceId, setSwitchingSourceId] = useState<string | null>(null);
   const [cacheProgress, setCacheProgress] = useState<BookCacheProgress | null>(null);
+  const [purifyTargetText, setPurifyTargetText] = useState<string | null>(null);
   const [bookCacheSizeBytes, setBookCacheSizeBytes] = useState(0);
   const [ttsStatus, setTtsStatus] = useState<TtsStatus>('idle');
   const [activeTtsSegment, setActiveTtsSegment] = useState<ChapterTtsSegment | null>(null);
@@ -1115,13 +1082,17 @@ export default function ReaderScreen() {
 
   const startSourceCandidateScan = useCallback(
     (targetBook: Book) => {
-      const enabled = sources.filter((s) => s.enabled && s.bookType === targetBook.bookType);
+      const targetBookType = targetBook.bookType || 'novel';
+      const enabled = sources.filter(
+        (s) => s.enabled && (s.bookType || 'novel') === targetBookType
+      );
       const currentSeed = buildCurrentSourceCandidate(targetBook);
       const initialList = currentSeed ? [currentSeed] : [];
       sourceCandidatesBookIdRef.current = targetBook.id;
 
-      if (enabled.length === 0) {
+      if (enabled.length === 0 || !String(targetBook.title || '').trim()) {
         setSourceCandidates(initialList);
+        setSearchingSources(false);
         return;
       }
 
@@ -1130,26 +1101,60 @@ export default function ReaderScreen() {
       sourceSearchAbortRef.current = controller;
 
       setSourceCandidates(initialList);
+      setSourceScanProgress(null);
       setSearchingSources(true);
-      void searchAllSources(enabled, targetBook.title, {
-        concurrency: 12,
-        timeoutMs: 4500,
+      void searchAllSources(enabled, String(targetBook.title), {
+        concurrency: Platform.OS === 'android' ? 4 : 10,
+        timeoutMs: 4000,
         signal: controller.signal,
-        onProgress: (_done, _total, aggregated) => {
+        onProgress: (done, total, aggregated) => {
           if (controller.signal.aborted) return;
-          const incoming = extractMatchingSourceCandidates(aggregated, targetBook.title, false);
-          setSourceCandidates((prev) => mergeStableSourceCandidates(prev, incoming));
+          setSourceScanProgress({ completed: done, total });
+          try {
+            const incoming = extractMatchingSourceCandidates(
+              aggregated,
+              targetBook.title,
+              false
+            );
+            setSourceCandidates((prev) => {
+              try {
+                return mergeStableSourceCandidates(prev, incoming);
+              } catch {
+                return prev;
+              }
+            });
+          } catch {
+            // Never allow malformed source data to crash the reader UI
+          }
         },
       })
         .then((aggregated) => {
           if (controller.signal.aborted) return;
-          const finalIncoming = extractMatchingSourceCandidates(aggregated, targetBook.title, true);
-          setSourceCandidates((prev) => mergeStableSourceCandidates(prev, finalIncoming));
+          try {
+            const finalIncoming = extractMatchingSourceCandidates(
+              aggregated,
+              targetBook.title,
+              true
+            );
+            setSourceCandidates((prev) => {
+              try {
+                return mergeStableSourceCandidates(prev, finalIncoming);
+              } catch {
+                return prev;
+              }
+            });
+          } catch {
+            // Ignore malformed candidate merge errors
+          }
+        })
+        .catch(() => {
+          // Swallow aborted/failed aggregate searches cleanly instead of unhandled rejection
         })
         .finally(() => {
           if (sourceSearchAbortRef.current === controller) {
             sourceSearchAbortRef.current = null;
             setSearchingSources(false);
+            setSourceScanProgress(null);
           }
         });
     },
@@ -2479,7 +2484,7 @@ export default function ReaderScreen() {
   }, []);
 
   const handleComicPrevChapter = useCallback(() => {
-    goToChapter(chapterIndexRef.current - 1, false);
+    goToChapter(chapterIndexRef.current - 1, true);
   }, [goToChapter]);
 
   const handleComicNextChapter = useCallback(() => {
@@ -2557,6 +2562,56 @@ export default function ReaderScreen() {
     },
     [pages.length, chapterIndex, goToChapter, goToPage, closeReaderHud]
   );
+
+  // Desktop keyboard navigation (ArrowLeft / ArrowRight / Space / PageUp / PageDown / Escape)
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || target?.isContentEditable) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        toggleReaderHud();
+        return;
+      }
+      if (isComicBook) {
+        if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+          e.preventDefault();
+          handleComicNextChapter();
+        } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+          e.preventDefault();
+          handleComicPrevChapter();
+        }
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+        e.preventDefault();
+        if (pageTurnModeRef.current === 'scroll') {
+          goToChapter(chapterIndexRef.current + 1, false);
+        } else {
+          handleNextPage(1);
+        }
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        if (pageTurnModeRef.current === 'scroll') {
+          goToChapter(chapterIndexRef.current - 1, true);
+        } else {
+          handlePrevPage(1);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isComicBook,
+    toggleReaderHud,
+    handleComicNextChapter,
+    handleComicPrevChapter,
+    goToChapter,
+    handleNextPage,
+    handlePrevPage,
+  ]);
 
   const handlePauseTts = useCallback(async () => {
     if (ttsStatusRef.current !== 'playing') return;
@@ -3166,6 +3221,7 @@ export default function ReaderScreen() {
             chapterKey={currentChapter?.id ?? book.id}
             chapterTitle={currentChapter?.title ?? book.title}
             initialPageIndex={safePageIndex}
+            scrollInitialAnchor={scrollChapterAnchor}
             refererUrl={comicRefererUrl}
             sourceHeaders={comicSourceHeaders}
             imageUrls={comicImageUrls}
@@ -3197,6 +3253,7 @@ export default function ReaderScreen() {
             hudOpen={hudOpen}
             ttsHighlight={ttsHighlight}
             onSpeakParagraph={ttsStatus === 'idle' ? undefined : handleSpeakParagraph}
+            onLongPressParagraph={(paraText) => setPurifyTargetText(paraText)}
             onNextPage={handleNextPage}
             onPrevPage={handlePrevPage}
             onNextChapter={() => goToChapter(chapterIndex + 1, false)}
@@ -3273,6 +3330,7 @@ export default function ReaderScreen() {
         bookCacheSizeBytes={bookCacheSizeBytes}
         sourceCandidates={sourceCandidates}
         searchingSources={searchingSources}
+        sourceScanProgress={sourceScanProgress}
         switchingSourceId={switchingSourceId}
         onBack={handleExitReader}
         onCloseHud={closeReaderHud}
@@ -3323,6 +3381,24 @@ export default function ReaderScreen() {
         onRefreshSources={handleRefreshSourceCandidates}
         onSelectSourceCandidate={(candidate) => void handleSelectSourceCandidate(candidate)}
       />
+
+      {!isComicBook && (
+        <SmartPurifySheet
+          visible={purifyTargetText !== null}
+          initialText={purifyTargetText ?? ''}
+          chapterContent={purifiedContent}
+          bookId={book.id}
+          bottomInset={insets.bottom}
+          theme={theme}
+          onClose={() => setPurifyTargetText(null)}
+          onConfirm={(rule) => {
+            setPurifyTargetText(null);
+            void addRule(rule).then(() => {
+              Alert.alert('已屏蔽类似内容', '已自动生成净化规则并立即生效，可在「设置 → 正文替换净化规则」中随时关闭或删除。');
+            });
+          }}
+        />
+      )}
 
       {!isComicBook && (
         <TtsSleepTimerSheet

@@ -1,0 +1,52 @@
+{
+  "name": "easyread-desktop",
+  "version": "1.0.0",
+  "description": "闪耀之书 Windows 桌面便携版",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "pack:portable": "electron-builder --win portable --x64"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12",
+    "rcedit": "^4.0.1"
+  },
+  "build": {
+    "appId": "com.thousander.easyread.desktop",
+    "productName": "闪耀之书",
+    "afterPack": "./afterPack.js",
+    "directories": {
+      "output": "out",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "package.json",
+      "build/icon.ico",
+      "build/icon-256.png",
+      "web-dist/**/*",
+      "node_modules/ws/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "闪耀之书-${version}-win-portable.exe"
+    }
+  }
+}

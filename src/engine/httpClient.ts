@@ -78,10 +78,18 @@ export function mergeHeadersCaseInsensitive(
 }
 
 export function parseSourceHeaders(
-  headerField?: string,
+  headerField?: string | Record<string, unknown>,
   baseUrl?: string
 ): Record<string, string> {
-  if (!headerField || !headerField.trim()) return {};
+  if (!headerField) return {};
+  if (typeof headerField === 'object' && !Array.isArray(headerField)) {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headerField)) {
+      if (v != null && k.toLowerCase() !== 'proxy') out[k] = String(v);
+    }
+    return out;
+  }
+  if (typeof headerField !== 'string' || !headerField.trim()) return {};
   let raw = headerField.trim();
   const cleanBase = baseUrl ? cleanBaseUrl(baseUrl) : '';
 
@@ -375,12 +383,326 @@ export function decodeResponseBuffer(
   return utf8Text;
 }
 
+const DEFAULT_MAX_LEGADO_RESPONSE_BYTES = 1_500_000;
+const BINARY_CONTENT_TYPE_RE =
+  /^(?:image|video|audio)\/|application\/(?:octet-stream|zip|pdf|x-rar|x-7z|vnd\.android|gzip)/i;
+const VALID_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function readBlobAsTextNative(blob: Blob, encoding: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(typeof reader.result === 'string' ? reader.result : '');
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error(`FileReader readAsText(${encoding}) failed`));
+    };
+    reader.readAsText(blob, encoding);
+  });
+}
+
+function closeReactNativeBlob(blob: unknown): void {
+  try {
+    const closable = blob as { close?: () => void } | null | undefined;
+    if (closable && typeof closable.close === 'function') {
+      closable.close();
+    }
+  } catch {
+    // Ignore already-closed blob errors
+  }
+}
+
+/**
+ * Sanitizes HTTP headers so Android's OkHttp never throws a native IllegalArgumentException
+ * on non-ASCII characters (e.g. Chinese characters in Referer/Cookie) or CR/LF control chars.
+ */
+export function sanitizeHttpHeadersForFetch(
+  headers: Record<string, string> | undefined
+): Record<string, string> {
+  if (!headers) return {};
+  const clean: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const key = String(rawKey || '').trim();
+    if (!key || !VALID_HTTP_HEADER_NAME_RE.test(key)) continue;
+    const stripped = String(rawVal ?? '').replace(/[\r\n\x00-\x08\x0b-\x1f\x7f]/g, '');
+    if (!stripped) continue;
+
+    // Encode non-ASCII chars cleanly for Referer/Origin URLs; strip non-ASCII for other headers
+    const low = key.toLowerCase();
+    let safeVal = stripped;
+    if (/[^\x20-\x7e\t]/.test(stripped)) {
+      if (low === 'referer' || low === 'origin') {
+        try {
+          safeVal = encodeURI(stripped);
+        } catch {
+          safeVal = stripped.replace(/[^\x20-\x7e\t]/g, '');
+        }
+      } else {
+        safeVal = stripped.replace(/[^\x20-\x7e\t]/g, '');
+      }
+    }
+    if (safeVal) {
+      clean[key] = safeVal;
+    }
+  }
+  return clean;
+}
+
+export function sanitizeRequestUrlForFetch(rawUrl: string): string {
+  const trimmed = String(rawUrl || '').trim().replace(/[\r\n\t\x00-\x1f\x7f]/g, '');
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  return trimmed
+    .replace(/ /g, '%20')
+    .replace(/\{/g, '%7B')
+    .replace(/\}/g, '%7D');
+}
+
+function isReactNativeRuntime(): boolean {
+  return (
+    typeof XMLHttpRequest !== 'undefined' &&
+    typeof FileReader !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    navigator.product === 'ReactNative'
+  );
+}
+
+/**
+ * Executes an HTTP request directly via React Native's XMLHttpRequest on Android/iOS,
+ * bypassing `whatwg-fetch`'s `setTimeout(() => resolve(new Response(...)))` path.
+ *
+ * Why this matters on Android:
+ * 1. `whatwg-fetch` constructs `new Response(body, options)` inside `setTimeout(..., 0)`.
+ *    If any of hundreds of third-party novel sources returns a non-standard HTTP status
+ *    (e.g. 0, 1xx, 600, 601, 666, 999 from WAFs/CDNs), `new Response()` throws an
+ *    UNCAUGHT `RangeError` outside our Promise/try-catch, triggering an instant native crash!
+ * 2. Setting `xhr.timeout = timeoutMs` wires directly into OkHttp `callTimeout`.
+ * 3. Setting `xhr.withCredentials = false` sets `CookieJar.NO_COOKIES`, avoiding concurrent
+ *    WebView `CookieManager.flush()` storms across hundreds of untrusted domains.
+ * 4. Avoiding `onreadystatechange`/`onprogress` keeps `useIncrementalUpdates = false`.
+ */
+function executeViaReactNativeXhr(
+  safeUrl: string,
+  req: ParsedLegadoRequest,
+  safeHeaders: Record<string, string>,
+  timeoutMs: number,
+  externalSignal: AbortSignal | undefined,
+  maxResponseBytes: number,
+  start: number
+): Promise<HttpFetchResult> {
+  return new Promise<HttpFetchResult>((resolve, reject) => {
+    if (externalSignal?.aborted) {
+      reject(new Error('请求已取消'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    let backupTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (backupTimer != null) {
+        clearTimeout(backupTimer);
+        backupTimer = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      xhr.onload = null;
+      xhr.onerror = null;
+      xhr.ontimeout = null;
+      xhr.onabort = null;
+    };
+
+    const settleResolve = (result: HttpFetchResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const abortSafely = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    };
+
+    const onExternalAbort = () => {
+      abortSafely();
+      settleReject(new Error('请求已取消'));
+    };
+
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    // Native OkHttp callTimeout plus a JS safety fallback slightly after it
+    const effectiveTimeout = Math.max(1000, Math.round(timeoutMs));
+    backupTimer = setTimeout(() => {
+      abortSafely();
+      settleReject(new Error('请求超时'));
+    }, effectiveTimeout + 1500);
+
+    xhr.onload = () => {
+      void (async () => {
+        let responseBlob: Blob | null = null;
+        try {
+          const status = typeof xhr.status === 'number' && Number.isFinite(xhr.status) ? xhr.status : 0;
+          const responseUrl =
+            typeof xhr.responseURL === 'string' && xhr.responseURL ? xhr.responseURL : safeUrl;
+          let contentType = '';
+          let declaredLength = 0;
+          try {
+            contentType = xhr.getResponseHeader('content-type') ?? '';
+            declaredLength = Number(xhr.getResponseHeader('content-length') ?? '0');
+          } catch {
+            // Ignore malformed response headers
+          }
+
+          try {
+            const rawResp = xhr.response as unknown;
+            if (rawResp && typeof rawResp === 'object') {
+              responseBlob = rawResp as Blob;
+            }
+          } catch {
+            responseBlob = null;
+          }
+
+          // Skip body decoding completely for non-2xx/3xx status codes (including 0, 403, 600+, 999)
+          if (status < 200 || status >= 400 || BINARY_CONTENT_TYPE_RE.test(contentType)) {
+            settleResolve({
+              url: responseUrl,
+              status,
+              text: '',
+              latencyMs: Date.now() - start,
+              contentType,
+            });
+            return;
+          }
+
+          if (
+            (Number.isFinite(declaredLength) && declaredLength > maxResponseBytes) ||
+            (responseBlob && responseBlob.size > maxResponseBytes)
+          ) {
+            settleReject(new Error('响应体积过大，已自动跳过'));
+            return;
+          }
+
+          if (!responseBlob || responseBlob.size === 0) {
+            settleResolve({
+              url: responseUrl,
+              status,
+              text: '',
+              latencyMs: Date.now() - start,
+              contentType,
+            });
+            return;
+          }
+
+          const explicitCharset = detectCharset(contentType, req.charset);
+          let text = '';
+          if (explicitCharset.includes('gb')) {
+            try {
+              text = await readBlobAsTextNative(responseBlob, 'GB18030');
+            } catch {
+              text = await readBlobAsTextNative(responseBlob, 'UTF-8');
+            }
+          } else {
+            text = await readBlobAsTextNative(responseBlob, 'UTF-8');
+            const badUtf8 = countReplacementChars(text);
+            const declaresGbkMeta =
+              badUtf8 >= 3 || /<meta[^>]+charset=["']?\s*gb/i.test(text.slice(0, 2048));
+            if (declaresGbkMeta) {
+              try {
+                const gbkText = await readBlobAsTextNative(responseBlob, 'GB18030');
+                if (countReplacementChars(gbkText) <= badUtf8) {
+                  text = gbkText;
+                }
+              } catch {
+                // Keep UTF-8 text when GB18030 codec is unavailable
+              }
+            }
+          }
+
+          settleResolve({
+            url: responseUrl,
+            status,
+            text,
+            latencyMs: Date.now() - start,
+            contentType,
+          });
+        } catch (err) {
+          settleReject(err instanceof Error ? err : new Error('响应解析失败'));
+        } finally {
+          closeReactNativeBlob(responseBlob);
+        }
+      })();
+    };
+
+    xhr.onerror = () => {
+      settleReject(new Error('网络请求失败'));
+    };
+
+    xhr.ontimeout = () => {
+      settleReject(new Error('请求超时'));
+    };
+
+    xhr.onabort = () => {
+      settleReject(new Error('请求已取消'));
+    };
+
+    try {
+      xhr.open(req.method, safeUrl, true);
+      xhr.timeout = effectiveTimeout;
+      xhr.withCredentials = false;
+      xhr.responseType = 'blob';
+      for (const [k, v] of Object.entries(safeHeaders)) {
+        try {
+          xhr.setRequestHeader(k, v);
+        } catch {
+          // Ignore disallowed header
+        }
+      }
+      xhr.send(req.method === 'POST' && req.body != null ? req.body : null);
+    } catch (err) {
+      settleReject(err instanceof Error ? err : new Error('发送请求失败'));
+    }
+  });
+}
+
 export async function executeLegadoRequest(
   req: ParsedLegadoRequest,
   timeoutMs = 10000,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  maxResponseBytes = DEFAULT_MAX_LEGADO_RESPONSE_BYTES
 ): Promise<HttpFetchResult> {
   const start = Date.now();
+  const safeUrl = sanitizeRequestUrlForFetch(req.url);
+  if (!safeUrl) {
+    throw new Error('无效的请求地址');
+  }
+  const safeHeaders = sanitizeHttpHeadersForFetch(req.headers);
+
+  if (isReactNativeRuntime()) {
+    return executeViaReactNativeXhr(
+      safeUrl,
+      req,
+      safeHeaders,
+      timeoutMs,
+      externalSignal,
+      maxResponseBytes,
+      start
+    );
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -394,26 +716,120 @@ export async function executeLegadoRequest(
     }
   }
 
+  let responseBlob: Blob | null = null;
   try {
-    const response = await fetch(req.url, {
+    const response = await fetch(safeUrl, {
       method: req.method,
-      headers: req.headers,
+      headers: safeHeaders,
       body: req.method === 'POST' ? req.body : undefined,
+      credentials: 'omit',
       signal: controller.signal,
     });
 
     const contentType = response.headers.get('content-type') ?? '';
+    const declaredLength = Number(response.headers.get('content-length') ?? '0');
+
+    // On React Native (Android/iOS), every fetch() allocates a native Blob in BlobModule.mBlobs.
+    // Always grab and explicitly close() it in finally — and decode via native FileReader.readAsText
+    // instead of response.arrayBuffer() (which Base64-amplifies memory and leaks native Blobs!).
+    if (typeof response.blob === 'function' && typeof FileReader !== 'undefined') {
+      responseBlob = await response.blob();
+      const isRnClosableBlob = typeof (responseBlob as { close?: unknown }).close === 'function';
+
+      if (BINARY_CONTENT_TYPE_RE.test(contentType)) {
+        return {
+          url: response.url || safeUrl,
+          status: response.status,
+          text: '',
+          latencyMs: Date.now() - start,
+          contentType,
+        };
+      }
+
+      if (
+        (Number.isFinite(declaredLength) && declaredLength > maxResponseBytes) ||
+        responseBlob.size > maxResponseBytes
+      ) {
+        throw new Error('响应体积过大，已自动跳过');
+      }
+
+      if (isRnClosableBlob) {
+        const explicitCharset = detectCharset(contentType, req.charset);
+        let text = '';
+        if (explicitCharset.includes('gb')) {
+          try {
+            text = await readBlobAsTextNative(responseBlob, 'GB18030');
+          } catch {
+            text = await readBlobAsTextNative(responseBlob, 'UTF-8');
+          }
+        } else {
+          text = await readBlobAsTextNative(responseBlob, 'UTF-8');
+          const badUtf8 = countReplacementChars(text);
+          const declaresGbkMeta =
+            badUtf8 >= 3 ||
+            /<meta[^>]+charset=["']?\s*gb/i.test(text.slice(0, 2048));
+          if (declaresGbkMeta) {
+            try {
+              const gbkText = await readBlobAsTextNative(responseBlob, 'GB18030');
+              if (countReplacementChars(gbkText) <= badUtf8) {
+                text = gbkText;
+              }
+            } catch {
+              // Keep UTF-8 text when GB18030 codec is unavailable
+            }
+          }
+        }
+
+        return {
+          url: response.url || safeUrl,
+          status: response.status,
+          text,
+          latencyMs: Date.now() - start,
+          contentType,
+        };
+      }
+
+      const buf = await responseBlob.arrayBuffer();
+      const text = decodeResponseBuffer(buf, contentType, req.charset);
+      return {
+        url: response.url || safeUrl,
+        status: response.status,
+        text,
+        latencyMs: Date.now() - start,
+        contentType,
+      };
+    }
+
+    if (BINARY_CONTENT_TYPE_RE.test(contentType)) {
+      return {
+        url: response.url || safeUrl,
+        status: response.status,
+        text: '',
+        latencyMs: Date.now() - start,
+        contentType,
+      };
+    }
+
+    if (Number.isFinite(declaredLength) && declaredLength > maxResponseBytes) {
+      controller.abort();
+      throw new Error('响应体积过大，已自动跳过');
+    }
+
     const buf = await response.arrayBuffer();
+    if (buf.byteLength > maxResponseBytes) {
+      throw new Error('响应体积过大，已自动跳过');
+    }
     const text = decodeResponseBuffer(buf, contentType, req.charset);
 
     return {
-      url: response.url || req.url,
+      url: response.url || safeUrl,
       status: response.status,
       text,
       latencyMs: Date.now() - start,
       contentType,
     };
   } finally {
+    closeReactNativeBlob(responseBlob);
     clearTimeout(timer);
     if (externalSignal) {
       externalSignal.removeEventListener('abort', onExternalAbort);

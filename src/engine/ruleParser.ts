@@ -16,32 +16,49 @@ export interface EvalContext {
   vars?: Record<string, string>;
 }
 
+const MAX_DOM_PARSE_CHARS = 750_000;
+
 export function createEvalContext(
   rawText: string,
   baseUrl: string,
   vars: Record<string, string> = {}
 ): EvalContext {
-  const trimmed = rawText.trim();
-  if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-  ) {
-    try {
-      return {
-        kind: 'json',
-        jsonValue: JSON.parse(trimmed),
-        rawText,
-        baseUrl,
-        vars,
-      };
-    } catch {
-      // Not valid JSON; treat as HTML
+  const trimmedHead = rawText.trimStart();
+  if (trimmedHead.startsWith('{') || trimmedHead.startsWith('[')) {
+    const safeJson =
+      rawText.length > MAX_DOM_PARSE_CHARS ? rawText.slice(0, MAX_DOM_PARSE_CHARS) : rawText;
+    const trimmed = safeJson.trim();
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        return {
+          kind: 'json',
+          jsonValue: JSON.parse(trimmed),
+          rawText: safeJson,
+          baseUrl,
+          vars,
+        };
+      } catch {
+        // Not valid JSON; treat as HTML
+      }
     }
   }
+
+  // Strip bulky non-content blocks (<style>, <svg>, HTML comments) before building a DOM tree
+  // so bloated pages never spike Hermes RAM or stack depth on Android.
+  const compacted = rawText
+    .replace(/<style\b[\s\S]*?<\/style>/gi, '')
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const safeHtml =
+    compacted.length > MAX_DOM_PARSE_CHARS ? compacted.slice(0, MAX_DOM_PARSE_CHARS) : compacted;
+
   return {
     kind: 'html',
-    htmlNode: parseDocument(rawText),
-    rawText,
+    htmlNode: parseDocument(safeHtml),
+    rawText: safeHtml,
     baseUrl,
     vars,
   };
@@ -60,7 +77,11 @@ export function htmlToReadableText(html: string): string {
 
   let text = html
     .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '');
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
+    .replace(/<template[\s\S]*?<\/template>/gi, '')
+    .replace(/<svg[\s\S]*?<\/svg>/gi, '')
+    .replace(/<(?:nav|footer|aside|dialog|select)(?:\s[^>]*)?>[\s\S]*?<\/(?:nav|footer|aside|dialog|select)>/gi, '');
 
   const brCount = (text.match(/<br\s*\/?>/gi) ?? []).length;
   const pCount = (text.match(/<\/?p(?:\s[^>]*)?>/gi) ?? []).length;
@@ -136,19 +157,31 @@ function splitRuleAndRegex(rule: string): { expr: string; regexParts: string[] }
 
 // --- Lightweight JSONPath Evaluator ($.a.b[*].c, $.data[0].name, template {{$.id}}) ---
 
-function collectRecursive(node: unknown, key: string, out: unknown[]): void {
-  if (node == null || typeof node !== 'object') return;
+const MAX_RECURSIVE_JSON_DEPTH = 20;
+const MAX_RECURSIVE_JSON_RESULTS = 400;
+
+function collectRecursive(node: unknown, key: string, out: unknown[], depth = 0): void {
+  if (
+    node == null ||
+    typeof node !== 'object' ||
+    depth > MAX_RECURSIVE_JSON_DEPTH ||
+    out.length >= MAX_RECURSIVE_JSON_RESULTS
+  ) {
+    return;
+  }
   if (Array.isArray(node)) {
     for (const item of node) {
-      collectRecursive(item, key, out);
+      if (out.length >= MAX_RECURSIVE_JSON_RESULTS) break;
+      collectRecursive(item, key, out, depth + 1);
     }
     return;
   }
   const obj = node as Record<string, unknown>;
   if (key === '*') {
     for (const v of Object.values(obj)) {
+      if (out.length >= MAX_RECURSIVE_JSON_RESULTS) break;
       out.push(v);
-      collectRecursive(v, key, out);
+      collectRecursive(v, key, out, depth + 1);
     }
     return;
   }
@@ -156,7 +189,8 @@ function collectRecursive(node: unknown, key: string, out: unknown[]): void {
     out.push(obj[key]);
   }
   for (const v of Object.values(obj)) {
-    collectRecursive(v, key, out);
+    if (out.length >= MAX_RECURSIVE_JSON_RESULTS) break;
+    collectRecursive(v, key, out, depth + 1);
   }
 }
 
@@ -415,39 +449,39 @@ function selectSingleStep(roots: AnyNode[], stepRaw: string): Element[] {
 
   let matched: Element[] = [];
 
-  if (selectorPart.startsWith('class.')) {
-    const cls = selectorPart
-      .slice(6)
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((c) => `.${c}`)
-      .join('');
-    matched = selectAll(cls, searchable) as Element[];
-  } else if (selectorPart.startsWith('id.')) {
-    const idName = selectorPart.slice(3).trim();
-    matched = selectAll(`#${idName}`, searchable) as Element[];
-  } else if (selectorPart.startsWith('tag.')) {
-    const tagName = selectorPart.slice(4).trim();
-    matched = selectAll(tagName, searchable) as Element[];
-  } else if (selectorPart.startsWith('text.')) {
-    const needle = selectorPart.slice(5).trim();
-    const allTags = selectAll('*', searchable) as Element[];
-    matched = allTags.filter((el) => textContent(el).includes(needle));
-  } else if (selectorPart === 'children') {
-    for (const r of roots) {
-      if ('children' in r && Array.isArray(r.children)) {
-        for (const c of r.children) {
-          if (isElement(c)) matched.push(c);
+  try {
+    if (selectorPart.startsWith('class.')) {
+      const cls = selectorPart
+        .slice(6)
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((c) => `.${c}`)
+        .join('');
+      matched = cls ? (selectAll(cls, searchable) as Element[]) : [];
+    } else if (selectorPart.startsWith('id.')) {
+      const idName = selectorPart.slice(3).trim();
+      matched = idName ? (selectAll(`#${idName}`, searchable) as Element[]) : [];
+    } else if (selectorPart.startsWith('tag.')) {
+      const tagName = selectorPart.slice(4).trim();
+      matched = tagName ? (selectAll(tagName, searchable) as Element[]) : [];
+    } else if (selectorPart.startsWith('text.')) {
+      const needle = selectorPart.slice(5).trim();
+      const allTags = selectAll('*', searchable) as Element[];
+      matched = allTags.filter((el) => textContent(el).includes(needle));
+    } else if (selectorPart === 'children') {
+      for (const r of roots) {
+        if ('children' in r && Array.isArray(r.children)) {
+          for (const c of r.children) {
+            if (isElement(c)) matched.push(c);
+          }
         }
       }
-    }
-  } else {
-    try {
+    } else {
       matched = selectAll(selectorPart, searchable) as Element[];
-    } catch {
-      matched = [];
     }
+  } catch {
+    matched = [];
   }
 
   return indexSpec ? applyIndexFilter(matched, indexSpec) : matched;
@@ -625,8 +659,10 @@ function evaluateSingleListExpr(ctx: EvalContext, singleRule: string): EvalConte
  * Evaluates a list rule (e.g. `ruleSearch.bookList`, `ruleToc.chapterList`)
  * and returns child EvalContext items.
  */
-export function evaluateListRule(ctx: EvalContext, rule?: string): EvalContext[] {
-  if (!rule || !rule.trim()) return [];
+const MAX_RULE_EVAL_DEPTH = 12;
+
+export function evaluateListRule(ctx: EvalContext, rule?: string, depth = 0): EvalContext[] {
+  if (!rule || !rule.trim() || depth > MAX_RULE_EVAL_DEPTH) return [];
   const afterPut = processPutDirectives(ctx, rule);
   const { mainRule, trailingJs } = splitRuleWithTrailingJs(afterPut);
   if (!mainRule) return [];
@@ -634,7 +670,7 @@ export function evaluateListRule(ctx: EvalContext, rule?: string): EvalContext[]
   // Handle `||` fallback
   if (mainRule.includes('||')) {
     for (const branch of mainRule.split('||')) {
-      const items = evaluateListRule(ctx, branch);
+      const items = evaluateListRule(ctx, branch, depth + 1);
       if (items.length > 0) return items;
     }
     return [];
@@ -644,7 +680,7 @@ export function evaluateListRule(ctx: EvalContext, rule?: string): EvalContext[]
   if (mainRule.includes('&&')) {
     const combined: EvalContext[] = [];
     for (const branch of mainRule.split('&&')) {
-      combined.push(...evaluateListRule(ctx, branch));
+      combined.push(...evaluateListRule(ctx, branch, depth + 1));
     }
     return combined;
   }
@@ -678,8 +714,8 @@ export function evaluateListRule(ctx: EvalContext, rule?: string): EvalContext[]
  * Evaluates a string rule (e.g. `name`, `author`, `bookUrl`, `content`)
  * supporting `@put`/`@get`, pure-JS `@js:`/`<js>`, `||`, `&&`, `##regex##replacement`, CSS, and JSONPath.
  */
-export function evaluateStringRule(ctx: EvalContext, rule?: string): string {
-  if (!rule || !rule.trim()) return '';
+export function evaluateStringRule(ctx: EvalContext, rule?: string, depth = 0): string {
+  if (!rule || !rule.trim() || depth > MAX_RULE_EVAL_DEPTH) return '';
   const afterPut = processPutDirectives(ctx, rule);
   const { mainRule, trailingJs, leadingOnlyJs } = splitRuleWithTrailingJs(afterPut);
 
@@ -704,7 +740,7 @@ export function evaluateStringRule(ctx: EvalContext, rule?: string): string {
 
   if (resolvedRule.includes('||')) {
     for (const branch of resolvedRule.split('||')) {
-      const val = evaluateStringRule(ctx, branch);
+      const val = evaluateStringRule(ctx, branch, depth + 1);
       if (val.trim()) return val.trim();
     }
     return '';
@@ -713,7 +749,7 @@ export function evaluateStringRule(ctx: EvalContext, rule?: string): string {
   if (resolvedRule.includes('&&')) {
     const pieces: string[] = [];
     for (const branch of resolvedRule.split('&&')) {
-      const val = evaluateStringRule(ctx, branch);
+      const val = evaluateStringRule(ctx, branch, depth + 1);
       if (val.trim()) pieces.push(val.trim());
     }
     return pieces.join('\n');

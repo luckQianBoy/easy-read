@@ -8,8 +8,11 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { LaunchSplashOverlay } from '@/components/LaunchSplashOverlay';
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
+import { installDesktopFetchBridge } from '@/utils/desktopBridge';
 import { applyDefaultAppOrientation } from '@/utils/orientation';
 import { isViewControllerStatusBarSupported } from '../../modules/easy-now-playing';
+
+installDesktopFetchBridge();
 
 SplashScreen.preventAutoHideAsync();
 

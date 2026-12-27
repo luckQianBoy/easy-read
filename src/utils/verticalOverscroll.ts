@@ -5,12 +5,12 @@ export type OverscrollPullState =
   | 'pulling_prev'
   | 'ready_prev';
 
-export const BOTTOM_PULL_TRIGGER_PX = 52;
-export const TOP_PULL_TRIGGER_PX = 68;
+export const BOTTOM_PULL_TRIGGER_PX = 46;
+export const TOP_PULL_TRIGGER_PX = 52;
 export const EDGE_PULL_PREVIEW_PX = 14;
 export const AT_BOTTOM_FLICK_OVERSCROLL_PX = 32;
 export const AT_BOTTOM_FLICK_VELOCITY = 0.55;
-export const AT_BOTTOM_TOLERANCE_PX = 24;
+export const AT_BOTTOM_TOLERANCE_PX = 40;
 
 export interface ScrollMetricsSnapshot {
   offsetY: number;
@@ -32,7 +32,10 @@ export function computeVerticalOverscroll(m: ScrollMetricsSnapshot): {
   const maxOffset = Math.max(0, m.contentHeight - m.layoutHeight);
   const topOverscroll = m.offsetY < 0 ? -m.offsetY : 0;
   const bottomOverscroll = m.offsetY > maxOffset ? m.offsetY - maxOffset : 0;
-  const isAtBottom = m.layoutHeight > 0 && m.offsetY >= maxOffset - AT_BOTTOM_TOLERANCE_PX;
+  const isAtBottom =
+    m.layoutHeight > 0 &&
+    m.contentHeight > 0 &&
+    m.offsetY >= maxOffset - AT_BOTTOM_TOLERANCE_PX;
   const isAtTop = m.offsetY <= AT_BOTTOM_TOLERANCE_PX;
   return { maxOffset, topOverscroll, bottomOverscroll, isAtBottom, isAtTop };
 }

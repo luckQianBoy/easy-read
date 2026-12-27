@@ -1,4 +1,4 @@
-# ✨ 闪耀之书（EasyRead）
+# ✨ 闪耀之书
 
 > *「相信的心就是你的魔法」*
 
@@ -87,7 +87,7 @@ easy-read/
 │   ├── easy-page-curl/               # iOS 原生 UIPageViewController(.pageCurl) 仿真翻页模块
 │   └── easy-now-playing/             # iOS 原生 MPNowPlayingInfoCenter 整章拖动与切段模块
 ├── releases/
-│   └── EasyRead-1.0.0.ipa            # 预构建的无签名 iOS Release 真机安装包（可直接自签安装）
+│   └── 闪耀之书-1.0.0.ipa            # 预构建的无签名 iOS Release 真机安装包（可直接自签安装）
 ├── docs/
 │   └── IOS_SIDELOAD_WINDOWS.md       # Windows / macOS 自签安装与同 Wi-Fi 自动续签指南
 ├── src/
@@ -134,7 +134,7 @@ npm test
 
 ## 📱 iOS 真机安装与自签
 
-仓库 [`releases/EasyRead-1.0.0.ipa`](./releases/EasyRead-1.0.0.ipa) 提供已打包好的**无签名 Release 离线 `.ipa`**（内置完整 `main.jsbundle`，无需连接 Metro）：
+仓库 [`releases/闪耀之书-1.0.0.ipa`](./releases/闪耀之书-1.0.0.ipa) 提供已打包好的**无签名 Release 离线 `.ipa`**（内置完整 `main.jsbundle`，无需连接 Metro）：
 
 - **Windows / macOS 使用 Sideloadly 或 AltStore / SideStore 自签安装与 Wi-Fi 自动续签**：详见 [`docs/IOS_SIDELOAD_WINDOWS.md`](./docs/IOS_SIDELOAD_WINDOWS.md)。
 - **macOS 重新编译无签名 Release `.ipa`**：

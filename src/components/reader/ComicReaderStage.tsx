@@ -56,6 +56,7 @@ import {
   type ComicImageSlice,
   sliceUltraTallComicImageToCache,
 } from '@/utils/comicLongStripSlicer';
+import { registerDesktopImageHeaders } from '@/utils/desktopBridge';
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 3.8;
@@ -75,11 +76,15 @@ const wideSpreadUriCache = new Set<string>();
 
 function ComicVerticalList({
   initialScrollIndex,
+  scrollGesture,
   ...props
-}: ComponentPropsWithRef<typeof FlatList<string>>) {
+}: ComponentPropsWithRef<typeof FlatList<string>> & {
+  scrollGesture?: ReturnType<typeof Gesture.Simultaneous>;
+}) {
   // FlatList can act on a changed initialScrollIndex during a later content-size update.
   const [startIndex] = useState(initialScrollIndex);
-  return <FlatList {...props} initialScrollIndex={startIndex} />;
+  const listEl = <FlatList {...props} initialScrollIndex={startIndex} />;
+  return scrollGesture ? <GestureDetector gesture={scrollGesture}>{listEl}</GestureDetector> : listEl;
 }
 
 function ComicPagedList({
@@ -101,6 +106,7 @@ export interface ComicReaderStageProps {
   chapterKey: string;
   chapterTitle: string;
   initialPageIndex: number;
+  scrollInitialAnchor?: 'top' | 'bottom';
   refererUrl: string;
   sourceHeaders?: Record<string, string>;
   imageUrls: string[];
@@ -186,6 +192,9 @@ const ComicSingleImageSlot = memo(function ComicSingleImageSlot({
   const resolvedSource = useMemo(() => {
     if (needsDescramble) {
       return descrambledUri ? { uri: descrambledUri } : null;
+    }
+    if (!isLocalFile) {
+      registerDesktopImageHeaders(uri, headers);
     }
     return isLocalFile ? { uri } : { uri, headers };
   }, [needsDescramble, descrambledUri, isLocalFile, uri, headers]);
@@ -450,6 +459,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     chapterKey,
     chapterTitle,
     initialPageIndex,
+    scrollInitialAnchor = 'top',
     refererUrl,
     sourceHeaders,
     imageUrls,
@@ -545,10 +555,10 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     onScrollBeginDrag: onVerticalScrollBeginDrag,
     onScroll: onVerticalScroll,
     onScrollEndDrag: onVerticalScrollEndDrag,
-    onTouchStart: onVerticalTouchStart,
-    onTouchMove: onVerticalTouchMove,
-    onTouchEnd: onVerticalTouchEnd,
-    onTouchCancel: onVerticalTouchCancel,
+    beginEdgeTracking: beginVerticalEdgeTracking,
+    updateEdgeTracking: updateVerticalEdgeTracking,
+    endEdgeTracking: endVerticalEdgeTracking,
+    syncScrollOffset: syncVerticalScrollOffset,
     shouldIgnoreTap: shouldIgnoreVerticalTap,
   } = useVerticalChapterOverscroll({
     enabled: !isPaged && !isZoomed,
@@ -720,6 +730,11 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     });
   }, [isPaged, imageUrls, measuredRatios, panelWidth, panelGap]);
 
+  const verticalItemLayoutsRef = useRef(verticalItemLayouts);
+  useEffect(() => {
+    verticalItemLayoutsRef.current = verticalItemLayouts;
+  }, [verticalItemLayouts]);
+
   // Reset zoom and guard initial viewability callback when chapter/mode/orientation changes
   useEffect(() => {
     scale.set(1);
@@ -735,9 +750,25 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     const targetIdx = Math.min(Math.max(0, restoreTargetRef.current), imageUrls.length - 1);
     lastReportedIdxRef.current = targetIdx;
 
+    if (!isPaged && verticalItemLayoutsRef.current?.[targetIdx]) {
+      syncVerticalScrollOffset(verticalItemLayoutsRef.current[targetIdx].offset);
+    }
+
+    const bottomTimers: ReturnType<typeof setTimeout>[] = [];
+    if (!isPaged && scrollInitialAnchor === 'bottom') {
+      const jumpEnd = () => {
+        verticalListRef.current?.scrollToEnd({ animated: false });
+      };
+      requestAnimationFrame(jumpEnd);
+      bottomTimers.push(setTimeout(jumpEnd, 80));
+      bottomTimers.push(setTimeout(jumpEnd, 220));
+    }
+
     if (targetIdx <= 0) {
       isRestoringRef.current = false;
-      return;
+      return () => {
+        bottomTimers.forEach(clearTimeout);
+      };
     }
 
     // Ignore transient viewability events while FlatList restores the saved page.
@@ -748,16 +779,20 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
 
     return () => {
       clearTimeout(unlockTimer);
+      bottomTimers.forEach(clearTimeout);
     };
   }, [
     chapterKey,
     readMode,
+    isPaged,
+    scrollInitialAnchor,
     width,
     height,
     coverStandalone,
     webtoonWidthPct,
     webtoonGap,
     imageUrls.length,
+    syncVerticalScrollOffset,
     scale,
     translateX,
     translateY,
@@ -990,6 +1025,48 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     setZoomDisplay,
   ]);
 
+  // Pair Gesture.Native() with passive non-activating Gesture.Manual() directly on FlatList's
+  // internal ScrollView (via renderScrollComponent), so Android's ReactScrollView delivers touches
+  // inside RNGH's `passingTouch` pass and NEVER cancels our edge pull observer mid-drag.
+  const verticalScrollGesture = useMemo(() => {
+    const nativeScroll = Gesture.Native()
+      .enabled(!isPaged && !isZoomed)
+      .shouldCancelWhenOutside(false);
+    const edgeObserver = Gesture.Manual()
+      .enabled(!isPaged && !isZoomed)
+      .runOnJS(true)
+      .onTouchesDown((e) => {
+        if (e.numberOfTouches > 1) {
+          endVerticalEdgeTracking(undefined, undefined, true);
+          return;
+        }
+        const t = e.changedTouches[0] ?? e.allTouches[0];
+        if (t) beginVerticalEdgeTracking(t.absoluteX, t.absoluteY);
+      })
+      .onTouchesMove((e) => {
+        if (e.numberOfTouches > 1) {
+          endVerticalEdgeTracking(undefined, undefined, true);
+          return;
+        }
+        const t = e.changedTouches[0] ?? e.allTouches[0];
+        if (t) updateVerticalEdgeTracking(t.absoluteX, t.absoluteY);
+      })
+      .onTouchesUp((e) => {
+        const t = e.changedTouches[0] ?? e.allTouches[0];
+        endVerticalEdgeTracking(t?.absoluteX, t?.absoluteY, false);
+      })
+      .onTouchesCancelled(() => {
+        endVerticalEdgeTracking(undefined, undefined, true);
+      });
+    return Gesture.Simultaneous(nativeScroll, edgeObserver);
+  }, [
+    isPaged,
+    isZoomed,
+    beginVerticalEdgeTracking,
+    updateVerticalEdgeTracking,
+    endVerticalEdgeTracking,
+  ]);
+
   const zoomAnimatedStyle = useAnimatedStyle(() => ({
     transform: [
       { translateX: translateX.get() },
@@ -1062,11 +1139,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
   return (
     <View
       style={[styles.container, { backgroundColor: stageBg }]}
-      onLayout={!isPaged ? onVerticalViewportLayout : undefined}
-      onTouchStart={!isPaged ? onVerticalTouchStart : undefined}
-      onTouchMove={!isPaged ? onVerticalTouchMove : undefined}
-      onTouchEnd={!isPaged ? onVerticalTouchEnd : undefined}
-      onTouchCancel={!isPaged ? onVerticalTouchCancel : undefined}>
+      onLayout={!isPaged ? onVerticalViewportLayout : undefined}>
       {comicTopHint && (
         <View
           pointerEvents="none"
@@ -1147,15 +1220,18 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
             <ComicVerticalList
               key={sessionKey}
               ref={verticalListRef}
+              scrollGesture={verticalScrollGesture}
               data={imageUrls}
               horizontal={false}
               scrollEnabled={!isZoomed}
               bounces
               alwaysBounceVertical
+              overScrollMode={Platform.OS === 'android' ? 'never' : 'auto'}
               scrollEventThrottle={16}
               onScrollBeginDrag={onVerticalScrollBeginDrag}
               onScroll={onVerticalScroll}
               onScrollEndDrag={onVerticalScrollEndDrag}
+              onMomentumScrollEnd={onVerticalScroll}
               onContentSizeChange={(_w, h) => onVerticalContentHeightChange(h)}
               keyExtractor={(uri, idx) => `${idx}:${uri}`}
               style={styles.list}

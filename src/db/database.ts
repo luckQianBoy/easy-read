@@ -20,6 +20,7 @@ import {
   shiftDateKey,
   toLocalDateKey,
 } from '@/utils/readingStats';
+import { getDesktopApi } from '@/utils/desktopBridge';
 import type {
   Book,
   BookOrigin,
@@ -75,14 +76,75 @@ interface WebReadingStatEntry {
   ttsSeconds: number;
 }
 
-// --- Web fallback memory store (allows instant browser preview on Windows) ---
+// --- Web / Electron Desktop store (persists to EasyRead-Data/library.json in portable .exe) ---
+let desktopDbHydrating = false;
+let desktopPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function serializeDesktopDb(): string {
+  return JSON.stringify({
+    version: 1,
+    books: Array.from(webState.books.entries()),
+    chapters: Array.from(webState.chapters.entries()),
+    sources: Array.from(webState.sources.entries()),
+    subscriptions: Array.from(webState.subscriptions.entries()),
+    rules: Array.from(webState.rules.entries()),
+    readingStats: Array.from(webState.readingStats.entries()),
+    settings: webState.settings,
+    discoverPrefs: webDiscoverPrefs,
+    discoverHealth: webDiscoverHealth,
+  });
+}
+
+function flushDesktopDbNow(): void {
+  if (Platform.OS !== 'web' || desktopDbHydrating) return;
+  const desktop = getDesktopApi();
+  if (!desktop) return;
+  if (desktopPersistTimer) {
+    clearTimeout(desktopPersistTimer);
+    desktopPersistTimer = null;
+  }
+  void desktop.dbSave(serializeDesktopDb()).catch(() => undefined);
+}
+
+function schedulePersistDesktopDb(): void {
+  if (Platform.OS !== 'web' || desktopDbHydrating) return;
+  if (!getDesktopApi()) return;
+  if (desktopPersistTimer) clearTimeout(desktopPersistTimer);
+  desktopPersistTimer = setTimeout(() => {
+    desktopPersistTimer = null;
+    flushDesktopDbNow();
+  }, 220);
+}
+
+function createPersistingMap<K, V>(): Map<K, V> {
+  const map = new Map<K, V>();
+  const origSet = map.set.bind(map);
+  const origDelete = map.delete.bind(map);
+  const origClear = map.clear.bind(map);
+  map.set = (key: K, value: V) => {
+    const res = origSet(key, value);
+    schedulePersistDesktopDb();
+    return res;
+  };
+  map.delete = (key: K) => {
+    const res = origDelete(key);
+    if (res) schedulePersistDesktopDb();
+    return res;
+  };
+  map.clear = () => {
+    origClear();
+    schedulePersistDesktopDb();
+  };
+  return map;
+}
+
 const webState = {
-  books: new Map<string, Book>(),
-  chapters: new Map<string, Chapter[]>(),
-  sources: new Map<string, BookSourceRecord>(),
-  subscriptions: new Map<string, SourceSubscription>(),
-  rules: new Map<string, ReplaceRule>(),
-  readingStats: new Map<string, WebReadingStatEntry>(),
+  books: createPersistingMap<string, Book>(),
+  chapters: createPersistingMap<string, Chapter[]>(),
+  sources: createPersistingMap<string, BookSourceRecord>(),
+  subscriptions: createPersistingMap<string, SourceSubscription>(),
+  rules: createPersistingMap<string, ReplaceRule>(),
+  readingStats: createPersistingMap<string, WebReadingStatEntry>(),
   settings: { ...DEFAULT_READER_SETTINGS },
 };
 
@@ -270,6 +332,51 @@ export function initDatabase(): Promise<void> {
 
 async function initializeDatabase(): Promise<void> {
   if (Platform.OS === 'web') {
+    const desktop = getDesktopApi();
+    if (desktop && webState.books.size === 0) {
+      try {
+        const raw = await desktop.dbLoad();
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            books?: [string, Book][];
+            chapters?: [string, Chapter[]][];
+            sources?: [string, BookSourceRecord][];
+            subscriptions?: [string, SourceSubscription][];
+            rules?: [string, ReplaceRule][];
+            readingStats?: [string, WebReadingStatEntry][];
+            settings?: Partial<ReaderSettings>;
+            discoverPrefs?: Partial<DiscoverPreferences>;
+            discoverHealth?: Record<string, PersistedDiscoverHealthEntry>;
+          };
+          desktopDbHydrating = true;
+          try {
+            for (const [k, v] of parsed.books ?? []) webState.books.set(k, v);
+            for (const [k, v] of parsed.chapters ?? []) webState.chapters.set(k, v);
+            for (const [k, v] of parsed.sources ?? []) webState.sources.set(k, v);
+            for (const [k, v] of parsed.subscriptions ?? []) webState.subscriptions.set(k, v);
+            for (const [k, v] of parsed.rules ?? []) webState.rules.set(k, v);
+            for (const [k, v] of parsed.readingStats ?? []) webState.readingStats.set(k, v);
+            if (parsed.settings) {
+              webState.settings = { ...DEFAULT_READER_SETTINGS, ...parsed.settings };
+            }
+            if (parsed.discoverPrefs) {
+              webDiscoverPrefs = { ...DEFAULT_DISCOVER_PREFS, ...parsed.discoverPrefs };
+            }
+            if (parsed.discoverHealth && typeof parsed.discoverHealth === 'object') {
+              webDiscoverHealth = { ...parsed.discoverHealth };
+            }
+          } finally {
+            desktopDbHydrating = false;
+          }
+        }
+      } catch {
+        desktopDbHydrating = false;
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('beforeunload', flushDesktopDbNow);
+      }
+    }
+
     if (webState.books.size === 0) {
       for (const bundle of SEED_BOOKS) {
         await insertBookWithChapters(bundle.book, bundle.chapters);
@@ -280,6 +387,7 @@ async function initializeDatabase(): Promise<void> {
       for (const src of SEED_SOURCES) {
         webState.sources.set(src.id, { ...src });
       }
+      flushDesktopDbNow();
     }
     return;
   }
@@ -1136,7 +1244,7 @@ export async function switchBookSourceAndToc(
     await db.runAsync('DELETE FROM chapters WHERE book_id = ?;', [bookId]);
     for (const ch of preparedChapters) {
       await db.runAsync(
-        `INSERT INTO chapters (
+        `INSERT OR REPLACE INTO chapters (
           id, book_id, chapter_index, title, url, local_path, word_count, is_cached
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);`,
         [ch.id, ch.bookId, ch.chapterIndex, ch.title, ch.url, null, 0, 0]
@@ -1440,6 +1548,15 @@ export async function toggleReplaceRuleEnabled(id: string, enabled: boolean): Pr
   await db.runAsync('UPDATE replace_rules SET enabled = ? WHERE id = ?;', [enabled ? 1 : 0, id]);
 }
 
+export async function deleteReplaceRule(id: string): Promise<void> {
+  if (Platform.OS === 'web') {
+    webState.rules.delete(id);
+    return;
+  }
+  const db = await getDb();
+  await db.runAsync('DELETE FROM replace_rules WHERE id = ?;', [id]);
+}
+
 // --- Persisted Reader Settings ---
 export async function loadReaderSettings(): Promise<ReaderSettings> {
   if (Platform.OS === 'web') {
@@ -1461,6 +1578,7 @@ export async function loadReaderSettings(): Promise<ReaderSettings> {
 export async function saveReaderSettings(settings: ReaderSettings): Promise<void> {
   if (Platform.OS === 'web') {
     webState.settings = { ...settings };
+    schedulePersistDesktopDb();
     return;
   }
   const db = await getDb();
@@ -1509,6 +1627,7 @@ export async function loadDiscoverPreferences(): Promise<DiscoverPreferences> {
 export async function saveDiscoverPreferences(prefs: DiscoverPreferences): Promise<void> {
   if (Platform.OS === 'web') {
     webDiscoverPrefs = { ...prefs };
+    schedulePersistDesktopDb();
     return;
   }
   const db = await getDb();
@@ -1552,6 +1671,7 @@ export async function saveDiscoverSourceHealthMap(
 ): Promise<void> {
   if (Platform.OS === 'web') {
     webDiscoverHealth = { ...map };
+    schedulePersistDesktopDb();
     return;
   }
   const db = await getDb();

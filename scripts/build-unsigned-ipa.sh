@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 VERSION="$(node -e "console.log(require('./app.json').expo.version || '1.0.0')")"
 BUNDLE_ID="$(node -e "console.log(require('./app.json').expo.ios?.bundleIdentifier || 'com.thousander.easyread')")"
 OUT_DIR="$ROOT_DIR/releases"
-OUT_IPA="$OUT_DIR/EasyRead-${VERSION}.ipa"
+OUT_IPA="$OUT_DIR/闪耀之书-${VERSION}.ipa"
 STAGE_DIR="/tmp/easyread-ipa-stage"
 
 echo "==> 1/4 Expo prebuild (iOS)"

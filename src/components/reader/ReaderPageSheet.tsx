@@ -114,6 +114,7 @@ interface ReaderPageSheetProps {
   height?: number;
   ttsHighlight?: TtsSegment | null;
   onSpeakParagraph?: (paraIndex: number) => void;
+  onBlockLayout?: (blockIndex: number, y: number, height: number) => void;
 }
 
 export function ReaderPageSheet({
@@ -127,6 +128,7 @@ export function ReaderPageSheet({
   height,
   ttsHighlight,
   onSpeakParagraph,
+  onBlockLayout,
 }: ReaderPageSheetProps) {
   const linePx = Math.round(fontSize * lineHeight);
   return (
@@ -177,6 +179,13 @@ export function ReaderPageSheet({
             highlight={end > start ? { start, end } : null}
             paraIndex={getParagraphStartIndex(block)}
             onSpeakParagraph={onSpeakParagraph}
+            onLayout={
+              onBlockLayout
+                ? (e) => {
+                    onBlockLayout(index, e.nativeEvent.layout.y, e.nativeEvent.layout.height);
+                  }
+                : undefined
+            }
           />
         );
       })}

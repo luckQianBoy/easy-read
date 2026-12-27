@@ -10,6 +10,7 @@ import {
 import { DEFAULT_USER_AGENT } from '@/engine/jsRunner';
 import { parseRawLegadoSource } from '@/engine/sourceRunner';
 import type { Book, BookSourceRecord } from '@/types/models';
+import { registerDesktopImageHeaders } from '@/utils/desktopBridge';
 
 function safeHttpOrigin(url?: string | null): string {
   if (!url || !/^https?:\/\//i.test(url)) return '';
@@ -72,6 +73,9 @@ export function MultiCandidateCover({
 
   const activeIdx = failState.sig === signature ? failState.index : 0;
   const current = activeIdx < candidates.length ? candidates[activeIdx] : null;
+  if (current) {
+    registerDesktopImageHeaders(current.uri, current.headers);
+  }
 
   return (
     <View style={[style, styles.multiCoverWrap, { backgroundColor: coverColor }]}>
@@ -124,6 +128,10 @@ export function BookCover({
         : undefined,
     [hasRealCover, book.coverUrl, book.bookUrl, sourceRecord]
   );
+
+  if (hasRealCover && book.coverUrl && headers) {
+    registerDesktopImageHeaders(book.coverUrl, headers);
+  }
 
   const isComic = book.bookType === 'comic';
   const badgeLabel = isComic ? '漫画' : book.origin === 'local' ? '本地' : '小说';

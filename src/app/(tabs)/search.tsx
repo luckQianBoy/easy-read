@@ -7,6 +7,7 @@ import {
   FlatList,
   Keyboard,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -281,7 +282,7 @@ export default function SearchScreen() {
 
     try {
       const results = await searchAllSources(targetSources, trimmed, {
-        concurrency: 14,
+        concurrency: Platform.OS === 'android' ? 6 : 14,
         timeoutMs: 4500,
         signal: controller.signal,
         onProgress: (done, total, aggregated) => {

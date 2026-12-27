@@ -1,5 +1,7 @@
-import { type ComponentRef, useEffect, useMemo, useRef } from 'react';
+import * as Haptics from 'expo-haptics';
+import { type ComponentRef, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -63,7 +65,13 @@ export interface PageTurnStageProps {
   onToggleHud: () => void;
   onVisibleParagraphChange?: (paraIndex: number) => void;
   onSpeakParagraph?: (paraIndex: number) => void;
+  onLongPressParagraph?: (paraText: string) => void;
 }
+
+const pageBlockRectsMap = new WeakMap<
+  ReaderPage,
+  Record<number, { y: number; height: number }>
+>();
 
 function getPaperBackColor(theme: ReaderThemeConfig): string {
   switch (theme.id) {
@@ -110,25 +118,28 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     onToggleHud,
     onVisibleParagraphChange,
     onSpeakParagraph,
+    onLongPressParagraph,
   } = props;
 
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const viewportHeightRef = useRef(height);
   const paraYRef = useRef<Record<number, number>>({});
   const lastReportedParaRef = useRef(-1);
   const pendingScrollToBottomRef = useRef(false);
+  const bottomSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
 
   const {
     pullState,
+    syncScrollOffset,
+    beginEdgeTracking,
+    updateEdgeTracking,
+    endEdgeTracking,
     onViewportLayout,
     onContentHeightChange,
     onScrollBeginDrag,
     onScroll,
     onScrollEndDrag,
-    onTouchStart,
-    onTouchMove,
-    onTouchEnd,
-    onTouchCancel,
     shouldIgnoreTap,
   } = useVerticalChapterOverscroll({
     enabled: true,
@@ -139,29 +150,92 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     onNextChapter,
   });
 
+  // Passive Gesture.Manual() never activates (so it NEVER blocks or intercepts ScrollView
+  // scrolling on Android), yet receives raw touch coordinates even when Android's ScrollView
+  // is actively scrolling or clamped at top/bottom edges.
+  // Pair Gesture.Native() with passive non-activating Gesture.Manual() directly on ScrollView:
+  // 1) Gesture.Native() delivers touches to Android ReactScrollView inside RNGH's `passingTouch`
+  //    pass, so ScrollView's `requestDisallowInterceptTouchEvent(true)` NEVER cancels our
+  //    Gesture.Manual() observer mid-drag (which previously made pull hints flash and vanish).
+  // 2) Gesture.Manual() never calls manager.activate(), so native scrolling is never blocked.
+  const verticalScrollGesture = useMemo(() => {
+    const nativeScroll = Gesture.Native().shouldCancelWhenOutside(false);
+    const edgeObserver = Gesture.Manual()
+      .runOnJS(true)
+      .onTouchesDown((e) => {
+        if (e.numberOfTouches > 1) {
+          endEdgeTracking(undefined, undefined, true);
+          return;
+        }
+        const t = e.changedTouches[0] ?? e.allTouches[0];
+        if (t) beginEdgeTracking(t.absoluteX, t.absoluteY);
+      })
+      .onTouchesMove((e) => {
+        if (e.numberOfTouches > 1) {
+          endEdgeTracking(undefined, undefined, true);
+          return;
+        }
+        const t = e.changedTouches[0] ?? e.allTouches[0];
+        if (t) updateEdgeTracking(t.absoluteX, t.absoluteY);
+      })
+      .onTouchesUp((e) => {
+        const t = e.changedTouches[0] ?? e.allTouches[0];
+        endEdgeTracking(t?.absoluteX, t?.absoluteY, false);
+      })
+      .onTouchesCancelled(() => {
+        endEdgeTracking(undefined, undefined, true);
+      });
+    return Gesture.Simultaneous(nativeScroll, edgeObserver);
+  }, [beginEdgeTracking, updateEdgeTracking, endEdgeTracking]);
+
   const paragraphs = useMemo(() => splitParagraphs(fullText), [fullText]);
   const linePx = Math.round(fontSize * lineHeight);
 
   useEffect(() => {
+    viewportHeightRef.current = height;
+  }, [height]);
+
+  useEffect(() => {
     paraYRef.current = {};
+    if (bottomSettleTimerRef.current) {
+      clearTimeout(bottomSettleTimerRef.current);
+      bottomSettleTimerRef.current = null;
+    }
+    const extraTimers: ReturnType<typeof setTimeout>[] = [];
     if (scrollInitialAnchor === 'bottom') {
       pendingScrollToBottomRef.current = true;
       const lastIdx = Math.max(0, paragraphs.length - 1);
       lastReportedParaRef.current = lastIdx;
       onVisibleParagraphChange?.(lastIdx);
-      // Immediate attempt when content is already laid out; onContentSizeChange handles async layout
-      requestAnimationFrame(() => {
+      const jumpBottom = () => {
         if (pendingScrollToBottomRef.current) {
           scrollRef.current?.scrollToEnd({ animated: false });
         }
-      });
+      };
+      // Multi-pass bottom anchor covers both cached chapters (same contentHeight) and fresh Android Fabric layouts.
+      requestAnimationFrame(jumpBottom);
+      extraTimers.push(setTimeout(jumpBottom, 60));
+      extraTimers.push(setTimeout(jumpBottom, 180));
+      extraTimers.push(setTimeout(jumpBottom, 340));
+      bottomSettleTimerRef.current = setTimeout(() => {
+        pendingScrollToBottomRef.current = false;
+        bottomSettleTimerRef.current = null;
+      }, 480);
     } else {
       pendingScrollToBottomRef.current = false;
       lastReportedParaRef.current = 0;
       onVisibleParagraphChange?.(0);
+      syncScrollOffset(0);
       scrollRef.current?.scrollTo({ y: 0, animated: false });
     }
-  }, [chapterResetKey, scrollInitialAnchor, paragraphs.length, onVisibleParagraphChange]);
+    return () => {
+      extraTimers.forEach(clearTimeout);
+      if (bottomSettleTimerRef.current) {
+        clearTimeout(bottomSettleTimerRef.current);
+        bottomSettleTimerRef.current = null;
+      }
+    };
+  }, [chapterResetKey, scrollInitialAnchor, paragraphs.length, onVisibleParagraphChange, syncScrollOffset]);
 
   const activeMatch = (() => {
     if (!ttsHighlight || ttsHighlight.isTitle) return null;
@@ -225,11 +299,12 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   return (
     <View
       style={[styles.scrollContainer, { backgroundColor: theme.background }]}
-      onLayout={onViewportLayout}
-      onTouchStart={onTouchStart}
-      onTouchMove={onTouchMove}
-      onTouchEnd={onTouchEnd}
-      onTouchCancel={onTouchCancel}>
+      onLayout={(e) => {
+        if (e.nativeEvent.layout.height > 0) {
+          viewportHeightRef.current = e.nativeEvent.layout.height;
+        }
+        onViewportLayout(e);
+      }}>
       {topPullHint && (
         <View
           pointerEvents="none"
@@ -272,32 +347,54 @@ function VerticalScrollStage(props: PageTurnStageProps) {
           </Text>
         </View>
       )}
-      <ScrollView
-        ref={scrollRef}
-        style={[styles.scrollContainer, { backgroundColor: theme.background }]}
-        contentContainerStyle={{
-          flexGrow: 1,
-          paddingTop: 10,
-          paddingBottom: 24,
-        }}
-        bounces
-        alwaysBounceVertical
-        scrollEventThrottle={16}
-        onContentSizeChange={(_w, contentH) => {
-          onContentHeightChange(contentH);
-          if (pendingScrollToBottomRef.current && contentH > 0) {
+      <GestureDetector gesture={verticalScrollGesture}>
+        <ScrollView
+          ref={scrollRef}
+          style={[styles.scrollContainer, { backgroundColor: theme.background }]}
+          contentContainerStyle={{
+            flexGrow: 1,
+            paddingTop: 10,
+            paddingBottom: 24,
+          }}
+          bounces
+          alwaysBounceVertical
+          overScrollMode={Platform.OS === 'android' ? 'never' : 'auto'}
+          scrollEventThrottle={16}
+          onContentSizeChange={(_w, contentH) => {
+            onContentHeightChange(contentH);
+            if (pendingScrollToBottomRef.current && contentH > 0) {
+              const targetY = Math.max(0, contentH - (viewportHeightRef.current || height));
+              syncScrollOffset(targetY);
+              scrollRef.current?.scrollTo({
+                y: targetY,
+                animated: false,
+              });
+              requestAnimationFrame(() => {
+                if (pendingScrollToBottomRef.current) {
+                  scrollRef.current?.scrollTo({
+                    y: targetY,
+                    animated: false,
+                  });
+                }
+              });
+              if (bottomSettleTimerRef.current) {
+                clearTimeout(bottomSettleTimerRef.current);
+              }
+              bottomSettleTimerRef.current = setTimeout(() => {
+                pendingScrollToBottomRef.current = false;
+                bottomSettleTimerRef.current = null;
+              }, 420);
+            }
+          }}
+          onScrollBeginDrag={(e) => {
             pendingScrollToBottomRef.current = false;
-            scrollRef.current?.scrollTo({
-              y: Math.max(0, contentH - height),
-              animated: false,
-            });
-          }
-        }}
-        onScrollBeginDrag={(e) => {
-          pendingScrollToBottomRef.current = false;
-          onScrollBeginDrag(e);
-          if (hudOpen) onCloseHud();
-        }}
+            if (bottomSettleTimerRef.current) {
+              clearTimeout(bottomSettleTimerRef.current);
+              bottomSettleTimerRef.current = null;
+            }
+            onScrollBeginDrag(e);
+            if (hudOpen) onCloseHud();
+          }}
         onScroll={(e) => {
           onScroll(e);
           if (!onVisibleParagraphChange || paragraphs.length === 0) return;
@@ -348,7 +445,8 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         </Text>
         {paragraphs.map((para, idx) => {
           const hit = activeMatch && activeMatch.paraIdx === idx ? activeMatch : null;
-          return (
+          const isPlaceholder = para === '（本章暂无内容）';
+          const node = (
             <ReaderParagraph
               key={idx}
               text={PARAGRAPH_INDENT + para}
@@ -366,12 +464,30 @@ function VerticalScrollStage(props: PageTurnStageProps) {
                     }
                   : null
               }
-              paraIndex={para === '（本章暂无内容）' ? -1 : idx}
+              paraIndex={isPlaceholder ? -1 : idx}
               onSpeakParagraph={onSpeakParagraph}
               onLayout={(e) => {
                 paraYRef.current[idx] = e.nativeEvent.layout.y;
               }}
             />
+          );
+          if (!onLongPressParagraph || isPlaceholder) return node;
+          return (
+            <Pressable
+              key={idx}
+              delayLongPress={480}
+              onPress={() => {
+                if (shouldIgnoreTap()) return;
+                onToggleHud();
+              }}
+              onLongPress={() => {
+                if (Platform.OS !== 'web') {
+                  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+                }
+                onLongPressParagraph(para);
+              }}>
+              {node}
+            </Pressable>
           );
         })}
       </Pressable>
@@ -427,6 +543,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         )}
       </View>
       </ScrollView>
+      </GestureDetector>
     </View>
   );
 }
@@ -450,7 +567,58 @@ function HorizontalPageStage(props: PageTurnStageProps) {
     onPrevPage,
     onToggleHud,
     onSpeakParagraph,
+    onLongPressParagraph,
   } = props;
+
+  const allParagraphs = useMemo(() => splitParagraphs(props.fullText), [props.fullText]);
+
+  const handleBlockLayout = useCallback(
+    (blockIndex: number, y: number, blockHeight: number) => {
+      let rects = pageBlockRectsMap.get(currentPage);
+      if (!rects) {
+        rects = {};
+        pageBlockRectsMap.set(currentPage, rects);
+      }
+      rects[blockIndex] = { y, height: blockHeight };
+    },
+    [currentPage]
+  );
+
+  const handleLongPressAtY = useCallback(
+    (tapY: number) => {
+      if (!onLongPressParagraph || hudOpen || currentPage.blocks.length === 0) return;
+      const rects = pageBlockRectsMap.get(currentPage) ?? {};
+      let pickedIdx = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = 0; i < currentPage.blocks.length; i++) {
+        const rect = rects[i];
+        if (!rect) continue;
+        if (tapY >= rect.y - 6 && tapY <= rect.y + rect.height + 6) {
+          pickedIdx = i;
+          break;
+        }
+        const center = rect.y + rect.height / 2;
+        const dist = Math.abs(tapY - center);
+        if (dist < bestDist) {
+          bestDist = dist;
+          pickedIdx = i;
+        }
+      }
+      if (pickedIdx < 0) pickedIdx = 0;
+      const block = currentPage.blocks[pickedIdx];
+      if (!block) return;
+      const sourceText =
+        block.paraIndex >= 0 && allParagraphs[block.paraIndex]
+          ? allParagraphs[block.paraIndex]
+          : block.text.replace(/^[\s\u3000]+/, '');
+      if (!sourceText || sourceText === '（本章暂无内容）') return;
+      if (Platform.OS !== 'web') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+      }
+      onLongPressParagraph(sourceText);
+    },
+    [onLongPressParagraph, hudOpen, currentPage, allParagraphs]
+  );
 
   const dragX = useSharedValue(0);
   const isAnimating = useSharedValue(false);
@@ -569,6 +737,15 @@ function HorizontalPageStage(props: PageTurnStageProps) {
       }
     });
 
+  const longPressGesture = Gesture.LongPress()
+    .requireExternalGestureToFail(panGesture)
+    .minDuration(480)
+    .maxDistance(18)
+    .onStart((e) => {
+      if (isAnimating.get()) return;
+      runOnJS(handleLongPressAtY)(e.y);
+    });
+
   const tapGesture = Gesture.Tap()
     .requireExternalGestureToFail(panGesture)
     .maxDistance(24)
@@ -578,6 +755,10 @@ function HorizontalPageStage(props: PageTurnStageProps) {
         runOnJS(handleTapAtX)(e.x);
       }
     });
+
+  const backdropGesture = onLongPressParagraph
+    ? Gesture.Exclusive(longPressGesture, tapGesture)
+    : tapGesture;
 
   // --- Animated Styles (100% pure GPU transforms, zero Z-plane clipping) ---
 
@@ -689,8 +870,8 @@ function HorizontalPageStage(props: PageTurnStageProps) {
   return (
     <GestureDetector gesture={panGesture}>
       <View style={[styles.stage, { backgroundColor: theme.background }]}>
-        {/* Only touches outside the paragraph buttons reach the page tap handler. */}
-        <GestureDetector gesture={tapGesture}>
+        {/* Only touches outside the paragraph buttons reach the page tap/long-press handler. */}
+        <GestureDetector gesture={backdropGesture}>
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.tapBackdrop]} />
         </GestureDetector>
 
@@ -727,6 +908,7 @@ function HorizontalPageStage(props: PageTurnStageProps) {
               fontFamily={props.fontFamily}
               width={width}
               ttsHighlight={ttsHighlight}
+              onBlockLayout={onLongPressParagraph ? handleBlockLayout : undefined}
               onSpeakParagraph={
                 onSpeakParagraph
                   ? (index) => {

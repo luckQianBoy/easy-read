@@ -8,6 +8,7 @@ import {
   clearReadingHistory,
   deleteBook,
   deleteBookSource,
+  deleteReplaceRule,
   deleteSourceSubscription,
   initDatabase,
   insertBookWithChapters,
@@ -116,6 +117,7 @@ interface LibraryStore {
   ) => Promise<{ updatedCount: number; failedCount: number }>;
   toggleRule: (id: string) => Promise<void>;
   addRule: (rule: ReplaceRule) => Promise<void>;
+  removeRule: (id: string) => Promise<void>;
 }
 
 export const useLibraryStore = create<LibraryStore>((set, get) => ({
@@ -570,5 +572,12 @@ export const useLibraryStore = create<LibraryStore>((set, get) => ({
     await upsertReplaceRule(rule);
     const rules = await listReplaceRules();
     set({ rules });
+  },
+
+  removeRule: async (id) => {
+    await deleteReplaceRule(id);
+    set((s) => ({
+      rules: s.rules.filter((item) => item.id !== id),
+    }));
   },
 }));

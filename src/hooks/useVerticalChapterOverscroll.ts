@@ -31,7 +31,8 @@ function triggerLightHaptic() {
  * for vertical `ScrollView` / `FlatList` readers (novels & comics).
  *
  * Works seamlessly on BOTH iOS (rubber-band contentOffset bounce) and Android
- * (clamped ScrollView edges + short non-scrollable chapters via touch-delta tracking).
+ * (clamped ScrollView edges + short non-scrollable chapters via simultaneous gesture
+ * coordinate tracking that Android's native ScrollView cannot cancel).
  */
 export function useVerticalChapterOverscroll(options: {
   enabled: boolean;
@@ -63,7 +64,7 @@ export function useVerticalChapterOverscroll(options: {
     layoutHeight: 0,
   });
 
-  // Touch-delta tracking state (non-intrusive; never steals ScrollView touches)
+  // Coordinate-based edge tracking state (compatible with both RNGH Gesture.Pan and RN touch events)
   const touchActiveRef = useRef(false);
   const touchStartXRef = useRef(0);
   const touchStartYRef = useRef(0);
@@ -109,6 +110,12 @@ export function useVerticalChapterOverscroll(options: {
     pullStateRef.current = 'idle';
     metricsRef.current.offsetY = 0;
   }, [resetKey]);
+
+  const syncScrollOffset = useCallback((offsetY: number) => {
+    if (Number.isFinite(offsetY)) {
+      metricsRef.current.offsetY = Math.max(0, offsetY);
+    }
+  }, []);
 
   const onViewportLayout = useCallback((e: LayoutChangeEvent) => {
     const h = e.nativeEvent.layout.height;
@@ -188,9 +195,11 @@ export function useVerticalChapterOverscroll(options: {
       draggingRef.current = false;
       dragStartedAtBottomRef.current = false;
       dragStartedAtTopRef.current = false;
-      updatePullState('idle');
 
-      if (!enabled || !wasDragging) return;
+      if (!enabled || !wasDragging) {
+        if (!touchActiveRef.current) updatePullState('idle');
+        return;
+      }
 
       const { contentOffset, contentSize, layoutMeasurement, velocity } = e.nativeEvent;
       metricsRef.current = {
@@ -212,6 +221,7 @@ export function useVerticalChapterOverscroll(options: {
         hasPrevChapter,
       });
 
+      updatePullState('idle');
       if (action) {
         triggerChapterJump(action);
       }
@@ -219,21 +229,15 @@ export function useVerticalChapterOverscroll(options: {
     [enabled, hasNextChapter, hasPrevChapter, triggerChapterJump, updatePullState]
   );
 
-  const onTouchStart = useCallback(
-    (e: GestureResponderEvent) => {
+  const beginEdgeTracking = useCallback(
+    (pageX: number, pageY: number) => {
       if (!enabled) return;
-      if (e.nativeEvent.touches && e.nativeEvent.touches.length > 1) {
-        touchActiveRef.current = false;
-        return;
-      }
-      const { pageX, pageY } = e.nativeEvent;
       touchActiveRef.current = true;
       touchStartXRef.current = pageX;
       touchStartYRef.current = pageY;
       touchMovedBeyondTapRef.current = false;
 
       const { isAtBottom, isAtTop } = computeVerticalOverscroll(metricsRef.current);
-      // If layout hasn't reported yet, assume short/top state safely
       const layoutKnown = metricsRef.current.layoutHeight > 0;
       bottomEdgeAnchorYRef.current =
         isAtBottom || (!layoutKnown && metricsRef.current.offsetY <= 0) ? pageY : null;
@@ -242,23 +246,17 @@ export function useVerticalChapterOverscroll(options: {
     [enabled]
   );
 
-  const onTouchMove = useCallback(
-    (e: GestureResponderEvent) => {
+  const updateEdgeTracking = useCallback(
+    (pageX: number, pageY: number) => {
       if (!enabled || !touchActiveRef.current) return;
-      if (e.nativeEvent.touches && e.nativeEvent.touches.length > 1) {
-        touchActiveRef.current = false;
-        updatePullState('idle');
-        return;
-      }
-      const { pageX, pageY } = e.nativeEvent;
       const dx = Math.abs(pageX - touchStartXRef.current);
       const dyTotal = Math.abs(pageY - touchStartYRef.current);
       if (dx > DRAG_TAP_SUPPRESS_PX || dyTotal > DRAG_TAP_SUPPRESS_PX) {
         touchMovedBeyondTapRef.current = true;
       }
 
-      // iOS already provides native rubber-band overscroll via onScroll; let touch-delta handle
-      // Android (clamped ScrollView edges) and non-scrollable short chapters everywhere.
+      // iOS already provides native rubber-band overscroll via onScroll; let coordinate tracking
+      // handle Android (clamped ScrollView edges) and non-scrollable short chapters everywhere.
       const { isAtBottom, isAtTop, maxOffset } = computeVerticalOverscroll(metricsRef.current);
       const isShortNonScrollable = maxOffset <= 4;
       if (Platform.OS === 'ios' && !isShortNonScrollable) {
@@ -300,8 +298,8 @@ export function useVerticalChapterOverscroll(options: {
     [enabled, hasNextChapter, hasPrevChapter, updatePullState]
   );
 
-  const finishTouch = useCallback(
-    (e?: GestureResponderEvent, cancelled = false) => {
+  const endEdgeTracking = useCallback(
+    (pageX?: number, pageY?: number, cancelled = false) => {
       const wasActive = touchActiveRef.current;
       const moved = touchMovedBeyondTapRef.current;
       const armedState = pullStateRef.current;
@@ -328,8 +326,7 @@ export function useVerticalChapterOverscroll(options: {
         action = 'next';
       } else if (armedState === 'ready_prev' && hasPrevChapter) {
         action = 'prev';
-      } else if (e) {
-        const { pageX, pageY } = e.nativeEvent;
+      } else if (typeof pageX === 'number' && typeof pageY === 'number') {
         const dx = Math.abs(pageX - startX);
         const pullUpPx = bottomAnchor !== null ? Math.max(0, bottomAnchor - pageY) : 0;
         const pullDownPx = topAnchor !== null ? Math.max(0, pageY - topAnchor) : 0;
@@ -352,16 +349,46 @@ export function useVerticalChapterOverscroll(options: {
     [enabled, hasNextChapter, hasPrevChapter, triggerChapterJump, updatePullState]
   );
 
+  const isPullArmed = useCallback(
+    () => pullStateRef.current === 'ready_next' || pullStateRef.current === 'ready_prev',
+    []
+  );
+
+  const onTouchStart = useCallback(
+    (e: GestureResponderEvent) => {
+      if (!enabled) return;
+      if (e.nativeEvent.touches && e.nativeEvent.touches.length > 1) {
+        touchActiveRef.current = false;
+        return;
+      }
+      beginEdgeTracking(e.nativeEvent.pageX, e.nativeEvent.pageY);
+    },
+    [enabled, beginEdgeTracking]
+  );
+
+  const onTouchMove = useCallback(
+    (e: GestureResponderEvent) => {
+      if (!enabled || !touchActiveRef.current) return;
+      if (e.nativeEvent.touches && e.nativeEvent.touches.length > 1) {
+        touchActiveRef.current = false;
+        updatePullState('idle');
+        return;
+      }
+      updateEdgeTracking(e.nativeEvent.pageX, e.nativeEvent.pageY);
+    },
+    [enabled, updateEdgeTracking, updatePullState]
+  );
+
   const onTouchEnd = useCallback(
     (e: GestureResponderEvent) => {
-      finishTouch(e, false);
+      endEdgeTracking(e.nativeEvent.pageX, e.nativeEvent.pageY, false);
     },
-    [finishTouch]
+    [endEdgeTracking]
   );
 
   const onTouchCancel = useCallback(() => {
-    finishTouch(undefined, true);
-  }, [finishTouch]);
+    endEdgeTracking(undefined, undefined, true);
+  }, [endEdgeTracking]);
 
   const shouldIgnoreTap = useCallback(() => {
     return Date.now() - lastDragEndAtRef.current < DRAG_TAP_SUPPRESS_WINDOW_MS;
@@ -369,6 +396,11 @@ export function useVerticalChapterOverscroll(options: {
 
   return {
     pullState,
+    syncScrollOffset,
+    beginEdgeTracking,
+    updateEdgeTracking,
+    endEdgeTracking,
+    isPullArmed,
     onViewportLayout,
     onContentHeightChange,
     onScrollBeginDrag,

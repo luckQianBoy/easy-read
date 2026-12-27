@@ -40,7 +40,7 @@ $AppJson = Get-Content (Join-Path $RootDir 'app.json') -Raw | ConvertFrom-Json
 $Version = if ($AppJson.expo.version) { $AppJson.expo.version } else { '1.0.0' }
 $Abis = if ($AllAbis) { 'arm64-v8a,armeabi-v7a' } else { 'arm64-v8a' }
 $AbiSuffix = if ($AllAbis) { 'universal' } else { 'arm64' }
-$OutApk = Join-Path $RootDir "releases\EasyRead-${Version}-${AbiSuffix}.apk"
+$OutApk = Join-Path $RootDir "releases\闪耀之书-${Version}-${AbiSuffix}.apk"
 
 Write-Host "==> Environment"
 Write-Host "    Node:        $(node -v)"

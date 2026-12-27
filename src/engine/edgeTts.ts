@@ -11,6 +11,7 @@ import {
   EDGE_TRUSTED_CLIENT_TOKEN,
   generateRandomHex,
 } from '@/engine/edgeTtsDrm';
+import { getDesktopApi } from '@/utils/desktopBridge';
 
 export interface EdgeSynthRequest {
   text: string;
@@ -110,6 +111,14 @@ function evictOldClipsIfNeeded() {
     if (!oldest) break;
     const [key, uri] = oldest;
     clipCache.delete(key);
+    if (Platform.OS === 'web') {
+      try {
+        URL.revokeObjectURL(uri);
+      } catch {
+        // Ignore blob cleanup errors
+      }
+      continue;
+    }
     try {
       const f = new File(uri);
       if (f.exists) f.delete();
@@ -419,7 +428,45 @@ async function runSingleTurn(
 
 async function fetchEdgeMp3Bytes(job: QueuedJob): Promise<Uint8Array> {
   if (Platform.OS === 'web') {
-    throw new Error('浏览器环境限制自定义 WebSocket 请求头，请在手机端使用 Edge 语音');
+    const desktop = getDesktopApi();
+    if (!desktop) {
+      throw new Error('浏览器环境限制自定义 WebSocket 请求头，请在手机端或桌面客户端使用 Edge 语音');
+    }
+    const maxAttempts = job.priority === 'high' ? 3 : 1;
+    let lastErr: Error = new Error('无法连接微软 Edge 语音服务');
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (job.skipRetries && attempt > 1) break;
+      const connId = generateRandomHex(16, false);
+      const muid = generateRandomHex(16, true);
+      const reqId = generateRandomHex(16, false);
+      const wsUrl = buildEdgeTtsWsUrl(connId);
+      const ssml = buildEdgeSsml(job.req.text, job.req.voice, job.req.rate);
+      const res = await desktop.synthEdgeTts({
+        wsUrl,
+        reqId,
+        ssml,
+        timeoutMs: job.priority === 'high' ? EDGE_TURN_TIMEOUT_MS : EDGE_LOW_TURN_TIMEOUT_MS,
+        headers: {
+          Pragma: 'no-cache',
+          'Cache-Control': 'no-cache',
+          Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+          'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${EDGE_CHROMIUM_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${EDGE_CHROMIUM_MAJOR_VERSION}.0.0.0`,
+          'Accept-Language': 'en-US,en;q=0.9',
+          Cookie: `muid=${muid};`,
+        },
+      });
+      if (res.ok && res.bytes && res.bytes.byteLength >= 128) {
+        return new Uint8Array(res.bytes);
+      }
+      lastErr = new Error(res.error || 'Edge 语音合成失败');
+      if (attempt === 1) {
+        await syncEdgeClockFromServer(true);
+      }
+      if (attempt < maxAttempts && !job.skipRetries) {
+        await sleep(300);
+      }
+    }
+    throw lastErr;
   }
 
   let lastErr: Error = new Error('无法连接微软 Edge 语音服务');
@@ -451,6 +498,14 @@ async function fetchEdgeMp3Bytes(job: QueuedJob): Promise<Uint8Array> {
 }
 
 async function persistMp3Clip(clipKey: string, mp3Bytes: Uint8Array): Promise<string> {
+  if (Platform.OS === 'web') {
+    const safeBytes = new Uint8Array(mp3Bytes);
+    const blob = new Blob([safeBytes], { type: 'audio/mpeg' });
+    const url = URL.createObjectURL(blob);
+    clipCache.set(clipKey, url);
+    evictOldClipsIfNeeded();
+    return url;
+  }
   const dir = new Directory(Paths.cache, EDGE_CACHE_DIR);
   if (!dir.exists) {
     dir.create({ intermediates: true, idempotent: true });
@@ -501,6 +556,11 @@ async function drainPriorityQueue() {
 function checkCachedClipUri(clipKey: string): string | null {
   const cachedUri = clipCache.get(clipKey);
   if (!cachedUri) return null;
+  if (Platform.OS === 'web') {
+    clipCache.delete(clipKey);
+    clipCache.set(clipKey, cachedUri);
+    return cachedUri;
+  }
   try {
     const f = new File(cachedUri);
     if (f.exists) {

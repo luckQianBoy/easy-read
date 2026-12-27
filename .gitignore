@@ -41,3 +41,14 @@ example
 # generated native folders
 /ios
 /android
+
+# desktop electron build artifacts
+/desktop/node_modules
+/desktop/out
+/desktop/web-dist
+/desktop/build
+
+# local desktop runtime data & sideloadly logs
+/releases/EasyRead-Data/
+/releases/EasyRead-config.json
+/releases/*.log

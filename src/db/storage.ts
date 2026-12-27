@@ -5,6 +5,7 @@ import {
   relocateChapterStorageUri,
   relocateComicManifestUris,
 } from '@/utils/storagePath';
+import { getDesktopApi } from '@/utils/desktopBridge';
 
 const CHAPTERS_ROOT = 'easyread_chapters';
 const memoryChapters = new Map<string, string>();
@@ -31,6 +32,10 @@ export async function saveChapterContent(
   if (Platform.OS === 'web') {
     const key = chapterKey(bookId, chapterIndex) + suffix;
     memoryChapters.set(key, content);
+    const desktop = getDesktopApi();
+    if (desktop) {
+      await desktop.chapterWrite(bookId, key, content).catch(() => undefined);
+    }
     return key;
   }
 
@@ -99,7 +104,18 @@ export async function readChapterContent(
   localPath?: string | null
 ): Promise<string> {
   if (Platform.OS === 'web') {
-    return memoryChapters.get(localPath ?? chapterKey(bookId, chapterIndex)) ?? '';
+    const key = localPath ?? chapterKey(bookId, chapterIndex);
+    const cached = memoryChapters.get(key);
+    if (cached) return cached;
+    const desktop = getDesktopApi();
+    if (desktop) {
+      const fromDisk = await desktop.chapterRead(bookId, key).catch(() => '');
+      if (fromDisk) {
+        memoryChapters.set(key, fromDisk);
+        return fromDisk;
+      }
+    }
+    return '';
   }
 
   const currentDocUri = Paths.document.uri;
@@ -171,6 +187,10 @@ export async function deleteBookChapterFiles(bookId: string): Promise<void> {
         memoryChapters.delete(key);
       }
     }
+    const desktop = getDesktopApi();
+    if (desktop) {
+      await desktop.chapterDeleteBook(bookId).catch(() => undefined);
+    }
     return;
   }
 
@@ -187,6 +207,10 @@ export async function deleteBookChapterFiles(bookId: string): Promise<void> {
 export async function getBooksChapterCacheSizeBytes(bookIds: string[]): Promise<number> {
   if (bookIds.length === 0) return 0;
   if (Platform.OS === 'web') {
+    const desktop = getDesktopApi();
+    if (desktop) {
+      return desktop.chapterSize(bookIds).catch(() => 0);
+    }
     const idSet = new Set(bookIds);
     let total = 0;
     for (const [key, val] of memoryChapters.entries()) {
@@ -214,6 +238,10 @@ export async function getBooksChapterCacheSizeBytes(bookIds: string[]): Promise<
 
 export async function getChapterCacheSizeBytes(): Promise<number> {
   if (Platform.OS === 'web') {
+    const desktop = getDesktopApi();
+    if (desktop) {
+      return desktop.chapterSize().catch(() => 0);
+    }
     let total = 0;
     for (const val of memoryChapters.values()) {
       total += val.length * 2;
@@ -233,6 +261,10 @@ export async function getChapterCacheSizeBytes(): Promise<number> {
 export async function clearAllChapterCache(): Promise<void> {
   if (Platform.OS === 'web') {
     memoryChapters.clear();
+    const desktop = getDesktopApi();
+    if (desktop) {
+      await desktop.chapterClearAll().catch(() => undefined);
+    }
     return;
   }
   try {

@@ -70,6 +70,48 @@ function collectBareAssignedIdentifiers(code: string): string[] {
   return Array.from(found);
 }
 
+type CompiledLegadoFn = (
+  r: unknown,
+  s: string,
+  b: string,
+  j: Record<string, unknown>,
+  gt: undefined,
+  w: undefined,
+  sf: undefined,
+  g: undefined
+) => unknown;
+
+const MAX_COMPILED_FN_CACHE = 120;
+const compiledFnCache = new Map<string, CompiledLegadoFn | null>();
+
+function getOrCompileLegadoFn(cacheKey: string, body: string): CompiledLegadoFn | null {
+  if (compiledFnCache.has(cacheKey)) {
+    return compiledFnCache.get(cacheKey) ?? null;
+  }
+  let fn: CompiledLegadoFn | null = null;
+  try {
+    fn = new Function(
+      'result',
+      'src',
+      'baseUrl',
+      'java',
+      'globalThis',
+      'window',
+      'self',
+      'global',
+      body
+    ) as CompiledLegadoFn;
+  } catch {
+    fn = null;
+  }
+  if (compiledFnCache.size >= MAX_COMPILED_FN_CACHE) {
+    const oldest = compiledFnCache.keys().next().value;
+    if (oldest !== undefined) compiledFnCache.delete(oldest);
+  }
+  compiledFnCache.set(cacheKey, fn);
+  return fn;
+}
+
 /**
  * Executes lightweight pure-JS Legado rule snippets (no Android JavaImporter/Packages)
  * operating on `result`, `src`, `baseUrl`, and `java.put/get/t2s/getWebViewUA/log`.
@@ -77,9 +119,13 @@ function collectBareAssignedIdentifiers(code: string): string[] {
  */
 export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
   const code = jsCode.trim();
-  if (!code) return env.result;
-  // Skip scripts requiring Android Rhino Java packages or synchronous blocking java.ajax/post
-  if (/(?:JavaImporter|Packages\.|java\.ajax|java\.post|java\.startBrowser|okhttp3)/i.test(code)) {
+  if (!code || code.length > 6000) return env.result;
+  // Skip scripts requiring Android Rhino Java packages, blocking calls, eval, or unbounded loops
+  if (
+    /(?:JavaImporter|Packages\.|java\.ajax|java\.post|java\.startBrowser|okhttp3|org\.jsoup|\beval\s*\(|\bFunction\s*\(|\bwhile\s*\(|source\.bookSourceComment)/i.test(
+      code
+    )
+  ) {
     return env.result;
   }
 
@@ -103,27 +149,11 @@ export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
   const withoutTrailingSemi = code.replace(/;+\s*$/, '');
   const exprHasBareAssign = collectBareAssignedIdentifiers(withoutTrailingSemi).length > 0;
   if (!exprHasBareAssign) {
-    try {
-      const exprFn = new Function(
-        'result',
-        'src',
-        'baseUrl',
-        'java',
-        'globalThis',
-        'window',
-        'self',
-        'global',
-        `'use strict';\nreturn (\n${withoutTrailingSemi}\n);`
-      ) as (
-        r: unknown,
-        s: string,
-        b: string,
-        j: typeof javaShim,
-        gt: undefined,
-        w: undefined,
-        sf: undefined,
-        g: undefined
-      ) => unknown;
+    const exprFn = getOrCompileLegadoFn(
+      `expr:${withoutTrailingSemi}`,
+      `'use strict';\nreturn (\n${withoutTrailingSemi}\n);`
+    );
+    if (exprFn) {
       try {
         const out = exprFn(
           env.result,
@@ -139,8 +169,6 @@ export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
       } catch {
         return env.result;
       }
-    } catch {
-      // Not a single expression — execute as multi-statement script below
     }
   }
 
@@ -166,30 +194,11 @@ export function runSimpleLegadoJs(jsCode: string, env: LegadoJsEnv): unknown {
 
   const localNames = collectBareAssignedIdentifiers(code);
   const localDecls = localNames.length > 0 ? `var ${localNames.join(', ')};\n` : '';
+  const body = `'use strict';\n${localDecls}${bodyLines.join('\n')}`;
+  const fn = getOrCompileLegadoFn(`stmt:${body}`, body);
+  if (!fn) return env.result;
 
   try {
-    // Execute strictly inside isolated function scope so undeclared assignments (e.g. `URL = ...`)
-    // bind to local `var` declarations and can NEVER overwrite host globals like `globalThis.URL`.
-    const fn = new Function(
-      'result',
-      'src',
-      'baseUrl',
-      'java',
-      'globalThis',
-      'window',
-      'self',
-      'global',
-      `'use strict';\n${localDecls}${bodyLines.join('\n')}`
-    ) as (
-      r: unknown,
-      s: string,
-      b: string,
-      j: typeof javaShim,
-      gt: undefined,
-      w: undefined,
-      sf: undefined,
-      g: undefined
-    ) => unknown;
     const out = fn(
       env.result,
       env.src,

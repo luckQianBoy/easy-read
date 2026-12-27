@@ -51,6 +51,7 @@ export default function SettingsScreen() {
   const rules = useLibraryStore((s) => s.rules);
   const toggleRule = useLibraryStore((s) => s.toggleRule);
   const addRule = useLibraryStore((s) => s.addRule);
+  const removeRule = useLibraryStore((s) => s.removeRule);
   const pageTurnMode = useReaderStore((s) => s.pageTurnMode);
   const setPageTurnMode = useReaderStore((s) => s.setPageTurnMode);
   const hideShelfCovers = useReaderStore((s) => s.hideShelfCovers);
@@ -717,6 +718,23 @@ export default function SettingsScreen() {
                 onValueChange={() => void toggleRule(rule.id)}
                 trackColor={{ false: isDark ? '#3A3A3C' : '#E5E5EA', true: '#34C759' }}
               />
+              {!rule.id.startsWith('rule-clean-') && !rule.id.startsWith('rule-compact-') && (
+                <Pressable
+                  onPress={() => {
+                    Alert.alert('删除净化规则', `确认删除「${rule.name}」？`, [
+                      { text: '取消', style: 'cancel' },
+                      {
+                        text: '删除',
+                        style: 'destructive',
+                        onPress: () => void removeRule(rule.id),
+                      },
+                    ]);
+                  }}
+                  hitSlop={8}
+                  style={{ marginLeft: 8, padding: 4 }}>
+                  <Ionicons name="trash-outline" size={18} color="#FF3B30" />
+                </Pressable>
+              )}
             </View>
           ))}
         </View>

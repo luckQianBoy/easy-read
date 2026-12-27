@@ -30,7 +30,8 @@ import type { BookSourceRecord } from '@/types/models';
 export type RequestFetcher = (
   req: ParsedLegadoRequest,
   timeoutMs?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxResponseBytes?: number
 ) => Promise<HttpFetchResult>;
 
 export function parseRawLegadoSource(record: BookSourceRecord): LegadoBookSource | null {
@@ -156,7 +157,9 @@ export async function searchWithSource(
     key: keyword,
     page,
   });
-  const res = await fetcher(req, options.timeoutMs ?? 4500, options.signal);
+  // Cap search-page downloads at 650 KB so bloated 1.6MB+ search-engine proxy HTML
+  // (e.g. Baidu mobile wrappers) cannot spike Android Hermes memory during bulk scans.
+  const res = await fetcher(req, options.timeoutMs ?? 4500, options.signal, 650_000);
   if (res.status < 200 || res.status >= 400 || !res.text) {
     return { items: [], latencyMs: res.latencyMs, status: res.status };
   }
@@ -164,8 +167,10 @@ export async function searchWithSource(
   const ctx = createEvalContext(res.text, res.url || raw.bookSourceUrl);
   const nodes = evaluateListRule(ctx, raw.ruleSearch.bookList);
   const items: SearchBookCandidate[] = [];
+  const maxNodes = Math.min(nodes.length, 80);
 
-  for (const itemCtx of nodes) {
+  for (let i = 0; i < maxNodes; i++) {
+    const itemCtx = nodes[i];
     const title = evaluateStringRule(itemCtx, raw.ruleSearch.name);
     const rawBookUrl = evaluateStringRule(itemCtx, raw.ruleSearch.bookUrl);
     if (!title || !rawBookUrl) continue;
@@ -226,6 +231,7 @@ function mergeCandidatesIntoMap(
     const key = normalizeBookKey(item.title, item.author);
     const existing = map.get(key);
     if (!existing) {
+      if (map.size >= 300) continue;
       map.set(key, {
         key,
         title: item.title,
@@ -315,8 +321,16 @@ export async function searchAllSources(
       if (isVeneraSourceRecord(s)) return true;
       const raw = parseRawLegadoSource(s);
       if (!raw || !/^https?:\/\//i.test(raw.bookSourceUrl || '')) return false;
-      const su = (raw.searchUrl || '').trim();
-      if (!su || su === '-' || su.startsWith('@js:') || su.startsWith('<js>')) return false;
+      const su = typeof raw.searchUrl === 'string' ? raw.searchUrl.trim() : '';
+      if (
+        !su ||
+        su === '-' ||
+        su.startsWith('@js:') ||
+        su.startsWith('<js>') ||
+        /\{\{[^}]*(?:java\.ajax|source\.getKey|source\.getVariable|url\s*=)/i.test(su)
+      ) {
+        return false;
+      }
       return Boolean(raw.ruleSearch?.bookList);
     })
     .sort((a, b) => {

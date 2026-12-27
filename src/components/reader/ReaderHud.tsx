@@ -97,6 +97,7 @@ export interface ReaderHudProps {
   bookCacheSizeBytes: number;
   sourceCandidates: SearchBookCandidate[];
   searchingSources: boolean;
+  sourceScanProgress?: { completed: number; total: number } | null;
   switchingSourceId: string | null;
   onBack: () => void;
   onCloseHud: () => void;
@@ -185,6 +186,7 @@ export function ReaderHud(props: ReaderHudProps) {
     bookCacheSizeBytes,
     sourceCandidates,
     searchingSources,
+    sourceScanProgress,
     switchingSourceId,
     onBack,
     onCloseHud,
@@ -247,7 +249,7 @@ export function ReaderHud(props: ReaderHudProps) {
   const [tocQuery, setTocQuery] = useState('');
   const [selectedComicCacheIds, setSelectedComicCacheIds] = useState<Record<number, boolean>>({});
   const tocListRef = useRef<ComponentRef<typeof FlatList<Chapter>>>(null);
-  const sourceListRef = useRef<ComponentRef<typeof FlatList<SearchBookCandidate>>>(null);
+  const sourceScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
   const currentSourceIndex = useMemo(
     () => (sourceId ? sourceCandidates.findIndex((item) => item.sourceId === sourceId) : -1),
@@ -255,16 +257,22 @@ export function ReaderHud(props: ReaderHudProps) {
   );
 
   useEffect(() => {
-    if (!visible || activePanel !== 'source' || currentSourceIndex < 0) return;
+    if (
+      !visible ||
+      activePanel !== 'source' ||
+      currentSourceIndex <= 0 ||
+      currentSourceIndex >= sourceCandidates.length
+    ) {
+      return;
+    }
     const timer = setTimeout(() => {
-      sourceListRef.current?.scrollToIndex({
-        index: currentSourceIndex,
+      sourceScrollRef.current?.scrollTo({
+        y: Math.max(0, (currentSourceIndex - 1) * SOURCE_ITEM_HEIGHT),
         animated: false,
-        viewPosition: 0.25,
       });
-    }, 30);
+    }, 50);
     return () => clearTimeout(timer);
-  }, [visible, activePanel, currentSourceIndex]);
+  }, [visible, activePanel, currentSourceIndex, sourceCandidates.length]);
 
   const orderedChapters = useMemo(
     () => filterTocChapters(chapters, tocQuery, tocReversed),
@@ -1002,9 +1010,16 @@ export function ReaderHud(props: ReaderHudProps) {
                 一键换源 · {bookTitle}
                 {sourceCandidates.length > 0 ? `（${sourceCandidates.length}）` : ''}
               </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 {searchingSources ? (
-                  <ActivityIndicator size="small" color={theme.accent} />
+                  <>
+                    {sourceScanProgress && sourceScanProgress.total > 0 && (
+                      <Text style={{ color: theme.subText, fontSize: 11 }}>
+                        {sourceScanProgress.completed}/{sourceScanProgress.total}
+                      </Text>
+                    )}
+                    <ActivityIndicator size="small" color={theme.accent} />
+                  </>
                 ) : (
                   <Pressable onPress={onRefreshSources} hitSlop={8} style={styles.tocSortBtn}>
                     <Ionicons name="refresh-outline" size={14} color={theme.accent} />
@@ -1022,25 +1037,17 @@ export function ReaderHud(props: ReaderHudProps) {
                   : '未找到其他可用书源，可在「书源」页导入更多书源。'}
               </Text>
             ) : (
-              <FlatList
-                ref={sourceListRef}
-                data={sourceCandidates}
-                keyExtractor={(item) => `${item.sourceId}:${item.bookUrl}`}
-                initialScrollIndex={
-                  currentSourceIndex > 0 ? Math.max(0, currentSourceIndex - 1) : 0
-                }
-                getItemLayout={(_, index) => ({
-                  length: SOURCE_ITEM_HEIGHT,
-                  offset: SOURCE_ITEM_HEIGHT * index,
-                  index,
-                })}
-                onScrollToIndexFailed={() => undefined}
+              <ScrollView
+                ref={sourceScrollRef}
                 style={[styles.sourceList, { maxHeight: sourceListHeight }]}
-                renderItem={({ item, index }) => {
+                showsVerticalScrollIndicator
+                nestedScrollEnabled>
+                {sourceCandidates.map((item, index) => {
                   const isCurrent = item.sourceId === sourceId;
                   const isSwitching = switchingSourceId === item.sourceId;
                   return (
                     <Pressable
+                      key={`${item.sourceId}:${item.bookUrl}:${index}`}
                       onPress={() => onSelectSourceCandidate(item)}
                       disabled={switchingSourceId != null}
                       style={[
@@ -1055,10 +1062,12 @@ export function ReaderHud(props: ReaderHudProps) {
                             fontWeight: isCurrent ? '700' : '600',
                           }}
                           numberOfLines={1}>
-                          {index + 1}. {item.sourceName}
+                          {index + 1}. {String(item.sourceName ?? '未知书源')}
                         </Text>
-                        <Text style={{ color: theme.subText, fontSize: 11, marginTop: 2 }} numberOfLines={1}>
-                          {item.latestChapter || item.author}
+                        <Text
+                          style={{ color: theme.subText, fontSize: 11, marginTop: 2 }}
+                          numberOfLines={1}>
+                          {String(item.latestChapter || item.author || '')}
                         </Text>
                       </View>
                       {isSwitching ? (
@@ -1079,8 +1088,8 @@ export function ReaderHud(props: ReaderHudProps) {
                       )}
                     </Pressable>
                   );
-                }}
-              />
+                })}
+              </ScrollView>
             )}
           </View>
         )}
