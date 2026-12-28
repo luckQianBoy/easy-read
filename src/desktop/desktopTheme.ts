@@ -79,6 +79,13 @@ export function injectDesktopGlobalStyles(): void {
       overflow: hidden;
       font-family: ${DESKTOP_UI_FONT};
       -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    [data-crisp-scroll="true"] {
+      transform: none !important;
+      will-change: auto !important;
+      overscroll-behavior: contain;
+      scroll-behavior: auto;
     }
     * {
       box-sizing: border-box;

@@ -807,6 +807,10 @@ async function createWindow() {
 
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.thousander.easyread.desktop');
+  // Keep full-resolution tiles during fast scroll while using neutral grayscale AA (zero RGB/green subpixel fringing)
+  app.commandLine.appendSwitch('disable-low-res-tiling');
+  app.commandLine.appendSwitch('disable-lcd-text');
+  app.commandLine.appendSwitch('high-dpi-support', '1');
 }
 
 app.whenReady().then(() => {

@@ -314,6 +314,11 @@ export function DesktopNovelReader({
     : effectiveDual
       ? Math.min(510, Math.max(320, Math.floor((stageWidth - 96) / 2)))
       : Math.min(720, Math.max(360, stageWidth - 88));
+  // Even integer pixel width prevents .5px subpixel horizontal centering blur on Windows LCD displays
+  const scrollColumnWidth = Math.min(
+    740,
+    Math.max(360, Math.floor((stageWidth - 48) / 2) * 2)
+  );
 
   const pages = useMemo<ReaderPage[]>(() => {
     const chTitle = activeChapter?.title ?? '';
@@ -1213,10 +1218,24 @@ export function DesktopNovelReader({
           ) : readMode === 'scroll' ? (
             <ScrollView
               ref={scrollRef}
-              contentContainerStyle={styles.scrollStage}
+              style={{ flex: 1, backgroundColor: readerTheme.background }}
+              contentContainerStyle={[
+                styles.scrollStage,
+                { backgroundColor: readerTheme.background },
+              ]}
               showsVerticalScrollIndicator
+              // @ts-expect-error web data attribute for crisp LCD scroll CSS
+              dataSet={{ crispScroll: 'true' }}
             >
-              <View style={styles.scrollColumn}>
+              <View
+                style={[
+                  styles.scrollColumn,
+                  {
+                    width: scrollColumnWidth,
+                    backgroundColor: readerTheme.background,
+                  },
+                ]}
+              >
                 <Text
                   style={[
                     styles.chapterHeading,

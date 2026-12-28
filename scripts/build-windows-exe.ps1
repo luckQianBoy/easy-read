@@ -159,9 +159,15 @@ $appVersion = if ($appJson.expo.version) { $appJson.expo.version } else { '1.0.0
 New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
 Get-ChildItem -Path $releasesDir -Filter 'EasyRead-*-win-portable.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 $destExe = Join-Path $releasesDir "闪耀之书-${appVersion}-win-portable.exe"
-Copy-Item -Force $builtExe.FullName $destExe
+$finalExe = $destExe
+try {
+  Copy-Item -Force $builtExe.FullName $destExe
+} catch {
+  Write-Warning "目标文件正在运行中，暂无法覆盖 $destExe；新包已生成在 $($builtExe.FullName)，关闭旧窗口后覆盖即可。"
+  $finalExe = $builtExe.FullName
+}
 
-$info = Get-Item $destExe
+$info = Get-Item $finalExe
 Write-Host ""
 Write-Host "==> Done! Portable Windows .exe ready:"
 [PSCustomObject]@{
