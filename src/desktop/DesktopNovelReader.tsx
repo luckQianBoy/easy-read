@@ -26,6 +26,7 @@ import { AZURE_VOICE_PRESETS, getAzureVoicePreset } from '@/engine/azureTtsConfi
 import { ensureChapterCached } from '@/engine/chapterCacheManager';
 import { findSourceSwitchChapterIndex } from '@/engine/chapterMatcher';
 import {
+  clearEdgePlaybackQueue,
   prefetchEdgeSentences,
   synthesizeEdgeSentenceToFile,
 } from '@/engine/edgeTts';
@@ -354,6 +355,7 @@ export function DesktopNovelReader({
   const stopTts = useCallback(() => {
     ttsSessionRef.current += 1;
     ttsAutoContinueRef.current = false;
+    clearEdgePlaybackQueue();
     try {
       ttsAudioRef.current?.pause();
       ttsAudioRef.current = null;
@@ -404,8 +406,14 @@ export function DesktopNovelReader({
         }
       }
 
-      // Prefetch next 2 sentences in background for gapless playback
-      const upcoming = ttsSegments.slice(segIdx + 1, segIdx + 3).map((s) => ({
+      // Queue the active spoken segment at high priority FIRST, then prefetch upcoming
+      // sentences at low priority so the first sentence never waits behind background prefetch.
+      const currentPromise = synthesizeEdgeSentenceToFile(
+        { text: seg.text, voice: activeVoice, rate: activeRate },
+        'high'
+      );
+
+      const upcoming = ttsSegments.slice(segIdx + 1, segIdx + 4).map((s) => ({
         text: s.text,
         voice: activeVoice,
         rate: activeRate,
@@ -415,10 +423,7 @@ export function DesktopNovelReader({
       }
 
       try {
-        const uri = await synthesizeEdgeSentenceToFile(
-          { text: seg.text, voice: activeVoice, rate: activeRate },
-          'high'
-        );
+        const uri = await currentPromise;
         if (sessionId !== ttsSessionRef.current) return;
 
         try {
@@ -475,6 +480,7 @@ export function DesktopNovelReader({
   useEffect(() => {
     return () => {
       ttsSessionRef.current += 1;
+      clearEdgePlaybackQueue();
       try {
         ttsAudioRef.current?.pause();
         ttsAudioRef.current = null;
@@ -1541,6 +1547,7 @@ export function DesktopNovelReader({
                         onPress={() => {
                           setEdgeVoice(v.id);
                           if (ttsStatus !== 'idle') {
+                            clearEdgePlaybackQueue();
                             const restartIdx = Math.max(0, ttsSegIndex);
                             const sessionId = ++ttsSessionRef.current;
                             void speakSegmentAt(restartIdx, sessionId, { voice: v.id });
@@ -1580,6 +1587,7 @@ export function DesktopNovelReader({
                         onPress={() => {
                           setTtsRate(r);
                           if (ttsStatus !== 'idle') {
+                            clearEdgePlaybackQueue();
                             const restartIdx = Math.max(0, ttsSegIndex);
                             const sessionId = ++ttsSessionRef.current;
                             void speakSegmentAt(restartIdx, sessionId, { rate: r });
@@ -1676,6 +1684,7 @@ export function DesktopNovelReader({
                       key={v.id}
                       onPress={() => {
                         setEdgeVoice(v.id);
+                        clearEdgePlaybackQueue();
                         const restartIdx = Math.max(0, ttsSegIndex);
                         const sessionId = ++ttsSessionRef.current;
                         void speakSegmentAt(restartIdx, sessionId, { voice: v.id });
@@ -1732,6 +1741,7 @@ export function DesktopNovelReader({
                         key={r}
                         onPress={() => {
                           setTtsRate(r);
+                          clearEdgePlaybackQueue();
                           const restartIdx = Math.max(0, ttsSegIndex);
                           const sessionId = ++ttsSessionRef.current;
                           void speakSegmentAt(restartIdx, sessionId, { rate: r });
@@ -1816,6 +1826,7 @@ export function DesktopNovelReader({
 
               <Pressable
                 onPress={() => {
+                  clearEdgePlaybackQueue();
                   const prevIdx = Math.max(0, ttsSegIndex - 1);
                   const sessionId = ++ttsSessionRef.current;
                   void speakSegmentAt(prevIdx, sessionId);
@@ -1838,6 +1849,7 @@ export function DesktopNovelReader({
 
               <Pressable
                 onPress={() => {
+                  clearEdgePlaybackQueue();
                   const nextIdx = Math.min(ttsSegments.length - 1, ttsSegIndex + 1);
                   const sessionId = ++ttsSessionRef.current;
                   void speakSegmentAt(nextIdx, sessionId);

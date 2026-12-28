@@ -635,6 +635,29 @@ export function synthesizeEdgeSentenceToFile(
     return pending;
   }
 
+  // On Electron desktop, each IPC synth opens an independent Node WebSocket, so let
+  // high-priority active playback bypass any in-flight low-priority prefetch immediately.
+  if (Platform.OS === 'web' && priority === 'high' && getDesktopApi()) {
+    const job: QueuedJob = {
+      clipKey,
+      req,
+      priority: 'high',
+      cancelled: false,
+      resolve: () => {},
+      reject: () => {},
+    };
+    const promise = (async () => {
+      try {
+        const mp3Bytes = await fetchEdgeMp3Bytes(job);
+        return await persistMp3Clip(clipKey, mp3Bytes);
+      } finally {
+        inFlightSynth.delete(clipKey);
+      }
+    })();
+    inFlightSynth.set(clipKey, promise);
+    return promise;
+  }
+
   const promise = new Promise<string>((resolve, reject) => {
     const job: QueuedJob = {
       clipKey,
