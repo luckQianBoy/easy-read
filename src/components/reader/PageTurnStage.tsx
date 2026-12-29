@@ -1,6 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
+  type LayoutChangeEvent,
   Platform,
   Pressable,
   ScrollView,
@@ -125,6 +126,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   const viewportHeightRef = useRef(height);
   const paraYRef = useRef<Record<number, number>>({});
   const lastReportedParaRef = useRef(-1);
+  const isUserDraggingRef = useRef(false);
   const pendingScrollToBottomRef = useRef(false);
   const bottomSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
@@ -197,6 +199,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
 
   useEffect(() => {
     paraYRef.current = {};
+    isUserDraggingRef.current = false;
     if (bottomSettleTimerRef.current) {
       clearTimeout(bottomSettleTimerRef.current);
       bottomSettleTimerRef.current = null;
@@ -264,6 +267,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   const activeParaIdx = activeMatch?.paraIdx ?? -1;
 
   useEffect(() => {
+    if (isUserDraggingRef.current) return;
     if (ttsHighlight?.isTitle) {
       scrollRef.current?.scrollTo({ y: 0, animated: true });
       return;
@@ -387,6 +391,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
             }
           }}
           onScrollBeginDrag={(e) => {
+            isUserDraggingRef.current = true;
             pendingScrollToBottomRef.current = false;
             if (bottomSettleTimerRef.current) {
               clearTimeout(bottomSettleTimerRef.current);
@@ -415,7 +420,10 @@ function VerticalScrollStage(props: PageTurnStageProps) {
             onVisibleParagraphChange(bestIdx);
           }
         }}
-        onScrollEndDrag={onScrollEndDrag}
+        onScrollEndDrag={(e) => {
+          isUserDraggingRef.current = false;
+          onScrollEndDrag(e);
+        }}
         showsVerticalScrollIndicator={false}>
       <Pressable
         onPress={() => {
@@ -446,6 +454,10 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         {paragraphs.map((para, idx) => {
           const hit = activeMatch && activeMatch.paraIdx === idx ? activeMatch : null;
           const isPlaceholder = para === '（本章暂无内容）';
+          const wrapForLongPress = Boolean(onLongPressParagraph && !isPlaceholder);
+          const handleParaLayout = (e: LayoutChangeEvent) => {
+            paraYRef.current[idx] = e.nativeEvent.layout.y;
+          };
           const node = (
             <ReaderParagraph
               key={idx}
@@ -466,16 +478,15 @@ function VerticalScrollStage(props: PageTurnStageProps) {
               }
               paraIndex={isPlaceholder ? -1 : idx}
               onSpeakParagraph={onSpeakParagraph}
-              onLayout={(e) => {
-                paraYRef.current[idx] = e.nativeEvent.layout.y;
-              }}
+              onLayout={wrapForLongPress ? undefined : handleParaLayout}
             />
           );
-          if (!onLongPressParagraph || isPlaceholder) return node;
+          if (!wrapForLongPress) return node;
           return (
             <Pressable
               key={idx}
               delayLongPress={480}
+              onLayout={handleParaLayout}
               onPress={() => {
                 if (shouldIgnoreTap()) return;
                 onToggleHud();
@@ -484,7 +495,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
                 if (Platform.OS !== 'web') {
                   void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
                 }
-                onLongPressParagraph(para);
+                onLongPressParagraph?.(para);
               }}>
               {node}
             </Pressable>
