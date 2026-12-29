@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      /* 1/255 alpha keeps transparent window 100% invisible on Windows while still receiving mouseenter */
+      background: rgba(128, 128, 128, 0.004);
+      font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #root {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      transition: background-color 180ms ease, box-shadow 180ms ease, border-color 180ms ease, border-radius 160ms ease, opacity 180ms ease;
+    }
+
+    /* 8-direction invisible resize handles */
+    .rz { position: fixed; z-index: 90; }
+    .rz-n  { top: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+    .rz-s  { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+    .rz-w  { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+    .rz-e  { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+    .rz-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+    .rz-ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+    .rz-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+    .rz-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+
+    .resize-dot {
+      position: fixed;
+      right: 5px;
+      bottom: 5px;
+      width: 7px;
+      height: 7px;
+      border-right: 1.5px solid currentColor;
+      border-bottom: 1.5px solid currentColor;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease;
+      z-index: 40;
+    }
+    body.hovered .resize-dot {
+      opacity: 0.45;
+    }
+
+    .icon-btn {
+      width: 24px;
+      height: 24px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 120ms ease;
+    }
+
+    .icon-btn:hover {
+      background: rgba(128, 128, 128, 0.22);
+    }
+
+    .icon-btn:active {
+      transform: scale(0.92);
+    }
+
+    .icon-btn.exit-btn:hover {
+      background: rgba(239, 68, 68, 0.88);
+      color: #ffffff;
+    }
+
+    /* ================================================================
+       MODE 1: PURE TEXT CONTINUOUS SCROLL (NON-OVERLAPPING TOP EXIT)
+       ================================================================ */
+    #textView {
+      display: none;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      transition: opacity 180ms ease;
+    }
+
+    .text-hover-bar {
+      flex-shrink: 0;
+      height: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 0 6px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 150ms ease;
+    }
+
+    body.hovered .text-hover-bar {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drag-strip {
+      flex: 1;
+      height: 100%;
+      cursor: grab;
+    }
+
+    .drag-strip:active, #ttsDragArea:active {
+      cursor: grabbing;
+    }
+
+    #textScroll {
+      flex: 0 0 auto;
+      width: 100%;
+      overflow: hidden;
+      padding: 0 16px;
+    }
+
+    #textBody {
+      margin: 0;
+      padding: 0;
+    }
+
+    #textBody p {
+      display: block;
+      text-indent: 2em;
+      margin: 0;
+      padding: 0;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      text-align: justify;
+    }
+
+    #textFiller {
+      width: 100%;
+      height: 0;
+    }
+
+    /* ================================================================
+       MODE 2: NETEASE MINI SINGLE BAR (LEFT TEXT + RIGHT CONTROLS)
+       ================================================================ */
+    #ttsView {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      height: 100%;
+      padding: 0 10px 0 14px;
+      border: 1px solid transparent;
+      transition: opacity 180ms ease, background-color 180ms ease, border-color 180ms ease, border-radius 160ms ease;
+    }
+
+    #ttsDragArea {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+      padding: 6px 0;
+      cursor: grab;
+    }
+
+    #ttsCurrentLine {
+      width: 100%;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 20px;
+      word-break: break-word;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    #ttsControlsWrap {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      transition: opacity 150ms ease;
+    }
+
+    .tts-divider {
+      width: 1px;
+      height: 14px;
+      background: currentColor;
+      opacity: 0.18;
+      margin-right: 3px;
+    }
+
+    .tts-play-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: #ef4444;
+      color: #ffffff;
+    }
+
+    .tts-play-btn:hover {
+      background: #dc2626;
+    }
+
+    .tts-ctrl-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+    }
+  </style>
+</head>
+<body>
+  <div class="rz rz-n"  data-dir="n"></div>
+  <div class="rz rz-s"  data-dir="s"></div>
+  <div class="rz rz-w"  data-dir="w"></div>
+  <div class="rz rz-e"  data-dir="e"></div>
+  <div class="rz rz-nw" data-dir="nw"></div>
+  <div class="rz rz-ne" data-dir="ne"></div>
+  <div class="rz rz-sw" data-dir="sw"></div>
+  <div class="rz rz-se" data-dir="se"></div>
+
+  <div id="root">
+    <!-- MODE 1: Pure Text Continuous Scroll -->
+    <div id="textView">
+      <div class="text-hover-bar">
+        <div id="textDragStrip" class="drag-strip" title="按住拖动位置"></div>
+        <button id="btnTextExit" class="icon-btn exit-btn" title="退出摸鱼模式" aria-label="退出摸鱼模式">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div id="textScroll">
+        <div id="textBody"></div>
+        <div id="textFiller"></div>
+      </div>
+    </div>
+
+    <!-- MODE 2: NetEase Mini Single Bar (Left Text + Right Controls) -->
+    <div id="ttsView">
+      <div id="ttsDragArea" title="按住文字拖动位置，拖动边缘可调宽高">
+        <div id="ttsCurrentLine">准备听书朗读…</div>
+      </div>
+      <div id="ttsControlsWrap">
+        <div class="tts-divider"></div>
+        <button id="btnTtsPrev" class="icon-btn tts-ctrl-btn" title="上一章" aria-label="上一章">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"></path>
+          </svg>
+        </button>
+        <button id="btnTtsToggle" class="icon-btn tts-play-btn" title="暂停 / 播放" aria-label="暂停或播放">
+          <svg id="iconPause" width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="6" y="5" width="4" height="14" rx="1"></rect>
+            <rect x="14" y="5" width="4" height="14" rx="1"></rect>
+          </svg>
+          <svg id="iconPlay" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style="display:none;margin-left:1px;">
+            <path d="M8 5v14l11-7z"></path>
+          </svg>
+        </button>
+        <button id="btnTtsNext" class="icon-btn tts-ctrl-btn" title="下一章" aria-label="下一章">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"></path>
+          </svg>
+        </button>
+        <button id="btnTtsExit" class="icon-btn tts-ctrl-btn exit-btn" title="退出摸鱼模式" aria-label="退出摸鱼模式">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="resizeDot" class="resize-dot"></div>
+  </div>
+
+  <script>
+    const api = window.easyReadStealth;
+    const rootEl = document.getElementById('root');
+    const textView = document.getElementById('textView');
+    const textScroll = document.getElementById('textScroll');
+    const textBody = document.getElementById('textBody');
+    const textFiller = document.getElementById('textFiller');
+    const ttsView = document.getElementById('ttsView');
+    const ttsControlsWrap = document.getElementById('ttsControlsWrap');
+    const ttsCurrentLine = document.getElementById('ttsCurrentLine');
+    const iconPause = document.getElementById('iconPause');
+    const iconPlay = document.getElementById('iconPlay');
+    const resizeDot = document.getElementById('resizeDot');
+
+    let state = {
+      mode: 'text',
+      paragraphs: [],
+      chapterKey: '',
+      scrollAnchor: 'top',
+      ttsText: '',
+      ttsPlaying: false,
+      fontSize: 15,
+      lineHeight: 1.7,
+      ink: 'dark',
+      leaveMode: 'fade',
+    };
+
+    let hovered = false;
+    let lastChapterKey = '';
+    let lastMode = '';
+    let edgeTurnCooldown = 0;
+
+    // Exact whole-line pagination state (zero half-cut lines at any window size or DPI)
+    let currentLineHeightPx = 24;
+    let visibleLines = 1;
+    let totalPages = 1;
+    let currentPage = 0;
+    let anchorLine = 0;
+
+    function layoutTextViewport(preserveAnchor) {
+      if (state.mode !== 'text') return;
+      const fs = Math.max(12, Math.min(26, Number(state.fontSize) || 15));
+      const lh = Math.max(1.35, Math.min(2.3, Number(state.lineHeight) || 1.7));
+      // Snap line-height to a multiple of 4px so 100%/125%/150%/175%/200% DPI scaling has zero subpixel drift
+      const lhPx = Math.max(20, Math.round((fs * lh) / 4) * 4);
+      currentLineHeightPx = lhPx;
+
+      textBody.style.fontSize = fs + 'px';
+      textBody.style.lineHeight = lhPx + 'px';
+
+      const viewH = textView.clientHeight || window.innerHeight || 180;
+      // Top hover bar is 24px; leave 8px clean margin at the bottom
+      const availH = Math.max(lhPx, viewH - 24 - 8);
+      visibleLines = Math.max(1, Math.floor(availH / lhPx));
+      const pageH = visibleLines * lhPx;
+
+      // Lock viewport height to an exact multiple of lhPx so every line is either 100% shown or hidden
+      textScroll.style.height = pageH + 'px';
+
+      textFiller.style.height = '0px';
+      const rawContentH = textBody.scrollHeight;
+      const totalLines = Math.max(1, Math.round(rawContentH / lhPx));
+      totalPages = Math.max(1, Math.ceil(totalLines / visibleLines));
+
+      const remainder = totalLines % visibleLines;
+      const padLines = remainder === 0 ? 0 : (visibleLines - remainder);
+      textFiller.style.height = (padLines * lhPx) + 'px';
+
+      if (preserveAnchor === 'bottom') {
+        currentPage = totalPages - 1;
+        anchorLine = currentPage * visibleLines;
+      } else if (preserveAnchor === 'top') {
+        currentPage = 0;
+        anchorLine = 0;
+      } else {
+        currentPage = Math.max(0, Math.min(totalPages - 1, Math.floor(anchorLine / visibleLines)));
+      }
+      textScroll.scrollTop = currentPage * pageH;
+    }
+
+    function turnTextPage(delta) {
+      if (state.mode !== 'text') return;
+      const now = Date.now();
+      if (delta > 0) {
+        if (currentPage < totalPages - 1) {
+          currentPage += 1;
+          anchorLine = currentPage * visibleLines;
+          textScroll.scrollTop = currentPage * visibleLines * currentLineHeightPx;
+        } else {
+          if (now - edgeTurnCooldown < 420) return;
+          edgeTurnCooldown = now;
+          api?.sendAction('next-chapter');
+        }
+      } else if (delta < 0) {
+        if (currentPage > 0) {
+          currentPage -= 1;
+          anchorLine = currentPage * visibleLines;
+          textScroll.scrollTop = currentPage * visibleLines * currentLineHeightPx;
+        } else {
+          if (now - edgeTurnCooldown < 420) return;
+          edgeTurnCooldown = now;
+          api?.sendAction('prev-chapter-bottom');
+        }
+      }
+    }
+
+    function applyTtsDynamicClamp() {
+      const h = window.innerHeight || 48;
+      const lines = Math.max(1, Math.floor((h - 14) / 20));
+      ttsCurrentLine.style.webkitLineClamp = String(lines);
+      const radius = h <= 56 ? '999px' : '14px';
+      ttsView.style.borderRadius = radius;
+      rootEl.style.borderRadius = radius;
+    }
+
+    function updateVisualState() {
+      const isLightInk = state.ink === 'light';
+      const inkColor = isLightInk ? '#E6EAF2' : '#1F2937';
+      document.body.classList.toggle('hovered', hovered);
+      resizeDot.style.color = inkColor;
+
+      if (state.mode === 'tts') {
+        lastMode = 'tts';
+        textView.style.display = 'none';
+        ttsView.style.display = 'flex';
+        rootEl.style.backgroundColor = 'transparent';
+        rootEl.style.boxShadow = 'none';
+        applyTtsDynamicClamp();
+
+        ttsCurrentLine.textContent = state.ttsText || '等待朗读…';
+        iconPause.style.display = state.ttsPlaying ? 'block' : 'none';
+        iconPlay.style.display = state.ttsPlaying ? 'none' : 'block';
+
+        const ttsSolid = hovered || state.leaveMode === 'keep';
+        if (isLightInk) {
+          ttsView.style.color = '#F3F4F6';
+          ttsView.style.backgroundColor = ttsSolid ? 'rgba(20, 24, 34, 0.92)' : 'rgba(20, 24, 34, 0.72)';
+          ttsView.style.borderColor = ttsSolid ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.08)';
+        } else {
+          ttsView.style.color = '#1F2937';
+          ttsView.style.backgroundColor = ttsSolid ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 255, 255, 0.80)';
+          ttsView.style.borderColor = ttsSolid ? 'rgba(15,23,42,0.16)' : 'rgba(15,23,42,0.08)';
+        }
+
+        if (ttsSolid) {
+          ttsView.style.opacity = '1';
+          ttsControlsWrap.style.opacity = '1';
+        } else {
+          ttsView.style.opacity =
+            state.leaveMode === 'hide' ? '0' : state.leaveMode === 'ghost' ? '0.12' : '0.24';
+          ttsControlsWrap.style.opacity = '0.6';
+        }
+        return;
+      }
+
+      // MODE 1: Pure Text Whole-Line Pagination (adaptive to window size)
+      const switchedFromTts = lastMode !== 'text';
+      lastMode = 'text';
+      ttsView.style.display = 'none';
+      textView.style.display = 'flex';
+      textView.style.color = inkColor;
+      rootEl.style.borderRadius = '10px';
+
+      const chapterChanged = state.chapterKey !== lastChapterKey || textBody.childElementCount === 0;
+      if (chapterChanged) {
+        lastChapterKey = state.chapterKey;
+        textBody.innerHTML = '';
+        const list = Array.isArray(state.paragraphs) && state.paragraphs.length > 0
+          ? state.paragraphs
+          : ['（本章暂无内容）'];
+        const frag = document.createDocumentFragment();
+        for (const para of list) {
+          const p = document.createElement('p');
+          p.textContent = para;
+          frag.appendChild(p);
+        }
+        textBody.appendChild(frag);
+        const anchor = state.scrollAnchor === 'bottom' ? 'bottom' : 'top';
+        layoutTextViewport(anchor);
+        requestAnimationFrame(() => layoutTextViewport(anchor));
+      } else {
+        layoutTextViewport('keep');
+        if (switchedFromTts) {
+          requestAnimationFrame(() => layoutTextViewport('keep'));
+        }
+      }
+
+      if (hovered) {
+        textView.style.opacity = '1';
+        rootEl.style.backgroundColor = isLightInk
+          ? 'rgba(18, 21, 28, 0.76)'
+          : 'rgba(255, 255, 255, 0.88)';
+        rootEl.style.boxShadow = '0 6px 20px rgba(0, 0, 0, 0.16)';
+      } else {
+        const idleOp =
+          state.leaveMode === 'keep'
+            ? '1'
+            : state.leaveMode === 'hide'
+              ? '0'
+              : state.leaveMode === 'ghost'
+                ? '0.06'
+                : '0.16';
+        textView.style.opacity = idleOp;
+        rootEl.style.backgroundColor = 'transparent';
+        rootEl.style.boxShadow = 'none';
+      }
+    }
+
+    document.addEventListener('mouseenter', () => {
+      hovered = true;
+      updateVisualState();
+    });
+    document.addEventListener('mouseleave', () => {
+      hovered = false;
+      updateVisualState();
+    });
+    window.addEventListener('blur', () => {
+      hovered = false;
+      updateVisualState();
+    });
+    window.addEventListener('resize', () => {
+      if (state.mode === 'tts') applyTtsDynamicClamp();
+      else layoutTextViewport('keep');
+    });
+
+    // Whole-page wheel flipping: each scroll flips 1 exact windowful of complete lines;
+    // at chapter boundaries, seamlessly turns to next chapter top or prev chapter last page.
+    let wheelAccum = 0;
+    let lastWheelTurnAt = 0;
+    let wheelResetTimer = null;
+
+    textView.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelTurnAt < 150) return;
+      wheelAccum += e.deltaY;
+      clearTimeout(wheelResetTimer);
+      wheelResetTimer = setTimeout(() => {
+        wheelAccum = 0;
+      }, 180);
+      if (Math.abs(wheelAccum) >= 30) {
+        const dir = wheelAccum > 0 ? 1 : -1;
+        wheelAccum = 0;
+        lastWheelTurnAt = now;
+        turnTextPage(dir);
+      }
+    }, { passive: false });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        api?.sendAction('exit');
+        return;
+      }
+      if (state.mode === 'tts') {
+        if (e.key === ' ') {
+          e.preventDefault();
+          api?.sendAction('toggle-tts');
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          api?.sendAction('prev-chapter');
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          api?.sendAction('next-chapter');
+        }
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') {
+        e.preventDefault();
+        turnTextPage(1);
+      } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+        e.preventDefault();
+        turnTextPage(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        api?.sendAction('next-chapter');
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        api?.sendAction('prev-chapter-bottom');
+      }
+    });
+
+    document.getElementById('btnTextExit').addEventListener('click', () => api?.sendAction('exit'));
+    document.getElementById('btnTtsExit').addEventListener('click', () => api?.sendAction('exit'));
+    document.getElementById('btnTtsPrev').addEventListener('click', () => api?.sendAction('prev-chapter'));
+    document.getElementById('btnTtsNext').addEventListener('click', () => api?.sendAction('next-chapter'));
+    document.getElementById('btnTtsToggle').addEventListener('click', () => api?.sendAction('toggle-tts'));
+
+    // Pure-JS Pointer-Capture window dragging (avoids -webkit-app-region: drag / HTCAPTION
+    // which triggers Windows 11 DWM to paint a native white caption bar on hover/blur)
+    function bindPointerDrag(el) {
+      if (!el) return;
+      let dragState = null;
+      let pending = false;
+
+      el.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || !api) return;
+        e.preventDefault();
+        pending = true;
+        const startX = e.screenX;
+        const startY = e.screenY;
+        const pointerId = e.pointerId;
+        try {
+          el.setPointerCapture(pointerId);
+        } catch {
+          // Ignore capture errors
+        }
+        api.getBounds().then((bounds) => {
+          if (!pending || !bounds) return;
+          dragState = { startX, startY, bounds, pointerId };
+        });
+      });
+
+      el.addEventListener('pointermove', (e) => {
+        if (!dragState || !api) return;
+        const nx = dragState.bounds.x + (e.screenX - dragState.startX);
+        const ny = dragState.bounds.y + (e.screenY - dragState.startY);
+        api.setPosition(Math.round(nx), Math.round(ny));
+      });
+
+      const endDrag = () => {
+        pending = false;
+        if (dragState) {
+          try {
+            el.releasePointerCapture(dragState.pointerId);
+          } catch {
+            // Ignore
+          }
+          dragState = null;
+        }
+      };
+
+      el.addEventListener('pointerup', endDrag);
+      el.addEventListener('pointercancel', endDrag);
+    }
+
+    bindPointerDrag(document.getElementById('textDragStrip'));
+    bindPointerDrag(document.getElementById('ttsDragArea'));
+
+    // 8-direction Pointer-Capture window resize via IPC
+    document.querySelectorAll('.rz').forEach((handle) => {
+      let resizing = null;
+      let pending = false;
+
+      handle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || !api) return;
+        e.preventDefault();
+        pending = true;
+        const dir = handle.getAttribute('data-dir');
+        const startX = e.screenX;
+        const startY = e.screenY;
+        const pointerId = e.pointerId;
+        try {
+          handle.setPointerCapture(pointerId);
+        } catch {
+          // Ignore
+        }
+        api.getBounds().then((bounds) => {
+          if (!pending || !bounds) return;
+          resizing = { dir, startX, startY, bounds, pointerId };
+        });
+      });
+
+      handle.addEventListener('pointermove', (e) => {
+        if (!resizing || !api) return;
+        const dx = e.screenX - resizing.startX;
+        const dy = e.screenY - resizing.startY;
+        const minW = state.mode === 'tts' ? 280 : 200;
+        const minH = state.mode === 'tts' ? 42 : 76;
+        let { x, y, width, height } = resizing.bounds;
+        const dir = resizing.dir;
+
+        if (dir.includes('e')) width = Math.max(minW, resizing.bounds.width + dx);
+        if (dir.includes('s')) height = Math.max(minH, resizing.bounds.height + dy);
+        if (dir.includes('w')) {
+          const nextW = Math.max(minW, resizing.bounds.width - dx);
+          x = resizing.bounds.x + (resizing.bounds.width - nextW);
+          width = nextW;
+        }
+        if (dir.includes('n')) {
+          const nextH = Math.max(minH, resizing.bounds.height - dy);
+          y = resizing.bounds.y + (resizing.bounds.height - nextH);
+          height = nextH;
+        }
+
+        api.setBounds({
+          x: Math.round(x),
+          y: Math.round(y),
+          width: Math.round(width),
+          height: Math.round(height),
+        });
+      });
+
+      const endResize = () => {
+        pending = false;
+        if (resizing) {
+          try {
+            handle.releasePointerCapture(resizing.pointerId);
+          } catch {
+            // Ignore
+          }
+          resizing = null;
+        }
+      };
+
+      handle.addEventListener('pointerup', endResize);
+      handle.addEventListener('pointercancel', endResize);
+    });
+
+    api?.onSync((next) => {
+      if (!next || typeof next !== 'object') return;
+      state = { ...state, ...next };
+      updateVisualState();
+    });
+
+    updateVisualState();
+  </script>
+</body>
+</html>

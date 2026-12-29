@@ -39,6 +39,27 @@ export interface DesktopBossKeyResult {
   error?: string;
 }
 
+export type DesktopStealthDisguise = 'excel' | 'word' | 'vscode';
+
+export interface DesktopStealthSyncPayload {
+  mode: 'text' | 'tts';
+  paragraphs: string[];
+  chapterKey: string;
+  scrollAnchor?: 'top' | 'bottom';
+  ttsText: string;
+  ttsPlaying: boolean;
+  fontSize: number;
+  lineHeight: number;
+  ink: 'dark' | 'light';
+  leaveMode: 'keep' | 'fade' | 'ghost' | 'hide';
+  disguise: DesktopStealthDisguise;
+}
+
+export interface DesktopStealthAction {
+  action: 'exit' | 'prev-chapter' | 'prev-chapter-bottom' | 'next-chapter' | 'toggle-tts';
+  payload?: unknown;
+}
+
 export interface EasyReadDesktopApi {
   isElectron: boolean;
   platform: string;
@@ -65,7 +86,13 @@ export interface EasyReadDesktopApi {
   getShortcuts: () => Promise<Record<string, string> | null>;
   saveShortcuts: (shortcuts: Record<string, string>) => Promise<boolean>;
   setTitle: (title: string) => void;
-  setStealthMode: (enabled: boolean, opacity?: number) => Promise<boolean>;
+  setStealthMode: (
+    enabled: boolean,
+    mode?: 'text' | 'tts',
+    payload?: DesktopStealthSyncPayload
+  ) => Promise<boolean>;
+  syncStealthState?: (payload: DesktopStealthSyncPayload) => void;
+  onStealthAction?: (callback: (data: DesktopStealthAction) => void) => () => void;
 }
 
 declare global {

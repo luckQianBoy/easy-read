@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, session, shell } = require('electron');
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, screen, session, shell } = require('electron');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -36,10 +36,19 @@ const MAX_IMAGE_HEADER_ENTRIES = 1500;
 let staticServer = null;
 let staticServerPort = 0;
 let mainWindow = null;
-let savedNormalBounds = null;
+let stealthWindow = null;
 let stealthActive = false;
+let stealthCurrentMode = 'text';
+let stealthCurrentDisguise = 'excel';
+let latestStealthPayload = null;
 let cachedDataDir = null;
 let registeredBossKey = null;
+
+const STEALTH_DISGUISE_META = {
+  excel: { title: 'Book1.xlsx - Excel', iconFile: 'disguise-excel.png' },
+  word: { title: '文档1.docx - Word', iconFile: 'disguise-word.png' },
+  vscode: { title: 'index.ts - Visual Studio Code', iconFile: 'disguise-vscode.png' },
+};
 
 function isOnCDrive(targetPath) {
   return process.platform === 'win32' && /^[cC]:[\\/]/.test(String(targetPath || ''));
@@ -167,6 +176,15 @@ function migrateDataDirectory(oldDir, newDir) {
 }
 
 function handleBossKeyTrigger() {
+  if (stealthActive && stealthWindow && !stealthWindow.isDestroyed()) {
+    if (stealthWindow.isVisible()) {
+      stealthWindow.hide();
+    } else {
+      stealthWindow.show();
+      stealthWindow.focus();
+    }
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isVisible()) {
     mainWindow.hide();
@@ -712,30 +730,293 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle('easyread:set-stealth-mode', (_event, { enabled, opacity }) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false;
-    const nextEnabled = Boolean(enabled);
-    if (nextEnabled && !stealthActive) {
-      savedNormalBounds = mainWindow.getBounds();
-      stealthActive = true;
-      mainWindow.setMinimumSize(360, 200);
-      mainWindow.setAlwaysOnTop(true, 'floating');
-      mainWindow.setOpacity(Math.max(0.45, Math.min(1, Number(opacity) || 0.92)));
-      mainWindow.setSize(520, 280, true);
-    } else if (!nextEnabled && stealthActive) {
-      stealthActive = false;
-      mainWindow.setAlwaysOnTop(false);
-      mainWindow.setOpacity(1);
-      mainWindow.setMinimumSize(640, 520);
-      if (savedNormalBounds) {
-        mainWindow.setBounds(savedNormalBounds, true);
-      } else {
-        mainWindow.setSize(1240, 820, true);
+  function resolveDisguiseMeta(disguiseId) {
+    const id = disguiseId === 'word' || disguiseId === 'vscode' ? disguiseId : 'excel';
+    const meta = STEALTH_DISGUISE_META[id];
+    const iconPath = path.join(__dirname, 'assets', meta.iconFile);
+    let icon = undefined;
+    if (fs.existsSync(iconPath)) {
+      try {
+        const img = nativeImage.createFromPath(iconPath);
+        if (img && !img.isEmpty()) icon = img;
+      } catch {
+        // Fallback to default app icon
       }
-    } else if (nextEnabled && stealthActive && opacity != null) {
-      mainWindow.setOpacity(Math.max(0.45, Math.min(1, Number(opacity) || 0.92)));
+    }
+    return { id, title: meta.title, icon: icon || resolveAppIcon() };
+  }
+
+  let stealthRecreating = false;
+
+  function applyMacDockDisguise(icon) {
+    if (process.platform === 'darwin' && app.dock && icon) {
+      try {
+        app.dock.setIcon(icon);
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  function restoreNormalDockIcon() {
+    if (process.platform === 'darwin' && app.dock) {
+      const appIcon = resolveAppIcon();
+      if (appIcon) {
+        try {
+          app.dock.setIcon(appIcon);
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+  }
+
+  function getDefaultStealthBounds(mode) {
+    const workArea = screen.getPrimaryDisplay().workArea;
+    if (mode === 'tts') {
+      const w = Math.min(620, Math.max(420, Math.round(workArea.width * 0.38)));
+      const h = 48;
+      return {
+        x: Math.round(workArea.x + (workArea.width - w) / 2),
+        y: Math.round(workArea.y + workArea.height - h - 22),
+        width: w,
+        height: h,
+      };
+    }
+    const w = 450;
+    const h = 210;
+    return {
+      x: Math.round(workArea.x + workArea.width - w - 36),
+      y: Math.round(workArea.y + workArea.height - h - 36),
+      width: w,
+      height: h,
+    };
+  }
+
+  function resolveSavedStealthBounds(mode) {
+    const cfg = loadDesktopConfig();
+    const key = mode === 'tts' ? 'stealthTtsBounds' : 'stealthTextBounds';
+    const saved = cfg[key];
+    const minW = mode === 'tts' ? 280 : 200;
+    const minH = mode === 'tts' ? 42 : 76;
+    if (
+      saved &&
+      typeof saved === 'object' &&
+      Number.isFinite(saved.width) &&
+      Number.isFinite(saved.height) &&
+      saved.width >= minW &&
+      saved.height >= minH
+    ) {
+      return {
+        x: Math.round(saved.x),
+        y: Math.round(saved.y),
+        width: Math.round(saved.width),
+        height: Math.round(saved.height),
+      };
+    }
+    return getDefaultStealthBounds(mode);
+  }
+
+  let stealthBoundsSaveTimer = null;
+
+  function persistCurrentStealthBounds(immediate = false) {
+    if (!stealthWindow || stealthWindow.isDestroyed()) return;
+    const saveNow = () => {
+      stealthBoundsSaveTimer = null;
+      if (!stealthWindow || stealthWindow.isDestroyed()) return;
+      try {
+        const b = stealthWindow.getBounds();
+        const key = stealthCurrentMode === 'tts' ? 'stealthTtsBounds' : 'stealthTextBounds';
+        saveDesktopConfig({ [key]: b });
+      } catch {
+        // Non-fatal
+      }
+    };
+    if (stealthBoundsSaveTimer) {
+      clearTimeout(stealthBoundsSaveTimer);
+      stealthBoundsSaveTimer = null;
+    }
+    if (immediate) {
+      saveNow();
+    } else {
+      stealthBoundsSaveTimer = setTimeout(saveNow, 220);
+    }
+  }
+
+  async function ensureStealthWindow(mode, disguiseId) {
+    const bounds = resolveSavedStealthBounds(mode);
+    const { id, title, icon } = resolveDisguiseMeta(disguiseId);
+
+    // If disguise icon/title changed, recreate window instead of calling setTitle/setIcon
+    // dynamically, which triggers Windows 11 DWM to paint a native white caption bar.
+    if (stealthWindow && !stealthWindow.isDestroyed() && stealthCurrentDisguise !== id) {
+      stealthRecreating = true;
+      try {
+        stealthWindow.destroy();
+      } catch {
+        // Ignore
+      }
+      stealthWindow = null;
+      stealthRecreating = false;
+    }
+
+    if (stealthWindow && !stealthWindow.isDestroyed()) {
+      stealthWindow.setMinimumSize(mode === 'tts' ? 280 : 200, mode === 'tts' ? 42 : 76);
+      stealthWindow.setBounds(bounds, false);
+      applyMacDockDisguise(icon);
+      return stealthWindow;
+    }
+
+    stealthCurrentDisguise = id;
+    const win = new BrowserWindow({
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      minWidth: mode === 'tts' ? 280 : 200,
+      minHeight: mode === 'tts' ? 42 : 76,
+      title,
+      frame: false,
+      transparent: true,
+      thickFrame: false,
+      roundedCorners: false,
+      backgroundMaterial: 'none',
+      hasShadow: false,
+      autoHideMenuBar: true,
+      alwaysOnTop: true,
+      resizable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      backgroundColor: '#00000000',
+      ...(icon ? { icon } : {}),
+      webPreferences: {
+        preload: path.join(__dirname, 'stealthPreload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.on('page-title-updated', (e) => e.preventDefault());
+    applyMacDockDisguise(icon);
+
+    win.on('moved', () => persistCurrentStealthBounds());
+    win.on('resized', () => persistCurrentStealthBounds());
+    win.on('closed', () => {
+      stealthWindow = null;
+      if (stealthRecreating) return;
+      if (stealthActive) {
+        stealthActive = false;
+        restoreNormalDockIcon();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show();
+          mainWindow.focus();
+          mainWindow.webContents.send('easyread:stealth-action', { action: 'exit' });
+        }
+      }
+    });
+
+    await win.loadFile(path.join(__dirname, 'stealth.html'));
+    stealthWindow = win;
+    return win;
+  }
+
+  ipcMain.handle('easyread:set-stealth-mode', async (_event, params) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    const nextEnabled = Boolean(params && params.enabled);
+    const nextMode = params && params.mode === 'tts' ? 'tts' : 'text';
+    const nextDisguise =
+      (params && params.payload && params.payload.disguise) || stealthCurrentDisguise || 'excel';
+    if (params && params.payload) {
+      latestStealthPayload = params.payload;
+    }
+
+    if (nextEnabled) {
+      if (stealthActive && stealthCurrentMode !== nextMode) {
+        persistCurrentStealthBounds(true);
+      }
+      stealthCurrentMode = nextMode;
+      stealthActive = true;
+
+      const win = await ensureStealthWindow(nextMode, nextDisguise);
+      if (latestStealthPayload) {
+        win.webContents.send('easyread:stealth-sync', latestStealthPayload);
+      }
+      if (mainWindow.isVisible()) {
+        mainWindow.hide();
+      }
+      if (!win.isVisible()) {
+        win.show();
+      }
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.focus();
+    } else if (stealthActive) {
+      persistCurrentStealthBounds(true);
+      stealthActive = false;
+      restoreNormalDockIcon();
+      if (stealthWindow && !stealthWindow.isDestroyed()) {
+        stealthWindow.hide();
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
     }
     return stealthActive;
+  });
+
+  ipcMain.on('easyread:stealth-sync', (_event, payload) => {
+    latestStealthPayload = payload;
+    if (stealthActive && stealthWindow && !stealthWindow.isDestroyed()) {
+      const incomingMode = payload && payload.mode === 'tts' ? 'tts' : 'text';
+      if (incomingMode !== stealthCurrentMode) {
+        persistCurrentStealthBounds();
+        stealthCurrentMode = incomingMode;
+        stealthWindow.setMinimumSize(
+          incomingMode === 'tts' ? 280 : 200,
+          incomingMode === 'tts' ? 42 : 76
+        );
+        stealthWindow.setBounds(resolveSavedStealthBounds(incomingMode), false);
+      }
+      stealthWindow.webContents.send('easyread:stealth-sync', payload);
+    }
+  });
+
+  ipcMain.on('easyread:stealth-action', (_event, data) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('easyread:stealth-action', data);
+    }
+  });
+
+  ipcMain.handle('easyread:stealth-get-bounds', () => {
+    if (!stealthWindow || stealthWindow.isDestroyed()) return null;
+    return stealthWindow.getBounds();
+  });
+
+  ipcMain.on('easyread:stealth-set-bounds', (_event, bounds) => {
+    if (!stealthWindow || stealthWindow.isDestroyed() || !bounds) return;
+    const minW = stealthCurrentMode === 'tts' ? 280 : 200;
+    const minH = stealthCurrentMode === 'tts' ? 42 : 76;
+    try {
+      stealthWindow.setBounds({
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.max(minW, Math.round(bounds.width)),
+        height: Math.max(minH, Math.round(bounds.height)),
+      });
+    } catch {
+      // Ignore invalid bounds
+    }
+  });
+
+  ipcMain.on('easyread:stealth-set-position', (_event, pos) => {
+    if (!stealthWindow || stealthWindow.isDestroyed() || !pos) return;
+    try {
+      stealthWindow.setPosition(Math.round(pos.x), Math.round(pos.y), false);
+    } catch {
+      // Ignore invalid position
+    }
   });
 }
 
@@ -802,6 +1083,11 @@ async function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    stealthActive = false;
+    if (stealthWindow && !stealthWindow.isDestroyed()) {
+      stealthWindow.close();
+      stealthWindow = null;
+    }
   });
 }
 

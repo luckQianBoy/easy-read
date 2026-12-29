@@ -51,12 +51,21 @@ import {
 import { useLibraryStore } from '@/store/useLibraryStore';
 import { useReaderStore } from '@/store/useReaderStore';
 import type { Book, BookSourceRecord, Chapter } from '@/types/models';
-import { getDesktopApi } from '@/utils/desktopBridge';
+import {
+  type DesktopStealthDisguise,
+  type DesktopStealthSyncPayload,
+  getDesktopApi,
+} from '@/utils/desktopBridge';
 
 type DesktopNovelMode = 'single' | 'dual' | 'scroll';
 type DesktopTtsStatus = 'idle' | 'loading' | 'playing' | 'paused';
+type StealthLeaveMode = 'keep' | 'fade' | 'ghost' | 'hide';
+type StealthInkMode = 'auto' | 'dark' | 'light';
 
 const DESKTOP_NOVEL_MODE_KEY = 'easyread_desktop_novel_mode_v1';
+const DESKTOP_STEALTH_LEAVE_KEY = 'easyread_desktop_stealth_leave_v1';
+const DESKTOP_STEALTH_INK_KEY = 'easyread_desktop_stealth_ink_v1';
+const DESKTOP_STEALTH_DISGUISE_KEY = 'easyread_desktop_stealth_disguise_v1';
 
 function loadSavedNovelMode(): DesktopNovelMode {
   try {
@@ -70,6 +79,48 @@ function loadSavedNovelMode(): DesktopNovelMode {
     // Ignore storage errors
   }
   return 'scroll';
+}
+
+function loadSavedStealthLeaveMode(): StealthLeaveMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(DESKTOP_STEALTH_LEAVE_KEY);
+      if (saved === 'keep' || saved === 'fade' || saved === 'ghost' || saved === 'hide') {
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'fade';
+}
+
+function loadSavedStealthInkMode(): StealthInkMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(DESKTOP_STEALTH_INK_KEY);
+      if (saved === 'auto' || saved === 'dark' || saved === 'light') {
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'auto';
+}
+
+function loadSavedStealthDisguise(): DesktopStealthDisguise {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const saved = window.localStorage.getItem(DESKTOP_STEALTH_DISGUISE_KEY);
+      if (saved === 'excel' || saved === 'word' || saved === 'vscode') {
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'excel';
 }
 
 const TTS_RATES = [0.8, 1.0, 1.2, 1.5, 1.8, 2.0];
@@ -143,9 +194,52 @@ export function DesktopNovelReader({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const shortcutRecordingRef = useRef(false);
 
-  // Stealth mini floating window mode
+  // Stealth mini floating window mode & preferences
   const [stealthMode, setStealthMode] = useState(false);
-  const [stealthOpacity, setStealthOpacity] = useState(0.82);
+  const [stealthLeaveMode, setStealthLeaveModeState] = useState<StealthLeaveMode>(() =>
+    loadSavedStealthLeaveMode()
+  );
+  const [stealthInkMode, setStealthInkModeState] = useState<StealthInkMode>(() =>
+    loadSavedStealthInkMode()
+  );
+  const [stealthDisguise, setStealthDisguiseState] = useState<DesktopStealthDisguise>(() =>
+    loadSavedStealthDisguise()
+  );
+  const [stealthScrollAnchor, setStealthScrollAnchor] = useState<'top' | 'bottom'>('top');
+  const [loadedChapterSeq, setLoadedChapterSeq] = useState(0);
+
+  const setStealthLeaveMode = useCallback((mode: StealthLeaveMode) => {
+    setStealthLeaveModeState(mode);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(DESKTOP_STEALTH_LEAVE_KEY, mode);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const setStealthInkMode = useCallback((mode: StealthInkMode) => {
+    setStealthInkModeState(mode);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(DESKTOP_STEALTH_INK_KEY, mode);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const setStealthDisguise = useCallback((mode: DesktopStealthDisguise) => {
+    setStealthDisguiseState(mode);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(DESKTOP_STEALTH_DISGUISE_KEY, mode);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   // Edge TTS desktop playback state
   const [ttsStatus, setTtsStatus] = useState<DesktopTtsStatus>('idle');
@@ -243,9 +337,11 @@ export function DesktopNovelReader({
           }
         }
         setRawContent(text || '');
+        setLoadedChapterSeq((seq) => seq + 1);
       } catch (e) {
         setChapterError(e instanceof Error ? e.message : '加载章节正文失败');
         setRawContent('');
+        setLoadedChapterSeq((seq) => seq + 1);
       } finally {
         setLoadingChapter(false);
       }
@@ -496,15 +592,22 @@ export function DesktopNovelReader({
     };
   }, []);
 
-  const toggleTts = () => {
+  const toggleTts = useCallback(() => {
     if (ttsStatus === 'playing') {
       ttsAudioRef.current?.pause();
       setTtsStatus('paused');
       return;
     }
-    if (ttsStatus === 'paused' && ttsAudioRef.current) {
-      void ttsAudioRef.current.play();
-      setTtsStatus('playing');
+    if (ttsStatus === 'paused') {
+      if (ttsAudioRef.current) {
+        void ttsAudioRef.current.play();
+        setTtsStatus('playing');
+        return;
+      }
+      if (ttsSegments.length > 0) {
+        const sessionId = ++ttsSessionRef.current;
+        void speakSegmentAt(Math.max(0, ttsSegIndex), sessionId);
+      }
       return;
     }
     if (ttsSegments.length === 0) {
@@ -517,13 +620,38 @@ export function DesktopNovelReader({
         : findFirstSegmentIndexForPage(pages, ttsSegments, spreadBase);
     const sessionId = ++ttsSessionRef.current;
     void speakSegmentAt(startIdx, sessionId);
-  };
+  }, [
+    ttsStatus,
+    ttsSegments,
+    ttsSegIndex,
+    readMode,
+    pages,
+    spreadBase,
+    speakSegmentAt,
+    onNotify,
+  ]);
 
   // Page & chapter navigation
   const goToChapter = useCallback(
-    (nextIdx: number, goLastPage = false) => {
+    (nextIdx: number, goLastPage = false, keepTtsPlaying = false) => {
       if (nextIdx < 0 || nextIdx >= chapters.length) return;
-      if (ttsStatus !== 'idle') stopTts();
+      if (ttsStatus !== 'idle') {
+        if (keepTtsPlaying) {
+          ttsSessionRef.current += 1;
+          clearEdgePlaybackQueue();
+          try {
+            ttsAudioRef.current?.pause();
+            ttsAudioRef.current = null;
+          } catch {
+            // Ignore cleanup
+          }
+          ttsAutoContinueRef.current = true;
+          setTtsStatus('loading');
+          setTtsSegIndex(0);
+        } else {
+          stopTts();
+        }
+      }
       setChapterIndex(nextIdx);
       setPageIndex(goLastPage ? 9999 : 0);
       scrollRef.current?.scrollTo({ y: 0, animated: false });
@@ -583,22 +711,116 @@ export function DesktopNovelReader({
     onNotify,
   ]);
 
+  const resolvedStealthInk: 'dark' | 'light' =
+    stealthInkMode === 'auto' ? (readerTheme.isDark ? 'light' : 'dark') : stealthInkMode;
+
+  const stealthSyncPayload = useMemo<DesktopStealthSyncPayload>(() => {
+    const mode: 'text' | 'tts' = ttsStatus !== 'idle' ? 'tts' : 'text';
+    const spokenText =
+      activeTtsSegment?.text?.trim() ||
+      paragraphs[0] ||
+      activeChapter?.title ||
+      '准备听书朗读…';
+    return {
+      mode,
+      paragraphs,
+      chapterKey: `${book?.id ?? ''}:${chapterIndex}:${loadedChapterSeq}:${stealthScrollAnchor}`,
+      scrollAnchor: stealthScrollAnchor,
+      ttsText: spokenText,
+      ttsPlaying: ttsStatus === 'playing',
+      fontSize: Math.max(13, fontSize - 2),
+      lineHeight,
+      ink: resolvedStealthInk,
+      leaveMode: stealthLeaveMode,
+      disguise: stealthDisguise,
+    };
+  }, [
+    ttsStatus,
+    activeTtsSegment,
+    paragraphs,
+    activeChapter?.title,
+    book?.id,
+    chapterIndex,
+    loadedChapterSeq,
+    stealthScrollAnchor,
+    fontSize,
+    lineHeight,
+    resolvedStealthInk,
+    stealthLeaveMode,
+    stealthDisguise,
+  ]);
+
   const applyStealthMode = useCallback(
-    async (enable: boolean, opacity = stealthOpacity) => {
+    async (enable: boolean) => {
+      setStealthScrollAnchor('top');
       setStealthMode(enable);
       onStealthChange?.(enable);
       const api = getDesktopApi();
       if (api) {
-        await api.setStealthMode(enable, opacity);
+        const entryPayload: DesktopStealthSyncPayload = enable
+          ? {
+              ...stealthSyncPayload,
+              scrollAnchor: 'top',
+              chapterKey: `${book?.id ?? ''}:${chapterIndex}:${loadedChapterSeq}:top`,
+            }
+          : stealthSyncPayload;
+        await api.setStealthMode(enable, entryPayload.mode, entryPayload);
       }
       if (enable) {
+        const disguiseLabel =
+          stealthDisguise === 'word' ? 'Word' : stealthDisguise === 'vscode' ? 'VS Code' : 'Excel';
         onNotify(
-          `已进入摸鱼小窗（置顶悬浮 · ${formatShortcutForDisplay(shortcuts.stealthToggle)} 还原 · ${formatShortcutForDisplay(shortcuts.bossKey)} 老板键一键隐藏）`
+          `已开启无边框摸鱼小窗（任务栏伪装为 ${disguiseLabel} · 鼠标移出自动淡化 · ${formatShortcutForDisplay(shortcuts.bossKey)} 老板键一键隐藏）`
         );
       }
     },
-    [stealthOpacity, onStealthChange, onNotify, shortcuts.stealthToggle, shortcuts.bossKey]
+    [
+      stealthSyncPayload,
+      book?.id,
+      chapterIndex,
+      loadedChapterSeq,
+      stealthDisguise,
+      onStealthChange,
+      onNotify,
+      shortcuts.bossKey,
+    ]
   );
+
+  // Push live state updates to the dedicated Electron stealth floating window
+  useEffect(() => {
+    if (!stealthMode) return;
+    if (loadingChapter && ttsStatus === 'idle') return;
+    getDesktopApi()?.syncStealthState?.(stealthSyncPayload);
+  }, [stealthMode, loadingChapter, ttsStatus, stealthSyncPayload]);
+
+  // Listen for actions from the dedicated Electron stealth floating window
+  useEffect(() => {
+    const api = getDesktopApi();
+    if (!api?.onStealthAction) return;
+    return api.onStealthAction((data) => {
+      if (!data || !data.action) return;
+      if (data.action === 'exit') {
+        void applyStealthMode(false);
+      } else if (data.action === 'toggle-tts') {
+        toggleTts();
+      } else if (data.action === 'prev-chapter-bottom') {
+        if (chapterIndex > 0) {
+          setStealthScrollAnchor('bottom');
+          goToChapter(chapterIndex - 1, true, ttsStatus !== 'idle');
+        }
+      } else if (data.action === 'prev-chapter') {
+        if (chapterIndex > 0) {
+          setStealthScrollAnchor('top');
+          goToChapter(chapterIndex - 1, false, ttsStatus !== 'idle');
+        }
+      } else if (data.action === 'next-chapter') {
+        if (chapterIndex < chapters.length - 1) {
+          setStealthScrollAnchor('top');
+          goToChapter(chapterIndex + 1, false, ttsStatus !== 'idle');
+        }
+      }
+    });
+  }, [applyStealthMode, toggleTts, chapterIndex, chapters.length, goToChapter, ttsStatus]);
 
   // Keyboard & mouse wheel listeners (synced with user-configured desktop shortcuts)
   useEffect(() => {
@@ -889,52 +1111,19 @@ export function DesktopNovelReader({
 
   const currentVoiceLabel = getAzureVoicePreset(edgeVoice).label;
 
-  // Compact Stealth Mini Window UI
-  if (stealthMode) {
+  // Browser-only fallback minimal stealth UI (Electron uses dedicated frameless transparent stealthWindow)
+  if (stealthMode && !getDesktopApi()) {
     return (
       <View style={[styles.stealthRoot, { backgroundColor: readerTheme.background }]}>
-        <View
-          style={[
-            styles.stealthBar,
-            { borderBottomColor: readerTheme.border, backgroundColor: readerTheme.hudBackground },
-          ]}
-        >
-          <Text style={[styles.stealthTitle, { color: readerTheme.subText }]} numberOfLines={1}>
-            {book?.title} · {activeChapter?.title} ({clampedPageIndex + 1}/{pages.length})
-          </Text>
-          <View style={styles.stealthActions}>
-            {[0.45, 0.75, 0.96].map((op) => (
-              <Pressable
-                key={op}
-                onPress={() => {
-                  setStealthOpacity(op);
-                  void getDesktopApi()?.setStealthMode(true, op);
-                }}
-                style={[
-                  styles.stealthPill,
-                  {
-                    borderColor: Math.abs(stealthOpacity - op) < 0.05 ? readerTheme.accent : readerTheme.border,
-                  },
-                ]}
-              >
-                <Text style={{ color: readerTheme.subText, fontSize: 10 }}>
-                  {Math.round(op * 100)}%
-                </Text>
-              </Pressable>
-            ))}
-            <Pressable onPress={goPrevPage} style={styles.stealthIconBtn}>
-              <Ionicons name="chevron-back" size={14} color={readerTheme.text} />
-            </Pressable>
-            <Pressable onPress={goNextPage} style={styles.stealthIconBtn}>
-              <Ionicons name="chevron-forward" size={14} color={readerTheme.text} />
-            </Pressable>
-            <Pressable
-              onPress={() => void applyStealthMode(false)}
-              style={[styles.stealthRestoreBtn, { backgroundColor: readerTheme.accent }]}
-            >
-              <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '600' }}>还原</Text>
-            </Pressable>
-          </View>
+        <View style={styles.stealthBar}>
+          <View style={{ flex: 1 }} />
+          <Pressable
+            onPress={() => void applyStealthMode(false)}
+            style={styles.stealthIconBtn}
+            accessibilityLabel="退出摸鱼模式"
+          >
+            <Ionicons name="close" size={16} color={readerTheme.subText} />
+          </Pressable>
         </View>
 
         <View style={styles.stealthBody}>
@@ -1628,6 +1817,124 @@ export function DesktopNovelReader({
                           }}
                         >
                           {r.toFixed(1)}x
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+
+              {/* Stealth Floating Window Preferences */}
+              <View style={[styles.settingBlock, { borderTopWidth: 1, borderTopColor: readerTheme.border, paddingTop: 12 }]}>
+                <Text style={[styles.settingLabel, { color: readerTheme.subText }]}>
+                  摸鱼小窗 · 鼠标移出效果
+                </Text>
+                <View style={styles.settingRowWrap}>
+                  {(
+                    [
+                      { id: 'keep', label: '不淡化' },
+                      { id: 'fade', label: '淡化' },
+                      { id: 'ghost', label: '极淡' },
+                      { id: 'hide', label: '完全隐藏' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = stealthLeaveMode === opt.id;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        onPress={() => setStealthLeaveMode(opt.id)}
+                        style={[
+                          styles.settingPill,
+                          {
+                            backgroundColor: active ? readerTheme.accent : 'transparent',
+                            borderColor: active ? readerTheme.accent : readerTheme.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? '#FFFFFF' : readerTheme.text,
+                            fontSize: 11,
+                            fontWeight: '600',
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <Text style={[styles.settingLabel, { color: readerTheme.subText, marginTop: 4 }]}>
+                  摸鱼小窗 · 文字颜色
+                </Text>
+                <View style={styles.settingRowWrap}>
+                  {(
+                    [
+                      { id: 'auto', label: '跟随主题' },
+                      { id: 'dark', label: '深色字' },
+                      { id: 'light', label: '浅色字' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = stealthInkMode === opt.id;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        onPress={() => setStealthInkMode(opt.id)}
+                        style={[
+                          styles.settingPill,
+                          {
+                            backgroundColor: active ? readerTheme.accent : 'transparent',
+                            borderColor: active ? readerTheme.accent : readerTheme.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? '#FFFFFF' : readerTheme.text,
+                            fontSize: 11,
+                            fontWeight: '600',
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <Text style={[styles.settingLabel, { color: readerTheme.subText, marginTop: 4 }]}>
+                  摸鱼小窗 · 任务栏图标伪装
+                </Text>
+                <View style={styles.settingRowWrap}>
+                  {(
+                    [
+                      { id: 'excel', label: 'Excel' },
+                      { id: 'word', label: 'Word' },
+                      { id: 'vscode', label: 'VS Code' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = stealthDisguise === opt.id;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        onPress={() => setStealthDisguise(opt.id)}
+                        style={[
+                          styles.settingPill,
+                          {
+                            backgroundColor: active ? readerTheme.accent : 'transparent',
+                            borderColor: active ? readerTheme.accent : readerTheme.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: active ? '#FFFFFF' : readerTheme.text,
+                            fontSize: 11,
+                            fontWeight: '600',
+                          }}
+                        >
+                          {opt.label}
                         </Text>
                       </Pressable>
                     );

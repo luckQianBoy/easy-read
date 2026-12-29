@@ -72,7 +72,28 @@ contextBridge.exposeInMainWorld('easyReadDesktop', {
     ipcRenderer.send('easyread:set-title', title);
   },
 
-  setStealthMode(enabled, opacity) {
-    return ipcRenderer.invoke('easyread:set-stealth-mode', { enabled, opacity });
+  setStealthMode(enabled, modeOrOpacity, payload) {
+    if (typeof modeOrOpacity === 'string') {
+      return ipcRenderer.invoke('easyread:set-stealth-mode', {
+        enabled,
+        mode: modeOrOpacity,
+        payload,
+      });
+    }
+    return ipcRenderer.invoke('easyread:set-stealth-mode', {
+      enabled,
+      mode: 'text',
+      payload,
+    });
+  },
+
+  syncStealthState(payload) {
+    ipcRenderer.send('easyread:stealth-sync', payload);
+  },
+
+  onStealthAction(callback) {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('easyread:stealth-action', handler);
+    return () => ipcRenderer.removeListener('easyread:stealth-action', handler);
   },
 });
