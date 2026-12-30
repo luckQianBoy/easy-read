@@ -3242,6 +3242,7 @@ export default function ReaderScreen() {
             fontFamily={resolvedFontFamily}
             width={stageSize.width}
             height={stageSize.height}
+            chapterKey={currentChapter?.id ?? `${book.id}:${chapterIndex}`}
             chapterTitle={currentChapter?.title ?? book.title}
             fullText={purifiedContent}
             currentPage={currentPage}

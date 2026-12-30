@@ -48,6 +48,7 @@ export interface PageTurnStageProps {
   fontFamily?: string;
   width: number;
   height: number;
+  chapterKey?: string;
   chapterTitle: string;
   fullText: string;
   currentPage: ReaderPage;
@@ -106,6 +107,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     horizontalPadding,
     fontFamily,
     height,
+    chapterKey,
     chapterTitle,
     fullText,
     hasPrevChapter,
@@ -129,7 +131,9 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   const isUserDraggingRef = useRef(false);
   const pendingScrollToBottomRef = useRef(false);
   const bottomSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const chapterResetKey = `${chapterTitle}:${fullText.length}:${fullText.slice(0, 32)}`;
+  // Key strictly by chapter identity (not purified text length) so adding/toggling
+  // purification rules in-place never resets scroll position back to chapter top.
+  const chapterResetKey = chapterKey ?? chapterTitle;
 
   const {
     pullState,
@@ -191,7 +195,12 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   }, [beginEdgeTracking, updateEdgeTracking, endEdgeTracking]);
 
   const paragraphs = useMemo(() => splitParagraphs(fullText), [fullText]);
+  const paragraphsLengthRef = useRef(paragraphs.length);
   const linePx = Math.round(fontSize * lineHeight);
+
+  useEffect(() => {
+    paragraphsLengthRef.current = paragraphs.length;
+  }, [paragraphs.length]);
 
   useEffect(() => {
     viewportHeightRef.current = height;
@@ -207,7 +216,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
     const extraTimers: ReturnType<typeof setTimeout>[] = [];
     if (scrollInitialAnchor === 'bottom') {
       pendingScrollToBottomRef.current = true;
-      const lastIdx = Math.max(0, paragraphs.length - 1);
+      const lastIdx = Math.max(0, paragraphsLengthRef.current - 1);
       lastReportedParaRef.current = lastIdx;
       onVisibleParagraphChange?.(lastIdx);
       const jumpBottom = () => {
@@ -238,7 +247,7 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         bottomSettleTimerRef.current = null;
       }
     };
-  }, [chapterResetKey, scrollInitialAnchor, paragraphs.length, onVisibleParagraphChange, syncScrollOffset]);
+  }, [chapterResetKey, scrollInitialAnchor, onVisibleParagraphChange, syncScrollOffset]);
 
   const activeMatch = (() => {
     if (!ttsHighlight || ttsHighlight.isTitle) return null;
