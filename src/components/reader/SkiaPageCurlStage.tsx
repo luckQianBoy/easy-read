@@ -8,7 +8,7 @@ import {
   type SkImage,
 } from '@shopify/react-native-skia';
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { AppState, Platform, StyleSheet, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   cancelAnimation,
@@ -231,6 +231,19 @@ export function SkiaPageCurlStage(props: SkiaPageCurlStageProps) {
   const isAnimating = useSharedValue(false);
   const activeDirSV = useSharedValue(0); // 0 = idle, 1 = next, -1 = prev
   const modeDirSV = useSharedValue(1); // 1 = forward, -1 = backward
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        cancelAnimation(pointerX);
+        cancelAnimation(pointerY);
+        isAnimating.set(false);
+        activeDirSV.set(0);
+        canvasOpacity.set(0);
+      }
+    });
+    return () => sub.remove();
+  }, [pointerX, pointerY, isAnimating, activeDirSV, canvasOpacity]);
 
   // Re-sync shader anchor coordinates cleanly when stage resizes (e.g. tablet rotation)
   useEffect(() => {

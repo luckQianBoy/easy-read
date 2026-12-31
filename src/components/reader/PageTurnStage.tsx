@@ -1,6 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import { type ComponentRef, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
+  AppState,
   type LayoutChangeEvent,
   Platform,
   Pressable,
@@ -207,6 +208,16 @@ function VerticalScrollStage(props: PageTurnStageProps) {
   }, [height]);
 
   useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        isUserDraggingRef.current = false;
+        endEdgeTracking(undefined, undefined, true);
+      }
+    });
+    return () => sub.remove();
+  }, [endEdgeTracking]);
+
+  useEffect(() => {
     paraYRef.current = {};
     isUserDraggingRef.current = false;
     if (bottomSettleTimerRef.current) {
@@ -360,9 +371,12 @@ function VerticalScrollStage(props: PageTurnStageProps) {
           </Text>
         </View>
       )}
-      <GestureDetector gesture={verticalScrollGesture}>
-        <ScrollView
-          ref={scrollRef}
+      {/* On iOS, native UIScrollView bounces directly; attaching RNGH Gesture.Manual() on iOS
+          can wedge UIScrollView scrolling when iOS App Switcher interrupts active touches. */}
+      {Platform.OS === 'android' ? (
+        <GestureDetector gesture={verticalScrollGesture}>
+          <ScrollView
+            ref={scrollRef}
           style={[styles.scrollContainer, { backgroundColor: theme.background }]}
           contentContainerStyle={{
             flexGrow: 1,
@@ -563,7 +577,209 @@ function VerticalScrollStage(props: PageTurnStageProps) {
         )}
       </View>
       </ScrollView>
-      </GestureDetector>
+        </GestureDetector>
+      ) : (
+        <ScrollView
+          ref={scrollRef}
+          style={[styles.scrollContainer, { backgroundColor: theme.background }]}
+          contentContainerStyle={{
+            flexGrow: 1,
+            paddingTop: 10,
+            paddingBottom: 24,
+          }}
+          bounces
+          alwaysBounceVertical
+          scrollEventThrottle={16}
+          onContentSizeChange={(_w, contentH) => {
+            onContentHeightChange(contentH);
+            if (pendingScrollToBottomRef.current && contentH > 0) {
+              const targetY = Math.max(0, contentH - (viewportHeightRef.current || height));
+              syncScrollOffset(targetY);
+              scrollRef.current?.scrollTo({
+                y: targetY,
+                animated: false,
+              });
+              requestAnimationFrame(() => {
+                if (pendingScrollToBottomRef.current) {
+                  scrollRef.current?.scrollTo({
+                    y: targetY,
+                    animated: false,
+                  });
+                }
+              });
+              if (bottomSettleTimerRef.current) {
+                clearTimeout(bottomSettleTimerRef.current);
+              }
+              bottomSettleTimerRef.current = setTimeout(() => {
+                pendingScrollToBottomRef.current = false;
+                bottomSettleTimerRef.current = null;
+              }, 420);
+            }
+          }}
+          onScrollBeginDrag={(e) => {
+            isUserDraggingRef.current = true;
+            pendingScrollToBottomRef.current = false;
+            if (bottomSettleTimerRef.current) {
+              clearTimeout(bottomSettleTimerRef.current);
+              bottomSettleTimerRef.current = null;
+            }
+            onScrollBeginDrag(e);
+            if (hudOpen) onCloseHud();
+          }}
+          onScroll={(e) => {
+            onScroll(e);
+            if (!onVisibleParagraphChange || paragraphs.length === 0) return;
+            const offsetY = Math.max(0, e.nativeEvent.contentOffset.y);
+            let bestIdx = 0;
+            for (let i = 0; i < paragraphs.length; i++) {
+              const y = paraYRef.current[i];
+              if (typeof y === 'number') {
+                if (y >= offsetY - 12) {
+                  bestIdx = i;
+                  break;
+                }
+                bestIdx = i;
+              }
+            }
+            if (bestIdx !== lastReportedParaRef.current) {
+              lastReportedParaRef.current = bestIdx;
+              onVisibleParagraphChange(bestIdx);
+            }
+          }}
+          onScrollEndDrag={(e) => {
+            isUserDraggingRef.current = false;
+            onScrollEndDrag(e);
+          }}
+          showsVerticalScrollIndicator={false}>
+          <Pressable
+            onPress={() => {
+              if (shouldIgnoreTap()) return;
+              onToggleHud();
+            }}
+            style={{
+              flexGrow: 1,
+              paddingHorizontal: horizontalPadding,
+            }}
+            accessible={onSpeakParagraph ? false : undefined}>
+            <Text
+              style={[
+                styles.chapterTitle,
+                {
+                  color: theme.text,
+                  fontSize: fontSize + 5,
+                  lineHeight: Math.round((fontSize + 5) * 1.4),
+                  fontFamily,
+                },
+              ]}>
+              {ttsHighlight?.isTitle ? (
+                <Text style={{ backgroundColor: theme.ttsHighlight }}>{chapterTitle}</Text>
+              ) : (
+                chapterTitle
+              )}
+            </Text>
+            {paragraphs.map((para, idx) => {
+              const hit = activeMatch && activeMatch.paraIdx === idx ? activeMatch : null;
+              const isPlaceholder = para === '（本章暂无内容）';
+              const wrapForLongPress = Boolean(onLongPressParagraph && !isPlaceholder);
+              const handleParaLayout = (e: LayoutChangeEvent) => {
+                paraYRef.current[idx] = e.nativeEvent.layout.y;
+              };
+              const node = (
+                <ReaderParagraph
+                  key={idx}
+                  text={PARAGRAPH_INDENT + para}
+                  theme={theme}
+                  fontSize={fontSize}
+                  linePx={linePx}
+                  horizontalPadding={horizontalPadding}
+                  fontFamily={fontFamily}
+                  marginBottom={14}
+                  highlight={
+                    hit
+                      ? {
+                          start: hit.start + PARAGRAPH_INDENT.length,
+                          end: hit.end + PARAGRAPH_INDENT.length,
+                        }
+                      : null
+                  }
+                  paraIndex={isPlaceholder ? -1 : idx}
+                  onSpeakParagraph={onSpeakParagraph}
+                  onLayout={wrapForLongPress ? undefined : handleParaLayout}
+                />
+              );
+              if (!wrapForLongPress) return node;
+              return (
+                <Pressable
+                  key={idx}
+                  delayLongPress={480}
+                  onLayout={handleParaLayout}
+                  onPress={() => {
+                    if (shouldIgnoreTap()) return;
+                    onToggleHud();
+                  }}
+                  onLongPress={() => {
+                    if (Platform.OS !== 'web') {
+                      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => undefined);
+                    }
+                    onLongPressParagraph?.(para);
+                  }}>
+                  {node}
+                </Pressable>
+              );
+            })}
+          </Pressable>
+          <View
+            style={[
+              styles.scrollPullHintRow,
+              { borderTopColor: theme.border, paddingHorizontal: horizontalPadding },
+            ]}>
+            <Text
+              style={{
+                color: pullState === 'ready_next' ? theme.accent : theme.subText,
+                fontSize: 12,
+                fontWeight: pullState === 'ready_next' ? '700' : '500',
+              }}>
+              {bottomPullHint}
+            </Text>
+            {(hasPrevChapter || hasNextChapter) && (
+              <View style={styles.scrollChapterBtnRow}>
+                <Pressable
+                  disabled={!hasPrevChapter}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    if (hasPrevChapter) onPrevChapter();
+                  }}
+                  style={[
+                    styles.scrollChapterBtn,
+                    { borderColor: theme.border, opacity: hasPrevChapter ? 1 : 0.4 },
+                  ]}>
+                  <Text style={[styles.scrollChapterBtnText, { color: theme.text }]}>上一章</Text>
+                </Pressable>
+                <Pressable
+                  disabled={!hasNextChapter}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    if (hasNextChapter) onNextChapter();
+                  }}
+                  style={[
+                    styles.scrollChapterBtn,
+                    hasNextChapter
+                      ? { backgroundColor: theme.accent, borderColor: theme.accent }
+                      : { borderColor: theme.border, opacity: 0.4 },
+                  ]}>
+                  <Text
+                    style={[
+                      styles.scrollChapterBtnText,
+                      { color: hasNextChapter ? '#FFFFFF' : theme.text },
+                    ]}>
+                    下一章
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+          </View>
+        </ScrollView>
+      )}
     </View>
   );
 }
@@ -644,6 +860,18 @@ function HorizontalPageStage(props: PageTurnStageProps) {
   const isAnimating = useSharedValue(false);
   const paperBack = getPaperBackColor(theme);
 
+  // Reset any interrupted swipe/turn animation lock when switching apps on iOS/Android
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        cancelAnimation(dragX);
+        isAnimating.set(false);
+        dragX.set(0);
+      }
+    });
+    return () => sub.remove();
+  }, [dragX, isAnimating]);
+
   const finishTurn = (dir: 'next' | 'prev') => {
     // Leave dragX pinned at ±width so the newly revealed page stays seamless
     // until React atomically mounts the next keyed HorizontalPageStage at x = 0.
@@ -678,6 +906,9 @@ function HorizontalPageStage(props: PageTurnStageProps) {
       withTiming(targetX, { duration, easing: Easing.out(Easing.cubic) }, (finished) => {
         if (finished) {
           runOnJS(finishTurn)(dir);
+        } else {
+          isAnimating.set(false);
+          dragX.set(0);
         }
       })
     );
@@ -733,7 +964,12 @@ function HorizontalPageStage(props: PageTurnStageProps) {
             -width,
             { duration: mode === 'curl' ? 240 : 190, easing: Easing.out(Easing.cubic) },
             (ok) => {
-              if (ok) runOnJS(finishTurn)('next');
+              if (ok) {
+                runOnJS(finishTurn)('next');
+              } else {
+                isAnimating.set(false);
+                dragX.set(0);
+              }
             }
           )
         );
@@ -748,12 +984,22 @@ function HorizontalPageStage(props: PageTurnStageProps) {
             width,
             { duration: mode === 'curl' ? 240 : 190, easing: Easing.out(Easing.cubic) },
             (ok) => {
-              if (ok) runOnJS(finishTurn)('prev');
+              if (ok) {
+                runOnJS(finishTurn)('prev');
+              } else {
+                isAnimating.set(false);
+                dragX.set(0);
+              }
             }
           )
         );
       } else {
         dragX.set(withTiming(0, { duration: 170, easing: Easing.out(Easing.cubic) }));
+      }
+    })
+    .onFinalize(() => {
+      if (!isAnimating.get() && dragX.get() !== 0) {
+        dragX.set(withTiming(0, { duration: 150, easing: Easing.out(Easing.cubic) }));
       }
     });
 

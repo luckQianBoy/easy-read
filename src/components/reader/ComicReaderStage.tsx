@@ -11,6 +11,7 @@ import {
 } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   FlatList,
   Platform,
   Pressable,
@@ -1067,6 +1068,15 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
     endVerticalEdgeTracking,
   ]);
 
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        endVerticalEdgeTracking(undefined, undefined, true);
+      }
+    });
+    return () => sub.remove();
+  }, [endVerticalEdgeTracking]);
+
   const zoomAnimatedStyle = useAnimatedStyle(() => ({
     transform: [
       { translateX: translateX.get() },
@@ -1220,7 +1230,7 @@ export function ComicReaderStage(props: ComicReaderStageProps) {
             <ComicVerticalList
               key={sessionKey}
               ref={verticalListRef}
-              scrollGesture={verticalScrollGesture}
+              scrollGesture={Platform.OS === 'android' ? verticalScrollGesture : undefined}
               data={imageUrls}
               horizontal={false}
               scrollEnabled={!isZoomed}
